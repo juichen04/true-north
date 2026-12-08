@@ -1,0 +1,303 @@
+-- ============================================================================
+-- LifeOS 時間箱與生活管理系統 — Supabase PostgreSQL 完整建表、無痛升級與 RLS / GRANT SQL
+-- 適用對象：全新建表 或 舊版資料庫升級（完全保留既有資料，不會清空或破壞任何紀錄）
+-- 請將整段 SQL 貼入 Supabase Dashboard -> SQL Editor 並點擊 Run 執行
+-- ============================================================================
+
+-- 啟用 UUID 產生器
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+-- ============================================================================
+-- 1. 建立資料表 (CREATE TABLE IF NOT EXISTS)
+-- ============================================================================
+
+-- 1.1 資金帳戶 (accounts)
+CREATE TABLE IF NOT EXISTS public.accounts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL CHECK (type IN ('現金', '銀行活存', '信用卡', '投資證券', '電子支付')),
+  balance NUMERIC NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'TWD',
+  note TEXT DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 1.2 記帳與轉帳紀錄 (transactions) — 支援支出/收入/轉帳與「餘額校正」
+CREATE TABLE IF NOT EXISTS public.transactions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
+  type TEXT NOT NULL CHECK (type IN ('expense', 'income', 'transfer')),
+  amount NUMERIC NOT NULL CHECK (amount > 0),
+  fee NUMERIC NOT NULL DEFAULT 0 CHECK (fee >= 0),
+  account_id UUID NOT NULL REFERENCES public.accounts(id) ON DELETE CASCADE,
+  to_account_id UUID REFERENCES public.accounts(id) ON DELETE SET NULL,
+  category TEXT NOT NULL,
+  date DATE NOT NULL,
+  note TEXT DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 1.3 30 分鐘時間軸行程 (schedules)
+CREATE TABLE IF NOT EXISTS public.schedules (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
+  date DATE NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT DEFAULT '',
+  category TEXT NOT NULL DEFAULT '深度工作',
+  start_slot INTEGER NOT NULL CHECK (start_slot >= 0 AND start_slot < 48),
+  end_slot INTEGER NOT NULL CHECK (end_slot > start_slot AND end_slot <= 48),
+  start_time TEXT NOT NULL DEFAULT '09:00',
+  end_time TEXT NOT NULL DEFAULT '10:00',
+  status TEXT NOT NULL CHECK (status IN ('plan', 'log')),
+  source_inbox_id UUID,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 1.4 待辦事項池 (inbox_tasks)
+CREATE TABLE IF NOT EXISTS public.inbox_tasks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT '深度工作',
+  estimated_slots INTEGER NOT NULL DEFAULT 2 CHECK (estimated_slots >= 1),
+  priority TEXT NOT NULL DEFAULT '中' CHECK (priority IN ('高', '中', '低')),
+  scheduled_date DATE,
+  completed BOOLEAN NOT NULL DEFAULT false,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 1.5 股票買賣交易紀錄 (stocks)
+CREATE TABLE IF NOT EXISTS public.stocks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
+  symbol TEXT NOT NULL,
+  name TEXT NOT NULL,
+  side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+  date DATE NOT NULL,
+  shares NUMERIC NOT NULL CHECK (shares > 0),
+  price NUMERIC NOT NULL CHECK (price > 0),
+  fee NUMERIC NOT NULL DEFAULT 0 CHECK (fee >= 0),
+  tax NUMERIC NOT NULL DEFAULT 0 CHECK (tax >= 0),
+  note TEXT DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 1.6 股票自訂現價 (stock_prices)
+CREATE TABLE IF NOT EXISTS public.stock_prices (
+  user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
+  symbol TEXT NOT NULL,
+  current_price NUMERIC NOT NULL CHECK (current_price >= 0),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, symbol)
+);
+
+-- 1.7 每日省思 (reflections)
+CREATE TABLE IF NOT EXISTS public.reflections (
+  user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
+  date DATE NOT NULL,
+  mood TEXT NOT NULL DEFAULT '平穩' CHECK (mood IN ('極佳', '平穩', '疲憊', '焦慮')),
+  focus_score INTEGER NOT NULL DEFAULT 4 CHECK (focus_score BETWEEN 1 AND 5),
+  highlights TEXT NOT NULL DEFAULT '',
+  time_review TEXT NOT NULL DEFAULT '',
+  tomorrow_mit TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, date)
+);
+
+-- ============================================================================
+-- 2. 安全補齊舊版資料庫缺少的欄位 (保留所有既有資料)
+-- ============================================================================
+
+-- accounts 補齊欄位與舊欄位相容處理
+ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
+ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS name TEXT;
+ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS type TEXT DEFAULT '銀行活存';
+ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS balance NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'TWD';
+ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS note TEXT DEFAULT '';
+ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- 若舊表曾有 current_balance 或 initial_balance：
+--   1) 首次新增 balance 欄位時自動將既有 current_balance 同步過來，確保餘額不歸零
+--   2) 確保舊的 initial_balance / initial_balance_date 若存在也有預設值，避免新版前端寫入時觸發 NOT NULL 錯誤
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'accounts' AND column_name = 'current_balance'
+  ) THEN
+    ALTER TABLE public.accounts ALTER COLUMN current_balance SET DEFAULT 0;
+    UPDATE public.accounts
+    SET balance = COALESCE(current_balance, 0)
+    WHERE balance = 0 AND current_balance IS NOT NULL AND current_balance <> 0;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'accounts' AND column_name = 'initial_balance'
+  ) THEN
+    ALTER TABLE public.accounts ALTER COLUMN initial_balance SET DEFAULT 0;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'accounts' AND column_name = 'initial_balance_date'
+  ) THEN
+    ALTER TABLE public.accounts ALTER COLUMN initial_balance_date SET DEFAULT '2025-06-01';
+  END IF;
+END $$;
+
+-- transactions 補齊欄位
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS type TEXT;
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS amount NUMERIC;
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS fee NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS account_id UUID;
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS to_account_id UUID;
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS category TEXT;
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS date DATE;
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS note TEXT DEFAULT '';
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- schedules 補齊欄位
+ALTER TABLE public.schedules ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
+ALTER TABLE public.schedules ADD COLUMN IF NOT EXISTS date DATE;
+ALTER TABLE public.schedules ADD COLUMN IF NOT EXISTS title TEXT;
+ALTER TABLE public.schedules ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '';
+ALTER TABLE public.schedules ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT '深度工作';
+ALTER TABLE public.schedules ADD COLUMN IF NOT EXISTS start_slot INTEGER;
+ALTER TABLE public.schedules ADD COLUMN IF NOT EXISTS end_slot INTEGER;
+ALTER TABLE public.schedules ADD COLUMN IF NOT EXISTS start_time TEXT NOT NULL DEFAULT '09:00';
+ALTER TABLE public.schedules ADD COLUMN IF NOT EXISTS end_time TEXT NOT NULL DEFAULT '10:00';
+ALTER TABLE public.schedules ADD COLUMN IF NOT EXISTS status TEXT;
+ALTER TABLE public.schedules ADD COLUMN IF NOT EXISTS source_inbox_id UUID;
+ALTER TABLE public.schedules ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- inbox_tasks 補齊欄位
+ALTER TABLE public.inbox_tasks ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
+ALTER TABLE public.inbox_tasks ADD COLUMN IF NOT EXISTS title TEXT;
+ALTER TABLE public.inbox_tasks ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT '深度工作';
+ALTER TABLE public.inbox_tasks ADD COLUMN IF NOT EXISTS estimated_slots INTEGER NOT NULL DEFAULT 2;
+ALTER TABLE public.inbox_tasks ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT '中';
+ALTER TABLE public.inbox_tasks ADD COLUMN IF NOT EXISTS scheduled_date DATE;
+ALTER TABLE public.inbox_tasks ADD COLUMN IF NOT EXISTS completed BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE public.inbox_tasks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- stocks 補齊欄位
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS symbol TEXT;
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS name TEXT;
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS side TEXT;
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS date DATE;
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS shares NUMERIC;
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS price NUMERIC;
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS fee NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS tax NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS note TEXT DEFAULT '';
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- stock_prices 補齊欄位
+ALTER TABLE public.stock_prices ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
+ALTER TABLE public.stock_prices ADD COLUMN IF NOT EXISTS symbol TEXT;
+ALTER TABLE public.stock_prices ADD COLUMN IF NOT EXISTS current_price NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.stock_prices ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- reflections 補齊欄位
+ALTER TABLE public.reflections ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
+ALTER TABLE public.reflections ADD COLUMN IF NOT EXISTS date DATE;
+ALTER TABLE public.reflections ADD COLUMN IF NOT EXISTS mood TEXT NOT NULL DEFAULT '平穩';
+ALTER TABLE public.reflections ADD COLUMN IF NOT EXISTS focus_score INTEGER NOT NULL DEFAULT 4;
+ALTER TABLE public.reflections ADD COLUMN IF NOT EXISTS highlights TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.reflections ADD COLUMN IF NOT EXISTS time_review TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.reflections ADD COLUMN IF NOT EXISTS tomorrow_mit TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.reflections ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- ============================================================================
+-- 3. 建立常用查詢索引
+-- ============================================================================
+CREATE INDEX IF NOT EXISTS idx_accounts_user ON public.accounts (user_id);
+CREATE INDEX IF NOT EXISTS idx_transactions_user_date ON public.transactions (user_id, date DESC);
+CREATE INDEX IF NOT EXISTS idx_schedules_user_date ON public.schedules (user_id, date, start_slot);
+CREATE INDEX IF NOT EXISTS idx_inbox_tasks_user ON public.inbox_tasks (user_id, completed);
+CREATE INDEX IF NOT EXISTS idx_stocks_user_date ON public.stocks (user_id, date DESC);
+CREATE INDEX IF NOT EXISTS idx_reflections_user_date ON public.reflections (user_id, date DESC);
+
+-- ============================================================================
+-- 4. GRANT 權限設定（避免登入後發生 403 permission denied for table）
+-- ============================================================================
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+  public.accounts,
+  public.transactions,
+  public.schedules,
+  public.inbox_tasks,
+  public.stocks,
+  public.stock_prices,
+  public.reflections
+TO authenticated;
+
+GRANT ALL ON TABLE
+  public.accounts,
+  public.transactions,
+  public.schedules,
+  public.inbox_tasks,
+  public.stocks,
+  public.stock_prices,
+  public.reflections
+TO service_role;
+
+-- ============================================================================
+-- 5. 開啟 Row Level Security (RLS)：僅允許登入者本人讀寫自己的資料
+-- ============================================================================
+ALTER TABLE public.accounts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.transactions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.schedules ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.inbox_tasks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.stocks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.stock_prices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.reflections ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "accounts_owner_all" ON public.accounts;
+CREATE POLICY "accounts_owner_all" ON public.accounts
+  FOR ALL TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "transactions_owner_all" ON public.transactions;
+CREATE POLICY "transactions_owner_all" ON public.transactions
+  FOR ALL TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "schedules_owner_all" ON public.schedules;
+CREATE POLICY "schedules_owner_all" ON public.schedules
+  FOR ALL TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "inbox_tasks_owner_all" ON public.inbox_tasks;
+CREATE POLICY "inbox_tasks_owner_all" ON public.inbox_tasks
+  FOR ALL TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "stocks_owner_all" ON public.stocks;
+CREATE POLICY "stocks_owner_all" ON public.stocks
+  FOR ALL TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "stock_prices_owner_all" ON public.stock_prices;
+CREATE POLICY "stock_prices_owner_all" ON public.stock_prices
+  FOR ALL TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "reflections_owner_all" ON public.reflections;
+CREATE POLICY "reflections_owner_all" ON public.reflections
+  FOR ALL TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);

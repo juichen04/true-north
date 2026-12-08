@@ -1,0 +1,6 @@
+{
+  "name": "LifeOS 時間箱與生活管理系統",
+  "description": "整合 30 分鐘時間軸 Timeboxing、Apple 日曆 .ics 訂閱同步、多帳戶記帳轉帳、股票買賣損益與每日省思的個人生活管理系統。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
