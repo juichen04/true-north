@@ -1,0 +1,763 @@
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  PieChart as PieChartIcon,
+  TrendingUp,
+} from 'lucide-react';
+import { Fragment, useMemo, useState } from 'react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Pie,
+  PieChart,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { getTaipeiToday } from '../services/storageService';
+import type { StockTrade } from '../types/lifeos';
+import {
+  buildDayTradeAvailableMonths,
+  buildMonthlyDayTradeBars,
+  computeDayTradePnL,
+  formatDayTradeAvgPrice,
+  formatDayTradeIntCurrency,
+  round2,
+} from '../utils/dayTradeMath';
+import { formatMonthLabel } from '../utils/financeMath';
+
+interface DayTradeViewProps {
+  trades: StockTrade[];
+}
+
+type DonutTab = 'profit' | 'loss';
+
+const PROFIT_RED_PALETTE = [
+  '#be123c',
+  '#e11d48',
+  '#f43f5e',
+  '#dc2626',
+  '#ef4444',
+  '#fb7185',
+  '#f87171',
+  '#fda4af',
+];
+
+const LOSS_GREEN_PALETTE = [
+  '#047857',
+  '#059669',
+  '#10b981',
+  '#16a34a',
+  '#22c55e',
+  '#34d399',
+  '#4ade80',
+  '#6ee7b7',
+];
+
+function getPnLTextColorClass(value: number): string {
+  const rounded = Math.round(value);
+  if (rounded > 0) return 'text-rose-600 dark:text-rose-400';
+  if (rounded < 0) return 'text-emerald-600 dark:text-emerald-400';
+  return 'text-slate-500 dark:text-zinc-400';
+}
+
+interface DayTradeDonutSlice {
+  symbol: string;
+  name: string;
+  label: string;
+  rawPnL: number;
+  amount: number;
+  percentage: number;
+  dayCount: number;
+  color: string;
+}
+
+export function DayTradeView({ trades }: DayTradeViewProps) {
+  const today = getTaipeiToday();
+  const currentMonth = today.slice(0, 7);
+
+  const availableMonths = useMemo(
+    () => buildDayTradeAvailableMonths(trades, currentMonth),
+    [trades, currentMonth]
+  );
+
+  const [monthFilter, setMonthFilter] = useState<string>(currentMonth);
+  const [donutTab, setDonutTab] = useState<DonutTab>('profit');
+  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
+  const [hoveredSymbol, setHoveredSymbol] = useState<string | null>(null);
+  const [expandedDates, setExpandedDates] = useState<Record<string, boolean>>({});
+
+  const effectiveMonth = availableMonths.includes(monthFilter)
+    ? monthFilter
+    : availableMonths[0] ?? currentMonth;
+
+  const currentMonthIdx = availableMonths.indexOf(effectiveMonth);
+  const canGoPrevMonth =
+    currentMonthIdx >= 0 && currentMonthIdx < availableMonths.length - 1;
+  const canGoNextMonth = currentMonthIdx > 0;
+
+  const handleSelectMonth = (nextMonth: string) => {
+    setMonthFilter(nextMonth);
+    setSelectedSymbol(null);
+    setHoveredSymbol(null);
+    setExpandedDates({});
+  };
+
+  const handleStepMonth = (delta: -1 | 1) => {
+    // availableMonths is descending (newest first), so delta = -1 moves forward in index (older)
+    const nextIdx = delta === -1 ? currentMonthIdx + 1 : currentMonthIdx - 1;
+    if (nextIdx >= 0 && nextIdx < availableMonths.length) {
+      handleSelectMonth(availableMonths[nextIdx]);
+    }
+  };
+
+  const todayPnL = useMemo(() => {
+    const todayTrades = trades.filter((t) => t.date === today);
+    return computeDayTradePnL(todayTrades).summary.netPnL;
+  }, [trades, today]);
+
+  const monthResult = useMemo(
+    () => computeDayTradePnL(trades, effectiveMonth),
+    [trades, effectiveMonth]
+  );
+
+  const profitSlices = useMemo<DayTradeDonutSlice[]>(() => {
+    const winners = monthResult.bySymbol
+      .filter((s) => s.totalPnL > 0)
+      .sort((a, b) => b.totalPnL - a.totalPnL);
+    const total = winners.reduce((sum, s) => sum + s.totalPnL, 0);
+    return winners.map((s, idx) => ({
+      symbol: s.symbol,
+      name: s.name,
+      label: s.name && s.name !== s.symbol ? `${s.symbol} ${s.name}` : s.symbol,
+      rawPnL: s.totalPnL,
+      amount: s.totalPnL,
+      percentage: total > 0 ? (s.totalPnL / total) * 100 : 0,
+      dayCount: s.dayCount,
+      color: PROFIT_RED_PALETTE[idx % PROFIT_RED_PALETTE.length],
+    }));
+  }, [monthResult.bySymbol]);
+
+  const lossSlices = useMemo<DayTradeDonutSlice[]>(() => {
+    const losers = monthResult.bySymbol
+      .filter((s) => s.totalPnL < 0)
+      .sort((a, b) => Math.abs(b.totalPnL) - Math.abs(a.totalPnL));
+    const total = losers.reduce((sum, s) => sum + Math.abs(s.totalPnL), 0);
+    return losers.map((s, idx) => {
+      const absVal = Math.abs(s.totalPnL);
+      return {
+        symbol: s.symbol,
+        name: s.name,
+        label: s.name && s.name !== s.symbol ? `${s.symbol} ${s.name}` : s.symbol,
+        rawPnL: s.totalPnL,
+        amount: absVal,
+        percentage: total > 0 ? (absVal / total) * 100 : 0,
+        dayCount: s.dayCount,
+        color: LOSS_GREEN_PALETTE[idx % LOSS_GREEN_PALETTE.length],
+      };
+    });
+  }, [monthResult.bySymbol]);
+
+  const activeSlices = donutTab === 'profit' ? profitSlices : lossSlices;
+
+  const barData = useMemo(
+    () => buildMonthlyDayTradeBars(monthResult.days, effectiveMonth),
+    [monthResult.days, effectiveMonth]
+  );
+
+  const filteredDays = useMemo(() => {
+    if (!selectedSymbol) return monthResult.days;
+    return monthResult.days
+      .map((day) => {
+        const items = day.items.filter((it) => it.symbol === selectedSymbol);
+        if (items.length === 0) return null;
+        return {
+          date: day.date,
+          stockCount: items.length,
+          totalPnL: round2(items.reduce((sum, it) => sum + it.pnl, 0)),
+          items,
+        };
+      })
+      .filter((d): d is NonNullable<typeof d> => d !== null);
+  }, [monthResult.days, selectedSymbol]);
+
+  const handleToggleSymbolFilter = (sym: string) => {
+    setSelectedSymbol((prev) => (prev === sym ? null : sym));
+  };
+
+  const handleToggleDateExpand = (date: string) => {
+    setExpandedDates((prev) => ({ ...prev, [date]: !prev[date] }));
+  };
+
+  const selectedSymbolLabel = useMemo(() => {
+    if (!selectedSymbol) return '';
+    const hit = monthResult.bySymbol.find((s) => s.symbol === selectedSymbol);
+    if (!hit || !hit.name || hit.name === hit.symbol) return selectedSymbol;
+    return `${hit.symbol} ${hit.name}`;
+  }, [selectedSymbol, monthResult.bySymbol]);
+
+  return (
+    <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6 pb-24 lg:pb-8">
+      {/* Month Picker Bar (matching FinanceView 歷史統計月份) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900">
+        <span className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+          當沖損益統計
+        </span>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <label
+            htmlFor="daytrade-month-filter"
+            className="text-xs font-medium text-slate-500 dark:text-zinc-400 whitespace-nowrap mr-1"
+          >
+            歷史統計月份
+          </label>
+          <button
+            type="button"
+            onClick={() => handleStepMonth(-1)}
+            disabled={!canGoPrevMonth}
+            aria-label="上一個月"
+            className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-35 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300"
+          >
+            <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+          </button>
+          <select
+            id="daytrade-month-filter"
+            value={effectiveMonth}
+            onChange={(e) => handleSelectMonth(e.target.value)}
+            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-mono tabular-nums text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+          >
+            {availableMonths.map((ym) => (
+              <option key={ym} value={ym}>
+                {formatMonthLabel(ym)}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => handleStepMonth(1)}
+            disabled={!canGoNextMonth}
+            aria-label="下一個月"
+            className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-35 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300"
+          >
+            <ChevronRight className="h-4 w-4" aria-hidden="true" />
+          </button>
+
+          {effectiveMonth !== currentMonth && (
+            <button
+              type="button"
+              onClick={() => handleSelectMonth(currentMonth)}
+              className="ml-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-blue-600 hover:bg-blue-50 whitespace-nowrap dark:border-zinc-700 dark:bg-zinc-950 dark:text-blue-400"
+            >
+              回到本月
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Three Summary Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="text-xs text-slate-500 dark:text-zinc-400">
+            今日當沖損益（{today}）
+          </div>
+          <div
+            className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${getPnLTextColorClass(
+              todayPnL
+            )}`}
+          >
+            {formatDayTradeIntCurrency(todayPnL)}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="text-xs text-slate-500 dark:text-zinc-400">
+            本月當沖損益（{formatMonthLabel(effectiveMonth)}）
+          </div>
+          <div
+            className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${getPnLTextColorClass(
+              monthResult.summary.netPnL
+            )}`}
+          >
+            {formatDayTradeIntCurrency(monthResult.summary.netPnL)}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="text-xs text-slate-500 dark:text-zinc-400">
+            本月勝率
+          </div>
+          <div className="mt-1 flex items-baseline gap-2">
+            <span className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-zinc-50">
+              {monthResult.summary.tradingDays > 0
+                ? `${monthResult.summary.winRate.toFixed(1)}%`
+                : '0%'}
+            </span>
+            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-zinc-400">
+              {monthResult.summary.winDays} 勝 {monthResult.summary.lossDays} 敗
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Empty State for Entire Month */}
+      {monthResult.days.length === 0 ? (
+        <div className="rounded-xl border border-slate-200 bg-white px-6 py-14 text-center dark:border-zinc-800 dark:bg-zinc-900">
+          <TrendingUp
+            className="mx-auto h-8 w-8 text-slate-300 dark:text-zinc-600 mb-3"
+            aria-hidden="true"
+          />
+          <p className="text-sm font-medium text-slate-700 dark:text-zinc-300">
+            本月尚無當沖紀錄。同一天對同一檔股票有買進也有賣出，才會計入當沖。
+          </p>
+        </div>
+      ) : (
+        <>
+          {/* Donut Chart Section */}
+          <section
+            aria-label="個股當沖損益占比"
+            className="rounded-xl border border-slate-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-zinc-800">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-zinc-100">
+                  個股當沖損益占比
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                  {formatMonthLabel(effectiveMonth)} · 點擊扇形或圖例可篩選下方每日明細；再點一次取消篩選
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                {selectedSymbol && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSymbol(null)}
+                    className="text-xs font-medium text-blue-700 hover:underline whitespace-nowrap dark:text-blue-400"
+                  >
+                    取消篩選（{selectedSymbol}）
+                  </button>
+                )}
+
+                <div
+                  role="tablist"
+                  aria-label="切換獲利或虧損分布"
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-zinc-800"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={donutTab === 'profit'}
+                    onClick={() => setDonutTab('profit')}
+                    className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                      donutTab === 'profit'
+                        ? 'bg-white text-rose-600 shadow-xs dark:bg-zinc-900 dark:text-rose-400'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-zinc-300'
+                    }`}
+                  >
+                    獲利
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={donutTab === 'loss'}
+                    onClick={() => setDonutTab('loss')}
+                    className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                      donutTab === 'loss'
+                        ? 'bg-white text-emerald-600 shadow-xs dark:bg-zinc-900 dark:text-emerald-400'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-zinc-300'
+                    }`}
+                  >
+                    虧損
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {activeSlices.length === 0 ? (
+              <div className="flex flex-col items-center justify-center py-10 text-center">
+                <PieChartIcon
+                  className="h-8 w-8 text-slate-300 dark:text-zinc-600 mb-2"
+                  aria-hidden="true"
+                />
+                <p className="text-sm font-medium text-slate-600 dark:text-zinc-300">
+                  {formatMonthLabel(effectiveMonth)} 尚無
+                  {donutTab === 'profit' ? '獲利' : '虧損'}的當沖個股
+                </p>
+                <p className="text-xs text-slate-400 dark:text-zinc-500 mt-1">
+                  切換上方「獲利／虧損」頁籤或調整統計月份以檢視其他資料
+                </p>
+              </div>
+            ) : (
+              <div className="mt-4 grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+                {/* Donut Chart */}
+                <div className="lg:col-span-5 relative h-64 min-h-[256px] w-full min-w-0">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={activeSlices}
+                        dataKey="amount"
+                        nameKey="label"
+                        cx="50%"
+                        cy="50%"
+                        innerRadius="58%"
+                        outerRadius="86%"
+                        paddingAngle={2}
+                        stroke="#ffffff"
+                        strokeWidth={2}
+                        onMouseEnter={(_, idx) => {
+                          const item = activeSlices[idx];
+                          if (item) setHoveredSymbol(item.symbol);
+                        }}
+                        onMouseLeave={() => setHoveredSymbol(null)}
+                        onClick={(_, idx) => {
+                          const item = activeSlices[idx];
+                          if (item) handleToggleSymbolFilter(item.symbol);
+                        }}
+                      >
+                        {activeSlices.map((slice) => {
+                          const isDimmed =
+                            (hoveredSymbol && hoveredSymbol !== slice.symbol) ||
+                            (!hoveredSymbol &&
+                              selectedSymbol &&
+                              selectedSymbol !== slice.symbol);
+                          return (
+                            <Cell
+                              key={slice.symbol}
+                              fill={slice.color}
+                              fillOpacity={isDimmed ? 0.35 : 1}
+                              className="cursor-pointer transition-opacity duration-150"
+                            />
+                          );
+                        })}
+                      </Pie>
+                      <Tooltip
+                        formatter={(_value: unknown, _name: unknown, props: any) => {
+                          const payload = props?.payload as
+                            | DayTradeDonutSlice
+                            | undefined;
+                          if (!payload) return ['', ''];
+                          return [
+                            `${formatDayTradeIntCurrency(payload.rawPnL)} (${payload.percentage.toFixed(1)}%)`,
+                            payload.label,
+                          ];
+                        }}
+                        contentStyle={{
+                          backgroundColor: '#ffffff',
+                          borderColor: '#e2e8f0',
+                          borderRadius: '0.5rem',
+                          fontSize: '12px',
+                          fontFamily: 'var(--font-sans)',
+                          color: '#0f172a',
+                          boxShadow: '0 4px 12px rgba(15, 23, 42, 0.12)',
+                        }}
+                      />
+                    </PieChart>
+                  </ResponsiveContainer>
+
+                  {/* Center Metric Overlay */}
+                  <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-6">
+                    <span className="text-xs text-slate-400 dark:text-zinc-400">
+                      本月當沖淨損益
+                    </span>
+                    <span
+                      className={`mt-0.5 text-lg font-semibold font-mono tabular-nums ${getPnLTextColorClass(
+                        monthResult.summary.netPnL
+                      )}`}
+                    >
+                      {formatDayTradeIntCurrency(monthResult.summary.netPnL)}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Right Legend List */}
+                <div className="lg:col-span-7 divide-y divide-slate-100 dark:divide-zinc-800">
+                  {activeSlices.map((slice) => {
+                    const isSelected = selectedSymbol === slice.symbol;
+                    const isHovered = hoveredSymbol === slice.symbol;
+                    return (
+                      <button
+                        key={slice.symbol}
+                        type="button"
+                        onMouseEnter={() => setHoveredSymbol(slice.symbol)}
+                        onMouseLeave={() => setHoveredSymbol(null)}
+                        onClick={() => handleToggleSymbolFilter(slice.symbol)}
+                        className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 text-left transition-colors rounded-lg ${
+                          isSelected
+                            ? 'bg-slate-100 dark:bg-zinc-800'
+                            : isHovered
+                            ? 'bg-slate-50 dark:bg-zinc-800/50'
+                            : 'hover:bg-slate-50 dark:hover:bg-zinc-800/40'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span
+                            className="h-2.5 w-2.5 rounded-xs shrink-0"
+                            style={{ backgroundColor: slice.color }}
+                            aria-hidden="true"
+                          />
+                          <span className="text-sm font-medium text-slate-900 dark:text-zinc-100 truncate">
+                            {slice.label}
+                          </span>
+                          <span className="text-xs text-slate-400 dark:text-zinc-400 font-mono tabular-nums whitespace-nowrap">
+                            {slice.dayCount} 天
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums">
+                          <span
+                            className={`text-sm font-semibold ${getPnLTextColorClass(
+                              slice.rawPnL
+                            )}`}
+                          >
+                            {formatDayTradeIntCurrency(slice.rawPnL)}
+                          </span>
+                          <span className="w-14 text-right text-xs text-slate-500 dark:text-zinc-400">
+                            {slice.percentage.toFixed(1)}%
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Daily Bar Chart Section */}
+          <section
+            aria-label="每日當沖損益長條圖"
+            className="rounded-xl border border-slate-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900"
+          >
+            <div className="pb-4 border-b border-slate-200 dark:border-zinc-800">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-zinc-100">
+                每日當沖損益長條圖
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                {formatMonthLabel(effectiveMonth)} · 1 日至月底每日損益分布（無當沖日不顯示長條）
+              </p>
+            </div>
+
+            <div className="mt-4 h-64 w-full min-w-0">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={barData}
+                  margin={{ top: 10, right: 12, left: 4, bottom: 4 }}
+                >
+                  <CartesianGrid
+                    strokeDasharray="3 3"
+                    vertical={false}
+                    stroke="#e2e8f0"
+                  />
+                  <XAxis
+                    dataKey="day"
+                    tick={{ fontSize: 11, fill: '#64748b' }}
+                    tickLine={false}
+                    axisLine={{ stroke: '#cbd5e1' }}
+                    interval="preserveStartEnd"
+                  />
+                  <YAxis
+                    width={58}
+                    tick={{ fontSize: 11, fill: '#64748b' }}
+                    tickLine={false}
+                    axisLine={false}
+                    tickFormatter={(val) =>
+                      Math.round(Number(val)).toLocaleString('zh-TW')
+                    }
+                  />
+                  <ReferenceLine y={0} stroke="#94a3b8" />
+                  <Tooltip
+                    formatter={(value: unknown) => {
+                      if (value === null || value === undefined) return ['無當沖', ''];
+                      return [formatDayTradeIntCurrency(Number(value)), '當沖損益'];
+                    }}
+                    labelFormatter={(_label: unknown, payload: any) => {
+                      const date = payload?.[0]?.payload?.date;
+                      return date ? `日期：${date}` : '';
+                    }}
+                    contentStyle={{
+                      backgroundColor: '#ffffff',
+                      borderColor: '#e2e8f0',
+                      borderRadius: '0.5rem',
+                      fontSize: '12px',
+                      fontFamily: 'var(--font-sans)',
+                      color: '#0f172a',
+                      boxShadow: '0 4px 12px rgba(15, 23, 42, 0.12)',
+                    }}
+                  />
+                  <Bar dataKey="pnl" radius={[3, 3, 0, 0]} maxBarSize={22}>
+                    {barData.map((entry) => (
+                      <Cell
+                        key={entry.date}
+                        fill={
+                          entry.pnl !== null && entry.pnl < 0
+                            ? '#059669'
+                            : '#e11d48'
+                        }
+                      />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </section>
+
+          {/* Daily Breakdown Table */}
+          <section aria-label="每日當沖明細表" className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-zinc-100">
+                每日當沖明細
+              </h2>
+              {selectedSymbol && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedSymbol(null)}
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-blue-400"
+                >
+                  僅顯示 {selectedSymbolLabel} · 點擊取消篩選
+                </button>
+              )}
+            </div>
+
+            <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400">
+                    <th className="px-4 py-2.5 whitespace-nowrap">日期</th>
+                    <th className="px-4 py-2.5 text-right whitespace-nowrap">
+                      當沖檔數
+                    </th>
+                    <th className="px-4 py-2.5 text-right whitespace-nowrap">
+                      當日損益
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-sm dark:divide-zinc-800/80">
+                  {filteredDays.map((day) => {
+                    const isExpanded = Boolean(expandedDates[day.date]);
+                    return (
+                      <Fragment key={day.date}>
+                        <tr
+                          onClick={() => handleToggleDateExpand(day.date)}
+                          className="cursor-pointer hover:bg-slate-50/70 dark:hover:bg-zinc-800/30"
+                        >
+                          <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-700 dark:text-zinc-200 whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1.5">
+                              {isExpanded ? (
+                                <ChevronDown
+                                  className="h-3.5 w-3.5 text-slate-400"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <ChevronRight
+                                  className="h-3.5 w-3.5 text-slate-400"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              {day.date}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700 dark:text-zinc-200 whitespace-nowrap">
+                            {day.stockCount} 檔
+                          </td>
+                          <td
+                            className={`px-4 py-3 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${getPnLTextColorClass(
+                              day.totalPnL
+                            )}`}
+                          >
+                            {formatDayTradeIntCurrency(day.totalPnL)}
+                          </td>
+                        </tr>
+
+                        {isExpanded && (
+                          <tr className="bg-slate-50/70 dark:bg-zinc-950/50">
+                            <td colSpan={3} className="px-4 py-3">
+                              <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
+                                <table className="w-full text-left border-collapse text-xs">
+                                  <thead>
+                                    <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400">
+                                      <th className="px-3 py-2 whitespace-nowrap">
+                                        代號
+                                      </th>
+                                      <th className="px-3 py-2 whitespace-nowrap">
+                                        名稱
+                                      </th>
+                                      <th className="px-3 py-2 text-right whitespace-nowrap">
+                                        配對股數
+                                      </th>
+                                      <th className="px-3 py-2 text-right whitespace-nowrap">
+                                        買進均價
+                                      </th>
+                                      <th className="px-3 py-2 text-right whitespace-nowrap">
+                                        賣出均價
+                                      </th>
+                                      <th className="px-3 py-2 text-right whitespace-nowrap">
+                                        手續費與稅
+                                      </th>
+                                      <th className="px-3 py-2 text-right whitespace-nowrap">
+                                        損益
+                                      </th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
+                                    {day.items.map((item) => (
+                                      <tr key={`${day.date}-${item.symbol}`}>
+                                        <td className="px-3 py-2 font-mono font-semibold text-blue-600 dark:text-blue-400 whitespace-nowrap">
+                                          {item.symbol}
+                                        </td>
+                                        <td className="px-3 py-2 text-slate-900 dark:text-zinc-100 whitespace-nowrap">
+                                          {item.name}
+                                        </td>
+                                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-zinc-200 whitespace-nowrap">
+                                          {item.matchedShares.toLocaleString(
+                                            'zh-TW'
+                                          )}{' '}
+                                          股
+                                        </td>
+                                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-zinc-200 whitespace-nowrap">
+                                          {formatDayTradeAvgPrice(
+                                            item.avgBuyPrice
+                                          )}
+                                        </td>
+                                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-zinc-200 whitespace-nowrap">
+                                          {formatDayTradeAvgPrice(
+                                            item.avgSellPrice
+                                          )}
+                                        </td>
+                                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-500 dark:text-zinc-400 whitespace-nowrap">
+                                          $
+                                          {Math.round(
+                                            item.feesAndTax
+                                          ).toLocaleString('zh-TW')}
+                                        </td>
+                                        <td
+                                          className={`px-3 py-2 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${getPnLTextColorClass(
+                                            item.pnl
+                                          )}`}
+                                        >
+                                          {formatDayTradeIntCurrency(item.pnl)}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
+      )}
+    </div>
+  );
+}

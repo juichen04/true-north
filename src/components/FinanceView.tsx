@@ -8,7 +8,6 @@ import {
   FileSpreadsheet,
   Pencil,
   Plus,
-  Search,
   Tags,
   Trash2,
   X,
@@ -118,9 +117,7 @@ export function FinanceView({
     clampFinanceMonth(currentMonth, maxMonth, MIN_FINANCE_MONTH)
   );
   const [typeFilter, setTypeFilter] = useState<'all' | TransactionType>('all');
-  const [accountFilter, setAccountFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState('');
 
   // Account Modal
   const [accountModalOpen, setAccountModalOpen] = useState(false);
@@ -241,30 +238,7 @@ export function FinanceView({
     ).length;
   }, [deletingAccount, transactions]);
 
-  const txFilterCategoryOptions = useMemo(() => {
-    const set = new Set<string>();
-    if (typeFilter === 'expense') {
-      expenseCategories.forEach((c) => set.add(c));
-    } else if (typeFilter === 'income') {
-      incomeCategories.forEach((c) => set.add(c));
-    } else if (typeFilter === 'transfer') {
-      set.add('帳戶互轉');
-    } else {
-      expenseCategories.forEach((c) => set.add(c));
-      incomeCategories.forEach((c) => set.add(c));
-    }
-    for (const tx of transactions) {
-      if (!tx.category) continue;
-      if (typeFilter === 'all' || tx.type === typeFilter) {
-        set.add(tx.category);
-      }
-    }
-    if (categoryFilter) set.add(categoryFilter);
-    return Array.from(set);
-  }, [typeFilter, expenseCategories, incomeCategories, transactions, categoryFilter]);
-
   const filteredTransactions = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
     return transactions
       .filter((tx) => {
         if (monthFilter && !tx.date.startsWith(monthFilter)) return false;
@@ -272,42 +246,13 @@ export function FinanceView({
         if (categoryFilter && tx.category !== categoryFilter) {
           return false;
         }
-        if (accountFilter === '__deleted__') {
-          if (!isDeletedAccountTransaction(tx)) return false;
-        } else if (
-          accountFilter !== 'all' &&
-          tx.accountId !== accountFilter &&
-          tx.toAccountId !== accountFilter
-        ) {
-          return false;
-        }
-        if (q) {
-          const sourceLabel = tx.accountId
-            ? accountNameMap.get(tx.accountId) ?? tx.accountName ?? ''
-            : `${tx.accountName ?? ''}(已刪除)`;
-          const destLabel = tx.toAccountId
-            ? accountNameMap.get(tx.toAccountId) ?? tx.toAccountName ?? ''
-            : tx.type === 'transfer'
-            ? `${tx.toAccountName ?? ''}(已刪除)`
-            : '';
-          const hay = `${tx.category} ${tx.note ?? ''} ${sourceLabel} ${destLabel}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
         return true;
       })
       .sort((a, b) => {
         if (a.date !== b.date) return b.date.localeCompare(a.date);
         return b.createdAt.localeCompare(a.createdAt);
       });
-  }, [
-    transactions,
-    monthFilter,
-    typeFilter,
-    categoryFilter,
-    accountFilter,
-    searchQuery,
-    accountNameMap,
-  ]);
+  }, [transactions, monthFilter, typeFilter, categoryFilter]);
 
   const currentMonthIdx = availableMonths.indexOf(monthFilter);
   const canGoPrevMonth =
@@ -819,7 +764,7 @@ export function FinanceView({
           selectedCategory={categoryFilter}
           onSelectCategory={(cat) => {
             setCategoryFilter(cat);
-            if (cat) setTypeFilter('expense');
+            setTypeFilter(cat ? 'expense' : 'all');
           }}
           onBatchUpdateCategory={onBatchUpdateCategory}
           onBatchDeleteTransactions={onBatchDeleteTransactions}
@@ -958,94 +903,6 @@ export function FinanceView({
 
         {/* Transactions Table Section */}
         <section aria-label="收支與轉帳明細" className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <h2 className="text-base font-semibold text-slate-900">
-                {formatMonthLabel(monthFilter)} 交易明細紀錄
-              </h2>
-              <span className="text-xs font-mono tabular-nums text-slate-800">
-                · 共 {filteredTransactions.length} 筆
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-                {(
-                  [
-                    { id: 'all', label: '全部' },
-                    { id: 'expense', label: '支出' },
-                    { id: 'income', label: '收入' },
-                    { id: 'transfer', label: '帳戶互轉' },
-                  ] as const
-                ).map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => {
-                      setTypeFilter(t.id);
-                      if (t.id !== 'all') setCategoryFilter(null);
-                    }}
-                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                      typeFilter === t.id
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {t.label}
-                  </button>
-                ))}
-              </div>
-
-              <select
-                aria-label="依分類篩選"
-                value={categoryFilter ?? 'all'}
-                onChange={(e) =>
-                  setCategoryFilter(
-                    e.target.value === 'all' ? null : e.target.value
-                  )
-                }
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
-              >
-                <option value="all">所有分類</option>
-                {txFilterCategoryOptions.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="依帳戶篩選"
-                value={accountFilter}
-                onChange={(e) => setAccountFilter(e.target.value)}
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
-              >
-                <option value="all">所有帳戶</option>
-                {accounts.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.name}
-                  </option>
-                ))}
-                <option value="__deleted__">已刪除帳戶</option>
-              </select>
-
-              <div className="relative">
-                <Search
-                  className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400"
-                  aria-hidden="true"
-                />
-                <input
-                  type="search"
-                  aria-label="搜尋交易備註或分類"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="搜尋備註或分類..."
-                  className="rounded-lg border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
-                />
-              </div>
-            </div>
-          </div>
-
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
             {filteredTransactions.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-500">

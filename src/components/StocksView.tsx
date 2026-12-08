@@ -1,58 +1,22 @@
 import {
   AlertTriangle,
-  Calculator,
   Pencil,
   Plus,
   Search,
-  Settings2,
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import type { Account, StockSide, StockTrade, Transaction } from '../types/lifeos';
 import {
-  calculateTaiwanStockCosts,
   computeStockPortfolio,
   formatCurrency,
+  parseOptionalStockFee,
   validateStockTradesChronology,
+  validateStockUnitPrice,
 } from '../utils/financeMath';
 import { getTaipeiToday } from '../services/storageService';
-
-const STOCK_SETTINGS_KEY = 'lifeos_stock_fee_settings_v1';
-
-interface StockFeeSettings {
-  feeDiscount: number; // e.g. 0.6 for 6折
-  minFee: number; // 20 (整股) or 1 (零股)
-}
-
-function loadStockFeeSettings(): StockFeeSettings {
-  if (typeof window === 'undefined') return { feeDiscount: 0.6, minFee: 20 };
-  try {
-    const raw = window.localStorage.getItem(STOCK_SETTINGS_KEY);
-    if (!raw) return { feeDiscount: 0.6, minFee: 20 };
-    const parsed = JSON.parse(raw);
-    const feeDiscount = Number(parsed?.feeDiscount);
-    const minFee = Number(parsed?.minFee);
-    return {
-      feeDiscount:
-        Number.isFinite(feeDiscount) && feeDiscount > 0 && feeDiscount <= 1
-          ? feeDiscount
-          : 0.6,
-      minFee: Number.isFinite(minFee) && minFee >= 0 ? minFee : 20,
-    };
-  } catch {
-    return { feeDiscount: 0.6, minFee: 20 };
-  }
-}
-
-function saveStockFeeSettings(settings: StockFeeSettings) {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(STOCK_SETTINGS_KEY, JSON.stringify(settings));
-  } catch {
-    // Ignore storage quota errors
-  }
-}
+import { DayTradeView } from './DayTradeView';
 
 interface StocksViewProps {
   trades: StockTrade[];
@@ -83,23 +47,13 @@ export function StocksView({
   onUpdatePrice,
 }: StocksViewProps) {
   const today = getTaipeiToday();
+  const [activeSubTab, setActiveSubTab] = useState<'holdings' | 'daytrade'>(
+    'holdings'
+  );
   const [search, setSearch] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingTrade, setEditingTrade] = useState<StockTrade | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
-
-  // Persisted brokerage fee settings (default 6折, min 20元)
-  const [feeSettings, setFeeSettings] = useState<StockFeeSettings>(() =>
-    loadStockFeeSettings()
-  );
-  const [discountInputZhe, setDiscountInputZhe] = useState(() =>
-    String(Math.round(loadStockFeeSettings().feeDiscount * 100) / 10)
-  );
-
-  useEffect(() => {
-    saveStockFeeSettings(feeSettings);
-  }, [feeSettings]);
 
   // Trade form state
   const [side, setSide] = useState<StockSide>('buy');
@@ -108,15 +62,8 @@ export function StocksView({
   const [date, setDate] = useState(today);
   const [shares, setShares] = useState('');
   const [price, setPrice] = useState('');
-  const [fee, setFee] = useState('20');
-  const [tax, setTax] = useState('0');
+  const [fee, setFee] = useState('');
   const [note, setNote] = useState('');
-  const [isEtf, setIsEtf] = useState(false);
-  const [useOddLotMinFee, setUseOddLotMinFee] = useState(
-    feeSettings.minFee === 1
-  );
-  const [feeOverridden, setFeeOverridden] = useState(false);
-  const [taxOverridden, setTaxOverridden] = useState(false);
 
   // Optional linked account cashflow (DEFAULT OFF)
   const [linkAccount, setLinkAccount] = useState(false);
@@ -169,43 +116,6 @@ export function StocksView({
       ? (portfolio.totalUnrealizedPnL / portfolio.totalInvested) * 100
       : 0;
 
-  // Auto-calculate fee & tax when inputs change unless manually overridden
-  useEffect(() => {
-    if (!modalOpen) return;
-    if (side === 'dividend') {
-      if (!feeOverridden) setFee('0');
-      if (!taxOverridden) setTax('0');
-      return;
-    }
-
-    const sh = Number(shares);
-    const pr = Number(price);
-    if (Number.isNaN(sh) || Number.isNaN(pr) || sh <= 0 || pr <= 0) return;
-
-    const effectiveMinFee = useOddLotMinFee ? 1 : feeSettings.minFee;
-    const calc = calculateTaiwanStockCosts({
-      side,
-      shares: sh,
-      price: pr,
-      feeDiscount: feeSettings.feeDiscount,
-      minFee: effectiveMinFee,
-      isEtf,
-    });
-    if (!feeOverridden) setFee(String(calc.fee));
-    if (!taxOverridden) setTax(String(calc.tax));
-  }, [
-    modalOpen,
-    side,
-    shares,
-    price,
-    isEtf,
-    useOddLotMinFee,
-    feeSettings.feeDiscount,
-    feeSettings.minFee,
-    feeOverridden,
-    taxOverridden,
-  ]);
-
   const openModal = () => {
     setEditingTrade(null);
     setSide('buy');
@@ -214,12 +124,7 @@ export function StocksView({
     setDate(today);
     setShares('');
     setPrice('');
-    setIsEtf(false);
-    setUseOddLotMinFee(feeSettings.minFee === 1);
-    setFee(String(feeSettings.minFee));
-    setTax('0');
-    setFeeOverridden(false);
-    setTaxOverridden(false);
+    setFee('');
     setNote('');
     setLinkAccount(false);
     setLinkedAccountId(defaultBrokerageAccountId);
@@ -235,17 +140,7 @@ export function StocksView({
     setDate(trade.date);
     setShares(String(trade.shares));
     setPrice(String(trade.price));
-    const guessEtf =
-      trade.symbol.startsWith('00') ||
-      (trade.side === 'sell' &&
-        trade.shares * trade.price > 0 &&
-        Math.abs(trade.tax - Math.floor(trade.shares * trade.price * 0.001)) <= 2);
-    setIsEtf(guessEtf);
-    setUseOddLotMinFee(trade.fee > 0 && trade.fee < 20);
-    setFee(String(trade.fee));
-    setTax(String(trade.tax));
-    setFeeOverridden(true);
-    setTaxOverridden(true);
+    setFee(trade.fee > 0 ? String(trade.fee) : '');
     setNote(trade.note ?? '');
     const existingLinkedTx = transactions.find(
       (t) => t.stockTradeId === trade.id && Boolean(t.accountId)
@@ -265,30 +160,6 @@ export function StocksView({
     setModalOpen(true);
   };
 
-  const handleAutoCalcFeeTax = () => {
-    setFeeOverridden(false);
-    setTaxOverridden(false);
-    if (side === 'dividend') {
-      setFee('0');
-      setTax('0');
-      return;
-    }
-    const sh = Number(shares);
-    const pr = Number(price);
-    if (Number.isNaN(sh) || Number.isNaN(pr) || sh <= 0 || pr <= 0) return;
-    const effectiveMinFee = useOddLotMinFee ? 1 : feeSettings.minFee;
-    const calc = calculateTaiwanStockCosts({
-      side,
-      shares: sh,
-      price: pr,
-      feeDiscount: feeSettings.feeDiscount,
-      minFee: effectiveMinFee,
-      isEtf,
-    });
-    setFee(String(calc.fee));
-    setTax(String(calc.tax));
-  };
-
   const handleAttemptDeleteTrade = (trade: StockTrade) => {
     setDeleteError(null);
     const remaining = trades.filter((t) => t.id !== trade.id);
@@ -303,24 +174,10 @@ export function StocksView({
     onDeleteTrade(trade.id);
   };
 
-  const handleDiscountChange = (val: string) => {
-    setDiscountInputZhe(val);
-    const zhe = Number(val);
-    if (!Number.isNaN(zhe) && zhe > 0 && zhe <= 10) {
-      setFeeSettings((prev) => ({
-        ...prev,
-        feeDiscount: Math.round((zhe / 10) * 10000) / 10000,
-      }));
-    }
-  };
-
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const sym = symbol.trim().toUpperCase();
     const sh = Number(shares);
-    const pr = Number(price);
-    const fe = Number(fee || '0');
-    const tx = Number(tax || '0');
 
     if (!sym) {
       setFormError('請輸入股票代號');
@@ -330,20 +187,25 @@ export function StocksView({
       setFormError('股數必須大於 0');
       return;
     }
-    if (Number.isNaN(pr) || pr <= 0) {
-      setFormError(
-        side === 'dividend' ? '每股股利必須大於 0' : '成交單價必須大於 0'
-      );
+
+    const priceValidation = validateStockUnitPrice(price, side);
+    if (!priceValidation.valid) {
+      setFormError(priceValidation.message);
       return;
     }
-    if (Number.isNaN(fe) || fe < 0 || Number.isNaN(tx) || tx < 0) {
-      setFormError('手續費與交易稅不可為負數');
+
+    const feeValidation = parseOptionalStockFee(fee);
+    if (!feeValidation.valid) {
+      setFormError(feeValidation.message);
       return;
     }
+
     if (linkAccount && !linkedAccountId) {
       setFormError('請選擇要連動的資金帳戶，或取消勾選連動帳戶');
       return;
     }
+
+    const preservedTax = editingTrade ? editingTrade.tax : 0;
 
     const tradePayload: Omit<StockTrade, 'id' | 'createdAt'> = {
       symbol: sym,
@@ -351,9 +213,9 @@ export function StocksView({
       date,
       side,
       shares: sh,
-      price: pr,
-      fee: fe,
-      tax: tx,
+      price: priceValidation.price,
+      fee: feeValidation.fee,
+      tax: preservedTax,
       note: note.trim(),
     };
 
@@ -389,8 +251,8 @@ export function StocksView({
     Number(shares) > 0 && Number(price) > 0
       ? Number(shares) * Number(price)
       : 0;
-  const previewFee = Math.max(0, Number(fee || '0') || 0);
-  const previewTax = Math.max(0, Number(tax || '0') || 0);
+  const previewFee = Math.max(0, Number(fee.trim() || '0') || 0);
+  const previewTax = editingTrade ? editingTrade.tax : 0;
   const previewSettlement =
     side === 'buy'
       ? previewGross + previewFee + previewTax
@@ -422,16 +284,6 @@ export function StocksView({
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setSettingsOpen((prev) => !prev)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 whitespace-nowrap"
-          >
-            <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
-            費率設定（{Math.round(feeSettings.feeDiscount * 100) / 10} 折 · 最低{' '}
-            {feeSettings.minFee} 元）
-          </button>
-
-          <button
-            type="button"
             onClick={openModal}
             className="inline-flex items-center gap-2 rounded-lg bg-btn px-4 py-2 text-sm font-medium text-white hover:bg-btn-hover transition-colors whitespace-nowrap shrink-0"
           >
@@ -441,79 +293,48 @@ export function StocksView({
         </div>
       </header>
 
-      {/* Fee Settings Panel */}
-      {settingsOpen && (
-        <div className="border-b border-slate-200 bg-slate-50 px-6 py-3 dark:border-zinc-800 dark:bg-zinc-900/60">
-          <div className="flex flex-wrap items-center justify-between gap-4 text-xs">
-            <div className="flex flex-wrap items-center gap-4">
-              <div className="flex items-center gap-2">
-                <label
-                  htmlFor="stock-fee-discount"
-                  className="font-medium text-slate-700 dark:text-zinc-300 whitespace-nowrap"
-                >
-                  券商手續費折扣（折）
-                </label>
-                <input
-                  id="stock-fee-discount"
-                  type="number"
-                  min="0.1"
-                  max="10"
-                  step="0.1"
-                  value={discountInputZhe}
-                  onChange={(e) => handleDiscountChange(e.target.value)}
-                  className="w-20 rounded-md border border-slate-300 bg-white px-2.5 py-1 font-mono text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-                />
-                <span className="text-slate-500 dark:text-zinc-400">
-                  （{Math.round(feeSettings.feeDiscount * 100)}% · 預設 6 折）
-                </span>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <span className="font-medium text-slate-700 dark:text-zinc-300 whitespace-nowrap">
-                  預設最低手續費：
-                </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setFeeSettings((prev) => ({ ...prev, minFee: 20 }))
-                  }
-                  className={`px-2.5 py-1 rounded-md border font-medium ${
-                    feeSettings.minFee === 20
-                      ? 'border-btn bg-btn text-white'
-                      : 'border-slate-300 bg-white text-slate-700 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300'
-                  }`}
-                >
-                  整股 20 元
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setFeeSettings((prev) => ({ ...prev, minFee: 1 }))
-                  }
-                  className={`px-2.5 py-1 rounded-md border font-medium ${
-                    feeSettings.minFee === 1
-                      ? 'border-btn bg-btn text-white'
-                      : 'border-slate-300 bg-white text-slate-700 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300'
-                  }`}
-                >
-                  零股 1 元
-                </button>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(false)}
-              className="text-slate-500 hover:text-slate-800 dark:text-zinc-400 dark:hover:text-zinc-200"
-            >
-              收合設定
-            </button>
-          </div>
+      {/* Sub-view Tabs */}
+      <div className="border-b border-slate-200 bg-white px-6 py-2 dark:border-zinc-800 dark:bg-zinc-950">
+        <div
+          role="tablist"
+          aria-label="股票功能切換"
+          className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-zinc-800"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'holdings'}
+            onClick={() => setActiveSubTab('holdings')}
+            className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+              activeSubTab === 'holdings'
+                ? 'bg-white text-slate-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-50'
+                : 'text-slate-600 hover:text-slate-900 dark:text-zinc-300'
+            }`}
+          >
+            持股與紀錄
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'daytrade'}
+            onClick={() => setActiveSubTab('daytrade')}
+            className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+              activeSubTab === 'daytrade'
+                ? 'bg-white text-slate-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-50'
+                : 'text-slate-600 hover:text-slate-900 dark:text-zinc-300'
+            }`}
+          >
+            當沖損益
+          </button>
         </div>
-      )}
+      </div>
 
-      {/* Portfolio KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 border-b border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
+      {activeSubTab === 'daytrade' ? (
+        <DayTradeView trades={trades} />
+      ) : (
+        <>
+          {/* Portfolio KPI Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-5 border-b border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
         <div className="px-6 py-3.5 border-r border-b lg:border-b-0 border-slate-200 dark:border-zinc-800">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             在庫總投入成本
@@ -676,7 +497,7 @@ export function StocksView({
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           <input
                             type="number"
-                            step="0.05"
+                            step="any"
                             min="0"
                             aria-label={`${h.symbol} ${h.name} 現價`}
                             value={stockPrices[h.symbol] ?? h.currentPrice}
@@ -796,7 +617,7 @@ export function StocksView({
                           {t.shares.toLocaleString('zh-TW')}
                         </td>
                         <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700 dark:text-zinc-200 whitespace-nowrap">
-                          {t.price.toFixed(2)}
+                          {Number.isInteger(t.price * 100) ? t.price.toFixed(2) : String(t.price)}
                         </td>
                         <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-500 dark:text-zinc-400 whitespace-nowrap">
                           {formatCurrency(t.fee)} / {formatCurrency(t.tax)}
@@ -837,6 +658,8 @@ export function StocksView({
           </div>
         </section>
       </div>
+        </>
+      )}
 
       {/* Add/Edit Stock Trade Modal */}
       {modalOpen && (
@@ -864,15 +687,12 @@ export function StocksView({
               </button>
             </div>
 
-            <form onSubmit={handleSubmit} className="mt-4 space-y-4">
+            <form onSubmit={handleSubmit} noValidate className="mt-4 space-y-4">
               <div className="grid grid-cols-3 gap-1.5 rounded-lg bg-slate-100 p-1 dark:bg-zinc-800">
                 <button
                   type="button"
                   onClick={() => {
                     setSide('buy');
-                    setFeeOverridden(false);
-                    setTaxOverridden(false);
-                    setTax('0');
                     setFormError('');
                   }}
                   className={`py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
@@ -887,8 +707,6 @@ export function StocksView({
                   type="button"
                   onClick={() => {
                     setSide('sell');
-                    setFeeOverridden(false);
-                    setTaxOverridden(false);
                     setFormError('');
                   }}
                   className={`py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
@@ -903,10 +721,6 @@ export function StocksView({
                   type="button"
                   onClick={() => {
                     setSide('dividend');
-                    setFeeOverridden(false);
-                    setTaxOverridden(false);
-                    setFee('0');
-                    setTax('0');
                     setFormError('');
                   }}
                   className={`py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
@@ -999,8 +813,7 @@ export function StocksView({
                   <input
                     id="st-price"
                     type="number"
-                    min="0.0001"
-                    step={side === 'dividend' ? '0.01' : '0.05'}
+                    step="any"
                     value={price}
                     onChange={(e) => setPrice(e.target.value)}
                     placeholder={side === 'dividend' ? '4.0' : '1000'}
@@ -1009,102 +822,32 @@ export function StocksView({
                 </div>
               </div>
 
-              {/* Cost calculation & toggles */}
-              <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-slate-700 dark:text-zinc-300">
-                    {side === 'dividend'
-                      ? '股利費用設定（匯費／二代健保補充保費，預設為 0）'
-                      : `交易成本（${Math.round(feeSettings.feeDiscount * 100) / 10} 折 · 最低 ${useOddLotMinFee ? 1 : feeSettings.minFee} 元）`}
-                  </span>
-                  {side !== 'dividend' && (
-                    <button
-                      type="button"
-                      onClick={handleAutoCalcFeeTax}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
-                    >
-                      <Calculator className="h-3 w-3" aria-hidden="true" />
-                      依費率重算手續費與稅
-                    </button>
-                  )}
-                </div>
-
-                {side !== 'dividend' && (
-                  <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700 dark:text-zinc-300">
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={useOddLotMinFee}
-                        onChange={(e) => {
-                          setUseOddLotMinFee(e.target.checked);
-                          setFeeOverridden(false);
-                        }}
-                        className="rounded border-slate-300 text-blue-600"
-                      />
-                      <span>零股交易（最低手續費 1 元）</span>
-                    </label>
-
-                    {side === 'sell' && (
-                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={isEtf}
-                          onChange={(e) => {
-                            setIsEtf(e.target.checked);
-                            setTaxOverridden(false);
-                          }}
-                          className="rounded border-slate-300 text-blue-600"
-                        />
-                        <span>ETF（賣出證交稅 0.1%，一般股 0.3%）</span>
-                      </label>
-                    )}
-                  </div>
+              {/* Manual Fee Input */}
+              <div>
+                <label
+                  htmlFor="st-fee"
+                  className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                >
+                  {side === 'dividend' ? '匯費等手續費' : '手續費'}
+                </label>
+                <input
+                  id="st-fee"
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={fee}
+                  placeholder="0"
+                  onChange={(e) => setFee(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                />
+                <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
+                  請自行輸入實際手續費（若要把證交稅算進成本，可一併加進此欄）
+                </p>
+                {editingTrade && editingTrade.tax > 0 && (
+                  <p className="mt-1 text-xs font-mono text-slate-500 dark:text-zinc-400">
+                    此筆原有證交稅：{formatCurrency(editingTrade.tax)}
+                  </p>
                 )}
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label
-                      htmlFor="st-fee"
-                      className="block text-xs text-slate-500 dark:text-zinc-400 mb-1"
-                    >
-                      {side === 'dividend' ? '匯費等手續費（TWD）' : '手續費（可手動覆寫）'}
-                    </label>
-                    <input
-                      id="st-fee"
-                      type="number"
-                      min="0"
-                      step="1"
-                      value={fee}
-                      onChange={(e) => {
-                        setFeeOverridden(true);
-                        setFee(e.target.value);
-                      }}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-                    />
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="st-tax"
-                      className="block text-xs text-slate-500 dark:text-zinc-400 mb-1"
-                    >
-                      {side === 'dividend'
-                        ? '補充保費／稅額（TWD）'
-                        : '證券交易稅（可手動覆寫）'}
-                    </label>
-                    <input
-                      id="st-tax"
-                      type="number"
-                      min="0"
-                      step="1"
-                      value={tax}
-                      onChange={(e) => {
-                        setTaxOverridden(true);
-                        setTax(e.target.value);
-                      }}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-                    />
-                  </div>
-                </div>
               </div>
 
               {/* Optional Linked Funding Account (DEFAULT OFF) */}

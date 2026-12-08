@@ -16,12 +16,17 @@ import {
   generateIcsCalendar,
 } from './icsGenerator';
 import {
+  buildDayTradeAvailableMonths,
+  buildMonthlyDayTradeBars,
+  computeDayTradePnL,
+  formatDayTradeIntCurrency,
+} from './dayTradeMath';
+import {
   addCategoryLocal,
   addStockTradeWithLinkedLocal,
   applyTransactionsBatchToAccounts,
   applyTransactionToAccounts,
   BALANCE_ADJUSTMENT_CATEGORY,
-  calculateTaiwanStockCosts,
   computeFinanceSummary,
   computeStockPortfolio,
   createBalanceAdjustmentPayload,
@@ -37,12 +42,14 @@ import {
   getSortedCategoriesByKind,
   INITIAL_BALANCE_CATEGORY,
   isDeletedAccountTransaction,
+  parseOptionalStockFee,
   renameCategoryWithTransactionsLocal,
   reorderCategoryLocal,
   STOCK_TRADE_CATEGORY,
   updateStockTradeWithLinkedLocal,
   validateCategoryName,
   validateStockTradesChronology,
+  validateStockUnitPrice,
 } from './financeMath';
 import type { Account, StockTrade, TimeBlock, Transaction } from '../types/lifeos';
 
@@ -621,6 +628,7 @@ import {
 import {
   buildImportPreviewRows,
   canMergeStatementTables,
+  detectHeaderRowIndex,
   formatDecimalCurrency,
   guessColumnMapping,
   guessExpenseCategory,
@@ -1026,79 +1034,55 @@ test('computeExpenseBreakdown, computeStockPortfolio full sell, and formatCurren
   assert.equal(formatCurrency(0, true), '$0');
 });
 
-test('calculateTaiwanStockCosts handles fee discounts, minFee (20 vs 1 odd-lot), ETF 0.1% vs 0.3% sell tax, and dividends', () => {
-  // Ordinary stock buy: 1000 shares @ 100 = 100,000 => 100000 * 0.001425 * 0.6 = 85.5 -> floor 85, tax 0
-  assert.deepEqual(
-    calculateTaiwanStockCosts({
+test('stock price allows arbitrary decimals up to 4 places, blank fee defaults to 0, and legacy trades with tax compute P&L accurately', () => {
+  assert.deepEqual(validateStockUnitPrice('2330', 'buy'), { valid: true, price: 2330 });
+  assert.deepEqual(validateStockUnitPrice('2330.01', 'buy'), { valid: true, price: 2330.01 });
+  assert.deepEqual(validateStockUnitPrice('12.3456', 'dividend'), { valid: true, price: 12.3456 });
+  assert.equal(validateStockUnitPrice('12.34567', 'buy').valid, false);
+  assert.equal(validateStockUnitPrice('0', 'buy').valid, false);
+  assert.equal(validateStockUnitPrice('-10', 'sell').valid, false);
+  assert.equal(validateStockUnitPrice('', 'dividend').valid, false);
+
+  assert.deepEqual(parseOptionalStockFee(''), { valid: true, fee: 0 });
+  assert.deepEqual(parseOptionalStockFee('   '), { valid: true, fee: 0 });
+  assert.deepEqual(parseOptionalStockFee('28.5'), { valid: true, fee: 28.5 });
+  assert.equal(parseOptionalStockFee('-1').valid, false);
+
+  // Legacy trades with tax > 0 still factor tax into realized P&L and linked settlement
+  const legacyTrades: StockTrade[] = [
+    {
+      id: 'legacy-b',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-06-01',
       side: 'buy',
       shares: 1000,
-      price: 100,
-      feeDiscount: 0.6,
-      minFee: 20,
-      isEtf: false,
-    }),
-    { fee: 85, tax: 0 }
-  );
-
-  // Small trade hits minFee 20 (standard) vs 1 (odd-lot): 10 shares @ 100 = 1,000 => raw floor 0 -> minFee
-  assert.deepEqual(
-    calculateTaiwanStockCosts({
-      side: 'buy',
-      shares: 10,
-      price: 100,
-      feeDiscount: 0.6,
-      minFee: 20,
-    }),
-    { fee: 20, tax: 0 }
-  );
-  assert.deepEqual(
-    calculateTaiwanStockCosts({
-      side: 'buy',
-      shares: 10,
-      price: 100,
-      feeDiscount: 0.6,
-      minFee: 1,
-    }),
-    { fee: 1, tax: 0 }
-  );
-
-  // Ordinary stock sell (0.3%): 1000 @ 100 = 100,000 => fee 85, tax 300
-  assert.deepEqual(
-    calculateTaiwanStockCosts({
+      price: 1000,
+      fee: 855,
+      tax: 0,
+      createdAt: '2026-06-01T09:00:00Z',
+    },
+    {
+      id: 'legacy-s',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-06-10',
       side: 'sell',
       shares: 1000,
-      price: 100,
-      feeDiscount: 0.6,
-      minFee: 20,
-      isEtf: false,
-    }),
-    { fee: 85, tax: 300 }
-  );
+      price: 1100.05,
+      fee: 940,
+      tax: 3300,
+      createdAt: '2026-06-10T09:00:00Z',
+    },
+  ];
 
-  // ETF sell (0.1%): 1000 @ 100 = 100,000 => fee 85, tax 100
-  assert.deepEqual(
-    calculateTaiwanStockCosts({
-      side: 'sell',
-      shares: 1000,
-      price: 100,
-      feeDiscount: 0.6,
-      minFee: 20,
-      isEtf: true,
-    }),
-    { fee: 85, tax: 100 }
-  );
+  const portfolio = computeStockPortfolio(legacyTrades, {});
+  // Buy cost: 1,000,855; Sell proceeds: 1,100,050 - 940 - 3300 = 1,095,810; Realized = 94,955
+  assert.equal(portfolio.totalRealizedPnL, 94955);
 
-  // Dividend always defaults to 0 fee & 0 tax
-  assert.deepEqual(
-    calculateTaiwanStockCosts({
-      side: 'dividend',
-      shares: 1000,
-      price: 2.5,
-      feeDiscount: 0.6,
-      minFee: 20,
-    }),
-    { fee: 0, tax: 0 }
-  );
+  const linkedSell = createLinkedStockTransactionPayload(legacyTrades[1], 'sec');
+  assert.ok(linkedSell);
+  assert.equal(linkedSell.amount, 1095810);
 });
 
 test('computeStockPortfolio includes cash dividends in realized P&L and totalReturn without changing cost basis or lastPrice', () => {
@@ -2363,6 +2347,285 @@ test('statementImport handles default blank minDate, dual-column splitting, sing
   assert.deepEqual(cols, ['日期', '摘要', '支出']);
   assert.equal(objects.length, 1);
   assert.deepEqual(rowNumbers, [3]);
+
+  // Headerless matrix: preserves first row as data and infers columns from values
+  const headerlessMatrix = [
+    ['2026/06/01', '星巴克拿鐵', '165', ''],
+    ['2026/06/02', '刷卡回饋', '', '50'],
+  ];
+  const headerlessIdx = detectHeaderRowIndex(headerlessMatrix);
+  assert.equal(headerlessIdx, -1);
+  const hlData = matrixToTableData(headerlessMatrix, headerlessIdx);
+  assert.deepEqual(hlData.cols, ['欄位 1', '欄位 2', '欄位 3', '欄位 4']);
+  assert.equal(hlData.objects.length, 2);
+  assert.deepEqual(hlData.rowNumbers, [1, 2]);
+  const hlMapping = guessColumnMapping(hlData.cols, hlData.objects);
+  assert.equal(hlMapping.dateCol, '欄位 1');
+  assert.equal(hlMapping.noteCol, '欄位 2');
+  assert.equal(hlMapping.expenseCol, '欄位 3');
+});
+
+test('computeDayTradePnL handles single/multiple trades, partial match fee proration, multi-symbol, month filter, dividends, losses, legacy tax, and unmatched trades', () => {
+  // 1. No buy/sell pair on same day (cross-day swing trade + dividend only) => empty
+  const noMatch = computeDayTradePnL([
+    {
+      id: 'sw1',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-12-01',
+      side: 'buy',
+      shares: 1000,
+      price: 1000,
+      fee: 855,
+      tax: 0,
+      createdAt: '2026-12-01T09:00:00Z',
+    },
+    {
+      id: 'sw2',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-12-02',
+      side: 'sell',
+      shares: 1000,
+      price: 1050,
+      fee: 900,
+      tax: 0,
+      createdAt: '2026-12-02T09:00:00Z',
+    },
+    {
+      id: 'div1',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-12-01',
+      side: 'dividend',
+      shares: 1000,
+      price: 4,
+      fee: 0,
+      tax: 0,
+      createdAt: '2026-12-01T10:00:00Z',
+    },
+  ]);
+  assert.equal(noMatch.days.length, 0);
+  assert.equal(noMatch.bySymbol.length, 0);
+  assert.equal(noMatch.summary.tradingDays, 0);
+  assert.equal(noMatch.summary.netPnL, 0);
+
+  // 2. Comprehensive multi-day, multi-symbol, partial-match, weighted-average, dividend-ignored, legacy-tax dataset
+  const trades: StockTrade[] = [
+    // Day 2026-12-05 (2330): Buy 1000 @ 1000 (fee 855) + Buy 2000 @ 1030 (fee 1755) => B=3000, avgBuy=1020, buyFee=2610
+    // Sell 1000 @ 1050 (fee 900, legacy tax 1500) => S=1000, avgSell=1050
+    // M = min(3000, 1000) = 1000
+    // Prorated buyFee = 2610 * (1000/3000) = 870; sellFee = 900; sellTax = 1500 => feesAndTax = 3270
+    // Gross diff = 1000 * (1050 - 1020) = 30000 => PnL = 30000 - 3270 = 26730
+    {
+      id: 'd1-s1',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-12-05',
+      side: 'sell', // intentionally placed before buys to verify order-independence
+      shares: 1000,
+      price: 1050,
+      fee: 900,
+      tax: 1500,
+      createdAt: '2026-12-05T09:05:00Z',
+    },
+    {
+      id: 'd1-b1',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-12-05',
+      side: 'buy',
+      shares: 1000,
+      price: 1000,
+      fee: 855,
+      tax: 0,
+      createdAt: '2026-12-05T09:10:00Z',
+    },
+    {
+      id: 'd1-b2',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-12-05',
+      side: 'buy',
+      shares: 2000,
+      price: 1030,
+      fee: 1755,
+      tax: 0,
+      createdAt: '2026-12-05T10:00:00Z',
+    },
+    // Dividend on same day must be ignored
+    {
+      id: 'd1-div',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-12-05',
+      side: 'dividend',
+      shares: 1000,
+      price: 4,
+      fee: 10,
+      tax: 0,
+      createdAt: '2026-12-05T11:00:00Z',
+    },
+    // Day 2026-12-05 (2317): multiple sells & buys, losing trade
+    // Buy 2000 @ 200 (fee 340); Sell 1000 @ 195 (fee 165, tax 0) + Sell 1000 @ 197 (fee 168, tax 0)
+    // B=2000, avgBuy=200; S=2000, avgSell=196; M=2000
+    // Gross diff = 2000 * (196 - 200) = -8000; feesAndTax = 340 + 165 + 168 = 673 => PnL = -8673
+    {
+      id: 'd1-2317-b',
+      symbol: '2317',
+      name: '鴻海',
+      date: '2026-12-05',
+      side: 'buy',
+      shares: 2000,
+      price: 200,
+      fee: 340,
+      tax: 0,
+      createdAt: '2026-12-05T09:30:00Z',
+    },
+    {
+      id: 'd1-2317-s1',
+      symbol: '2317',
+      name: '鴻海',
+      date: '2026-12-05',
+      side: 'sell',
+      shares: 1000,
+      price: 195,
+      fee: 165,
+      tax: 0,
+      createdAt: '2026-12-05T11:30:00Z',
+    },
+    {
+      id: 'd1-2317-s2',
+      symbol: '2317',
+      name: '鴻海',
+      date: '2026-12-05',
+      side: 'sell',
+      shares: 1000,
+      price: 197,
+      fee: 168,
+      tax: 0,
+      createdAt: '2026-12-05T12:00:00Z',
+    },
+    // Day 2026-12-08 (2317): another losing day (partial sell match: B=1000, S=2000 => M=1000)
+    // Buy 1000 @ 210 (fee 180); Sell 2000 @ 205 (fee 350, legacy tax 600)
+    // Prorated sellFee = 350 * 0.5 = 175; prorated sellTax = 600 * 0.5 = 300; buyFee = 180 => feesAndTax = 655
+    // Gross diff = 1000 * (205 - 210) = -5000 => PnL = -5655
+    {
+      id: 'd2-2317-b',
+      symbol: '2317',
+      name: '鴻海',
+      date: '2026-12-08',
+      side: 'buy',
+      shares: 1000,
+      price: 210,
+      fee: 180,
+      tax: 0,
+      createdAt: '2026-12-08T09:00:00Z',
+    },
+    {
+      id: 'd2-2317-s',
+      symbol: '2317',
+      name: '鴻海',
+      date: '2026-12-08',
+      side: 'sell',
+      shares: 2000,
+      price: 205,
+      fee: 350,
+      tax: 600,
+      createdAt: '2026-12-08T13:00:00Z',
+    },
+    // Previous month 2026-11-20 (2454): should be excluded when monthFilter='2026-12'
+    // Buy 100 @ 1000 (fee 85); Sell 100 @ 1020 (fee 87, tax 0) => Gross +2000 - 172 = +1828
+    {
+      id: 'nov-b',
+      symbol: '2454',
+      name: '聯發科',
+      date: '2026-11-20',
+      side: 'buy',
+      shares: 100,
+      price: 1000,
+      fee: 85,
+      tax: 0,
+      createdAt: '2026-11-20T09:00:00Z',
+    },
+    {
+      id: 'nov-s',
+      symbol: '2454',
+      name: '聯發科',
+      date: '2026-11-20',
+      side: 'sell',
+      shares: 100,
+      price: 1020,
+      fee: 87,
+      tax: 0,
+      createdAt: '2026-11-20T10:00:00Z',
+    },
+  ];
+
+  // Filter to 2026-12
+  const dec = computeDayTradePnL(trades, '2026-12');
+  assert.equal(dec.days.length, 2);
+  // Sorted newest to oldest
+  assert.equal(dec.days[0].date, '2026-12-08');
+  assert.equal(dec.days[0].stockCount, 1);
+  assert.equal(dec.days[0].totalPnL, -5655);
+  assert.equal(dec.days[0].items[0].feesAndTax, 655);
+
+  assert.equal(dec.days[1].date, '2026-12-05');
+  assert.equal(dec.days[1].stockCount, 2);
+  // 2330 (+26730) + 2317 (-8673) = +18057
+  assert.equal(dec.days[1].totalPnL, 18057);
+  const item2330 = dec.days[1].items.find((it) => it.symbol === '2330')!;
+  assert.equal(item2330.matchedShares, 1000);
+  assert.equal(item2330.avgBuyPrice, 1020);
+  assert.equal(item2330.avgSellPrice, 1050);
+  assert.equal(item2330.feesAndTax, 3270);
+  assert.equal(item2330.pnl, 26730);
+
+  const item2317 = dec.days[1].items.find((it) => it.symbol === '2317')!;
+  assert.equal(item2317.matchedShares, 2000);
+  assert.equal(item2317.avgBuyPrice, 200);
+  assert.equal(item2317.avgSellPrice, 196);
+  assert.equal(item2317.feesAndTax, 673);
+  assert.equal(item2317.pnl, -8673);
+
+  // Summary: 1 win day (18057), 1 loss day (-5655), net = 12402, winRate = 50%
+  assert.equal(dec.summary.tradingDays, 2);
+  assert.equal(dec.summary.winDays, 1);
+  assert.equal(dec.summary.lossDays, 1);
+  assert.equal(dec.summary.winRate, 50);
+  assert.equal(dec.summary.totalProfit, 18057);
+  assert.equal(dec.summary.totalLoss, 5655);
+  assert.equal(dec.summary.netPnL, 12402);
+
+  // By symbol: 2330 (+26730, 1 day), 2317 (-8673 + -5655 = -14328, 2 days)
+  const sym2330 = dec.bySymbol.find((s) => s.symbol === '2330')!;
+  const sym2317 = dec.bySymbol.find((s) => s.symbol === '2317')!;
+  assert.equal(sym2330.totalPnL, 26730);
+  assert.equal(sym2330.dayCount, 1);
+  assert.equal(sym2317.totalPnL, -14328);
+  assert.equal(sym2317.dayCount, 2);
+
+  // Filter to 2026-11
+  const nov = computeDayTradePnL(trades, '2026-11');
+  assert.equal(nov.days.length, 1);
+  assert.equal(nov.summary.netPnL, 1828);
+  assert.equal(nov.summary.winRate, 100);
+
+  // Available months + monthly bar points + display formatting
+  assert.deepEqual(buildDayTradeAvailableMonths(trades, '2026-12'), [
+    '2026-12',
+    '2026-11',
+  ]);
+  const decBars = buildMonthlyDayTradeBars(dec.days, '2026-12');
+  assert.equal(decBars.length, 31);
+  assert.equal(decBars[0].pnl, null); // 2026-12-01 has no day trade
+  assert.equal(decBars[4].pnl, 18057); // 2026-12-05
+  assert.equal(decBars[7].pnl, -5655); // 2026-12-08
+
+  assert.equal(formatDayTradeIntCurrency(12402.4), '+$12,402');
+  assert.equal(formatDayTradeIntCurrency(-5655.6), '-$5,656');
+  assert.equal(formatDayTradeIntCurrency(0.2), '$0');
 });
 
 

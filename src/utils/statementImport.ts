@@ -325,13 +325,48 @@ export function parseMarkdownTables(markdownText: string): StatementTableSource[
   return tables;
 }
 
+const HEADER_KEYWORD_RE =
+  /^(?:交易日期|消費日期|入帳日期|日期|date|transaction\s*date|摘要|明細|消費明細|交易說明|說明|備註|商家|支出|收入|支出金額|收入金額|消費金額|存入金額|金額|餘額|類別|分類|項目|扣款|存入|退款|借方|貸方|debit|credit|amount|note|description|memo|merchant|balance|category)$/i;
+
+function isPureAmountLikeCell(cell: unknown): boolean {
+  if (typeof cell === 'number') {
+    return Number.isFinite(cell);
+  }
+  if (typeof cell !== 'string') return false;
+  const trimmed = cell.trim();
+  if (!trimmed) return false;
+  return /^[+-]?\s*(?:NT\$|NTD|TWD|\$)?\s*\(?[\d,]+(?:\.\d+)?\)?\s*元?$/i.test(
+    trimmed
+  );
+}
+
 export function detectHeaderRowIndex(matrix: unknown[][]): number {
   const idx = matrix.findIndex(
     (row) =>
       Array.isArray(row) &&
       row.filter((cell) => String(cell ?? '').trim() !== '').length >= 2
   );
-  return idx >= 0 ? idx : 0;
+  if (idx < 0) return -1;
+
+  const firstRow = matrix[idx] ?? [];
+  const nonEmptyCells = firstRow.filter(
+    (cell) => String(cell ?? '').trim() !== ''
+  );
+
+  // If any cell matches standard header keywords, it is definitely a header row
+  if (
+    nonEmptyCells.some((cell) => HEADER_KEYWORD_RE.test(String(cell).trim()))
+  ) {
+    return idx;
+  }
+
+  // If first multi-cell row already contains a valid date or pure currency/number,
+  // treat the file as headerless (-1) so row 1 is preserved as data.
+  const looksLikeData = nonEmptyCells.some(
+    (cell) =>
+      parseSpreadsheetDate(cell) !== null || isPureAmountLikeCell(cell)
+  );
+  return looksLikeData ? -1 : idx;
 }
 
 export function extractHeadersFromRow(rawHeaderRow: unknown[]): string[] {
@@ -347,6 +382,18 @@ export function extractHeadersFromRow(rawHeaderRow: unknown[]): string[] {
   return cols;
 }
 
+function getSyntheticHeaders(matrix: unknown[][]): string[] {
+  let maxCols = 0;
+  for (const row of matrix) {
+    if (!Array.isArray(row)) continue;
+    const hasAnyValue = row.some((c) => String(c ?? '').trim() !== '');
+    if (hasAnyValue && row.length > maxCols) {
+      maxCols = row.length;
+    }
+  }
+  return Array.from({ length: maxCols }, (_, i) => `欄位 ${i + 1}`);
+}
+
 export function matrixToTableData(
   matrix: unknown[][],
   headerRowIndex: number
@@ -355,13 +402,25 @@ export function matrixToTableData(
   objects: Array<Record<string, unknown>>;
   rowNumbers: number[];
 } {
-  const safeIdx = Math.max(0, Math.min(matrix.length - 1, headerRowIndex));
-  const rawHeaderRow = matrix[safeIdx] ?? [];
-  const cols = extractHeadersFromRow(rawHeaderRow);
+  if (matrix.length === 0) {
+    return { cols: [], objects: [], rowNumbers: [] };
+  }
+
+  const isHeaderless = headerRowIndex < 0;
+  const cols = isHeaderless
+    ? getSyntheticHeaders(matrix)
+    : extractHeadersFromRow(
+        matrix[Math.min(matrix.length - 1, headerRowIndex)] ?? []
+      );
+
+  const startRow = isHeaderless
+    ? 0
+    : Math.min(matrix.length - 1, headerRowIndex) + 1;
+
   const objects: Array<Record<string, unknown>> = [];
   const rowNumbers: number[] = [];
 
-  for (let r = safeIdx + 1; r < matrix.length; r += 1) {
+  for (let r = startRow; r < matrix.length; r += 1) {
     const row = matrix[r];
     if (!Array.isArray(row)) continue;
     const hasAnyValue = row.some((c) => String(c ?? '').trim() !== '');
@@ -377,21 +436,25 @@ export function matrixToTableData(
   return { cols, objects, rowNumbers };
 }
 
+function getTableColumnHeaders(tbl: StatementTableSource): string[] {
+  if (tbl.detectedHeaderRowIndex < 0) {
+    return getSyntheticHeaders(tbl.matrix);
+  }
+  return extractHeadersFromRow(
+    tbl.matrix[tbl.detectedHeaderRowIndex] ?? []
+  );
+}
+
 export function canMergeStatementTables(
   tables: StatementTableSource[]
 ): boolean {
   if (tables.length <= 1) return false;
-  const first = tables[0];
-  const firstCols = extractHeadersFromRow(
-    first.matrix[first.detectedHeaderRowIndex] ?? []
-  );
+  const firstCols = getTableColumnHeaders(tables[0]);
   if (firstCols.length < 2) return false;
   const signature = firstCols.join('\u0000');
 
   return tables.every((t) => {
-    const cols = extractHeadersFromRow(
-      t.matrix[t.detectedHeaderRowIndex] ?? []
-    );
+    const cols = getTableColumnHeaders(t);
     return cols.length >= 2 && cols.join('\u0000') === signature;
   });
 }
@@ -403,11 +466,13 @@ export function mergeStatementTables(tables: StatementTableSource[]): {
   previewMatrix: unknown[][];
 } {
   const first = tables[0];
-  const headerRow = first.matrix[first.detectedHeaderRowIndex] ?? [];
-  const cols = extractHeadersFromRow(headerRow);
+  const cols = getTableColumnHeaders(first);
   const objects: Array<Record<string, unknown>> = [];
   const rowLabels: string[] = [];
-  const previewMatrix: unknown[][] = [headerRow];
+  const previewMatrix: unknown[][] =
+    first.detectedHeaderRowIndex >= 0 && first.matrix[first.detectedHeaderRowIndex]
+      ? [first.matrix[first.detectedHeaderRowIndex]]
+      : [];
 
   for (const tbl of tables) {
     const { objects: tblObjs, rowNumbers } = matrixToTableData(
@@ -418,9 +483,11 @@ export function mergeStatementTables(tables: StatementTableSource[]): {
       objects.push(obj);
       rowLabels.push(`${tbl.name} 第 ${rowNumbers[idx]} 列`);
     });
+    const startR =
+      tbl.detectedHeaderRowIndex < 0 ? 0 : tbl.detectedHeaderRowIndex + 1;
     for (
-      let r = tbl.detectedHeaderRowIndex + 1;
-      r < tbl.matrix.length && previewMatrix.length < 6;
+      let r = startR;
+      r < tbl.matrix.length && previewMatrix.length < 5;
       r += 1
     ) {
       const row = tbl.matrix[r];
@@ -704,8 +771,12 @@ export function guessExpenseCategory(
 
 /**
  * Guesses best default header mapping for uploaded CSV / Excel / Markdown statements.
+ * Falls back to sampling row values when headers are synthetic (e.g. headerless files).
  */
-export function guessColumnMapping(headers: string[]): ColumnMapping {
+export function guessColumnMapping(
+  headers: string[],
+  sampleRows?: Array<Record<string, unknown>>
+): ColumnMapping {
   const findFirst = (patterns: RegExp[]): string => {
     for (const pat of patterns) {
       const hit = headers.find((h) => pat.test(h.trim()));
@@ -714,7 +785,7 @@ export function guessColumnMapping(headers: string[]): ColumnMapping {
     return '';
   };
 
-  return {
+  const result: ColumnMapping = {
     dateCol: findFirst([
       /^(交易日期|消費日期|入帳日期|日期|date|transaction\s*date)$/i,
       /(交易日|消費日|帳務日|日期|date)/i,
@@ -732,6 +803,64 @@ export function guessColumnMapping(headers: string[]): ColumnMapping {
       /(收入|存入|退款|回饋|貸方|入帳|credit|deposit)/i,
     ]),
   };
+
+  if (sampleRows && sampleRows.length > 0) {
+    const sample = sampleRows.slice(0, 10);
+    const used = new Set(
+      [result.dateCol, result.noteCol, result.expenseCol, result.incomeCol].filter(
+        Boolean
+      )
+    );
+
+    const colRatio = (col: string, pred: (val: unknown) => boolean): number => {
+      const nonEmpty = sample
+        .map((r) => r[col])
+        .filter((v) => String(v ?? '').trim() !== '');
+      if (nonEmpty.length === 0) return 0;
+      const matches = nonEmpty.filter(pred).length;
+      return matches / nonEmpty.length;
+    };
+
+    if (!result.dateCol) {
+      const hit = headers.find(
+        (h) => !used.has(h) && colRatio(h, (v) => parseSpreadsheetDate(v) !== null) >= 0.5
+      );
+      if (hit) {
+        result.dateCol = hit;
+        used.add(hit);
+      }
+    }
+
+    const amountCandidates = headers.filter(
+      (h) => !used.has(h) && colRatio(h, (v) => isPureAmountLikeCell(v)) >= 0.5
+    );
+    if (!result.expenseCol && amountCandidates.length > 0) {
+      result.expenseCol = amountCandidates[0];
+      used.add(amountCandidates[0]);
+      if (!result.incomeCol && amountCandidates.length > 1) {
+        result.incomeCol = amountCandidates[1];
+        used.add(amountCandidates[1]);
+      }
+    }
+
+    if (!result.noteCol) {
+      const hit = headers.find(
+        (h) =>
+          !used.has(h) &&
+          colRatio(
+            h,
+            (v) =>
+              parseSpreadsheetDate(v) === null && !isPureAmountLikeCell(v)
+          ) >= 0.5
+      );
+      if (hit) {
+        result.noteCol = hit;
+        used.add(hit);
+      }
+    }
+  }
+
+  return result;
 }
 
 const SUBTOTAL_EXACT_RE =

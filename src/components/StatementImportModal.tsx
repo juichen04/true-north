@@ -109,7 +109,6 @@ export function StatementImportModal({
   const [fileName, setFileName] = useState('');
   const [tables, setTables] = useState<StatementTableSource[]>([]);
   const [selectedTableId, setSelectedTableId] = useState<string>('');
-  const [headerRowNumber, setHeaderRowNumber] = useState<number>(1);
   const [headers, setHeaders] = useState<string[]>([]);
   const [rawRows, setRawRows] = useState<Array<Record<string, unknown>>>([]);
   const [rowLabels, setRowLabels] = useState<string[]>([]);
@@ -201,7 +200,6 @@ export function StatementImportModal({
     setFileName('');
     setTables([]);
     setSelectedTableId('');
-    setHeaderRowNumber(1);
     setHeaders([]);
     setRawRows([]);
     setRowLabels([]);
@@ -229,14 +227,12 @@ export function StatementImportModal({
 
   const applySelectedTableState = (
     tableList: StatementTableSource[],
-    tableId: string,
-    overrideHeaderRowNumber?: number
+    tableId: string
   ) => {
     if (tableId === ALL_MERGED_KEY && canMergeStatementTables(tableList)) {
       const merged = mergeStatementTables(tableList);
-      const nextMapping = guessColumnMapping(merged.cols);
+      const nextMapping = guessColumnMapping(merged.cols, merged.objects);
       setSelectedTableId(ALL_MERGED_KEY);
-      setHeaderRowNumber(1);
       setHeaders(merged.cols);
       setRawRows(merged.objects);
       setRowLabels(merged.rowLabels);
@@ -252,23 +248,17 @@ export function StatementImportModal({
       tableList.find((t) => t.id === tableId) ?? tableList[0];
     if (!tbl) return;
 
-    const maxHeaderRow = Math.max(1, tbl.matrix.length);
-    const chosenHeaderNum = overrideHeaderRowNumber
-      ? Math.max(1, Math.min(maxHeaderRow, overrideHeaderRowNumber))
-      : Math.min(maxHeaderRow, tbl.detectedHeaderRowIndex + 1);
-
     const { cols, objects, rowNumbers } = matrixToTableData(
       tbl.matrix,
-      chosenHeaderNum - 1
+      tbl.detectedHeaderRowIndex
     );
-    const nextMapping = guessColumnMapping(cols);
+    const nextMapping = guessColumnMapping(cols, objects);
     const useSheetPrefix = tableList.length > 1;
     const labels = rowNumbers.map((num) =>
       useSheetPrefix ? `${tbl.name} 第 ${num} 列` : `第 ${num} 列`
     );
 
     setSelectedTableId(tbl.id);
-    setHeaderRowNumber(chosenHeaderNum);
     setHeaders(cols);
     setRawRows(objects);
     setRowLabels(labels);
@@ -419,12 +409,6 @@ export function StatementImportModal({
     applySelectedTableState(tables, nextTableId);
   };
 
-  const handleHeaderRowChange = (nextRowNum: number) => {
-    if (!Number.isFinite(nextRowNum) || nextRowNum < 1) return;
-    setErrorMsg('');
-    applySelectedTableState(tables, selectedTableId, nextRowNum);
-  };
-
   const handleColumnMappingChange = (
     key: keyof ColumnMapping,
     value: string
@@ -568,9 +552,6 @@ export function StatementImportModal({
   const sampleFirstRow = rawRows[0] ?? {};
   const activeTable =
     tables.find((t) => t.id === selectedTableId) ?? tables[0];
-  const maxHeaderChoices = activeTable
-    ? Math.max(1, Math.min(20, activeTable.matrix.length))
-    : 1;
   const maxPreviewCols = previewMatrix.reduce(
     (max, r) => (Array.isArray(r) ? Math.max(max, r.length) : max),
     0
@@ -734,88 +715,55 @@ export function StatementImportModal({
                 </span>
               </div>
 
-              {/* Sheet / Table & Header Row controls */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {tables.length > 1 && (
-                  <div>
-                    <label
-                      htmlFor="import-table-select"
-                      className="block text-xs font-semibold text-slate-700 mb-1"
-                    >
-                      選擇工作表 / 表格
-                    </label>
-                    <select
-                      id="import-table-select"
-                      value={selectedTableId}
-                      onChange={(e) => handleTableChange(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
-                    >
-                      {tables.map((t) => {
-                        const dataCount = countNonEmptyDataRows(
-                          t.matrix,
-                          t.detectedHeaderRowIndex
-                        );
-                        return (
-                          <option key={t.id} value={t.id}>
-                            {t.name}（{dataCount} 列資料）
-                          </option>
-                        );
-                      })}
-                      {canMergeAll && (
-                        <option value={ALL_MERGED_KEY}>
-                          全部工作表合併（共{' '}
-                          {tables.reduce(
-                            (sum, t) =>
-                              sum +
-                              countNonEmptyDataRows(
-                                t.matrix,
-                                t.detectedHeaderRowIndex
-                              ),
-                            0
-                          )}{' '}
-                          列資料）
-                        </option>
-                      )}
-                    </select>
-                    {!canMergeAll && (
-                      <p className="mt-1 text-[11px] text-slate-500">
-                        各表標題欄位不完全相同，已停用「全部工作表合併」。
-                      </p>
-                    )}
-                  </div>
-                )}
-
+              {/* Sheet / Table selector when multiple sheets/tables exist */}
+              {tables.length > 1 && (
                 <div>
                   <label
-                    htmlFor="import-header-row-select"
+                    htmlFor="import-table-select"
                     className="block text-xs font-semibold text-slate-700 mb-1"
                   >
-                    標題列是第幾列
+                    選擇工作表 / 表格
                   </label>
                   <select
-                    id="import-header-row-select"
-                    disabled={selectedTableId === ALL_MERGED_KEY}
-                    value={headerRowNumber}
-                    onChange={(e) =>
-                      handleHeaderRowChange(Number(e.target.value))
-                    }
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-500"
+                    id="import-table-select"
+                    value={selectedTableId}
+                    onChange={(e) => handleTableChange(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                   >
-                    {Array.from(
-                      { length: maxHeaderChoices },
-                      (_, i) => i + 1
-                    ).map((num) => (
-                      <option key={num} value={num}>
-                        第 {num} 列
-                        {activeTable &&
-                        num === activeTable.detectedHeaderRowIndex + 1
-                          ? '（自動偵測）'
-                          : ''}
+                    {tables.map((t) => {
+                      const dataCount = countNonEmptyDataRows(
+                        t.matrix,
+                        t.detectedHeaderRowIndex
+                      );
+                      return (
+                        <option key={t.id} value={t.id}>
+                          {t.name}（{dataCount} 列資料）
+                        </option>
+                      );
+                    })}
+                    {canMergeAll && (
+                      <option value={ALL_MERGED_KEY}>
+                        全部工作表合併（共{' '}
+                        {tables.reduce(
+                          (sum, t) =>
+                            sum +
+                            countNonEmptyDataRows(
+                              t.matrix,
+                              t.detectedHeaderRowIndex
+                            ),
+                          0
+                        )}{' '}
+                        列資料）
                       </option>
-                    ))}
+                    )}
                   </select>
+                  {!canMergeAll && (
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      各表標題欄位不完全相同，已停用「全部工作表合併」。
+                    </p>
+                  )}
                 </div>
-              </div>
+              )}
 
               {/* First 5 raw rows preview */}
               {previewMatrix.length > 0 && (
@@ -828,10 +776,12 @@ export function StatementImportModal({
                       <tbody>
                         {previewMatrix.map((row, idx) => {
                           const rowNum = idx + 1;
+                          const detectedIdx =
+                            activeTable?.detectedHeaderRowIndex ?? -1;
                           const isHeader =
                             selectedTableId === ALL_MERGED_KEY
-                              ? rowNum === 1
-                              : rowNum === headerRowNumber;
+                              ? detectedIdx >= 0 && rowNum === 1
+                              : detectedIdx >= 0 && idx === detectedIdx;
                           return (
                             <tr
                               key={rowNum}

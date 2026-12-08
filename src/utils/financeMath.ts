@@ -654,49 +654,41 @@ export function formatMonthLabel(ym: string): string {
   return `${y} 年 ${m} 月`;
 }
 
-export interface TaiwanStockCostInput {
-  side: StockTrade['side'];
-  shares: number;
-  price: number;
-  feeDiscount?: number; // e.g. 0.6 for 6折
-  minFee?: number; // e.g. 20 (整股) or 1 (零股)
-  isEtf?: boolean; // ETF sell tax 0.1% vs ordinary stock 0.3%
+export function validateStockUnitPrice(
+  rawPrice: string | number,
+  side: StockTrade['side']
+): { valid: true; price: number } | { valid: false; message: string } {
+  const text = typeof rawPrice === 'number' ? String(rawPrice) : rawPrice.trim();
+  const label = side === 'dividend' ? '每股股利' : '成交單價';
+  const num = Number(text);
+  if (!text || !Number.isFinite(num) || num <= 0) {
+    return { valid: false, message: `${label}必須大於 0` };
+  }
+  if (/[eE]/.test(text)) {
+    if (Math.abs(Math.round(num * 10000) / 10000 - num) > 1e-12) {
+      return { valid: false, message: `${label}最多允許 4 位小數` };
+    }
+  } else {
+    const decimalMatch = text.match(/\.(\d+)/);
+    if (decimalMatch && decimalMatch[1].length > 4) {
+      return { valid: false, message: `${label}最多允許 4 位小數` };
+    }
+  }
+  return { valid: true, price: num };
 }
 
-/**
- * Calculates Taiwan stock brokerage fee and securities transaction tax.
- * Brokerage base rate is 0.1425% with discount (default 0.6 = 6折) and min fee (default 20 or 1 for odd lots).
- * Sell tax is 0.3% for ordinary stocks and 0.1% for ETFs. Dividends have 0 fee/tax by default.
- */
-export function calculateTaiwanStockCosts({
-  side,
-  shares,
-  price,
-  feeDiscount = 0.6,
-  minFee = 20,
-  isEtf = false,
-}: TaiwanStockCostInput): { fee: number; tax: number } {
-  if (
-    side === 'dividend' ||
-    !Number.isFinite(shares) ||
-    !Number.isFinite(price) ||
-    shares <= 0 ||
-    price <= 0
-  ) {
-    return { fee: 0, tax: 0 };
+export function parseOptionalStockFee(
+  rawFee: string | number
+): { valid: true; fee: number } | { valid: false; message: string } {
+  const text = typeof rawFee === 'number' ? String(rawFee) : rawFee.trim();
+  if (!text) {
+    return { valid: true, fee: 0 };
   }
-
-  const safeDiscount =
-    Number.isFinite(feeDiscount) && feeDiscount > 0 && feeDiscount <= 1
-      ? feeDiscount
-      : 0.6;
-  const safeMinFee = Number.isFinite(minFee) && minFee >= 0 ? minFee : 20;
-  const gross = shares * price;
-  const rawFee = Math.floor(gross * 0.001425 * safeDiscount);
-  const fee = Math.max(safeMinFee, rawFee);
-  const taxRate = isEtf ? 0.001 : 0.003;
-  const tax = side === 'sell' ? Math.floor(gross * taxRate) : 0;
-  return { fee, tax };
+  const num = Number(text);
+  if (!Number.isFinite(num) || num < 0) {
+    return { valid: false, message: '手續費不可為負數' };
+  }
+  return { valid: true, fee: num };
 }
 
 export interface StockChronologyValidation {
