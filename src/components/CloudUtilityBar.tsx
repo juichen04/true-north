@@ -30,7 +30,10 @@ interface CloudUtilityBarProps {
   isCloudEnabled: boolean;
   isEmptyCloudAccount: boolean;
   onSeedCloudDemo: () => void;
-  onImportJsonBackup: (backup: ParsedJsonBackup) => Promise<void>;
+  onImportJsonBackup: (
+    backup: ParsedJsonBackup,
+    options?: { clearExisting?: boolean }
+  ) => Promise<void>;
   onSignOut: () => void;
   onOpenAuthScreen?: () => void;
 }
@@ -53,8 +56,26 @@ export function CloudUtilityBar({
   } | null>(null);
   const [importError, setImportError] = useState('');
   const [importing, setImporting] = useState(false);
+  const [clearStepActive, setClearStepActive] = useState(false);
+  const [clearConfirmInput, setClearConfirmInput] = useState('');
 
   const isCloudLoggedIn = isCloudEnabled && Boolean(userEmail);
+
+  const hasExistingData =
+    data.accounts.length > 0 ||
+    data.transactions.length > 0 ||
+    data.timeBlocks.length > 0 ||
+    data.inboxTasks.length > 0 ||
+    data.stockTrades.length > 0 ||
+    Object.keys(data.stockPrices).length > 0 ||
+    Object.keys(data.reflections).length > 0;
+
+  const resetImportModal = () => {
+    setPendingBackup(null);
+    setImportError('');
+    setClearStepActive(false);
+    setClearConfirmInput('');
+  };
 
   const handleExportJson = () => {
     const today = getTaipeiToday();
@@ -82,6 +103,8 @@ export function CloudUtilityBar({
     if (!file) return;
 
     setImportError('');
+    setClearStepActive(false);
+    setClearConfirmInput('');
     try {
       const text = await file.text();
       const parsed = parseJsonBackup(text);
@@ -91,15 +114,38 @@ export function CloudUtilityBar({
     }
   };
 
-  const handleConfirmImport = async () => {
-    if (!pendingBackup || importing) return;
+  const handleImportBlankAccount = async () => {
+    if (!pendingBackup || importing || hasExistingData) return;
     setImporting(true);
     setImportError('');
     try {
-      await onImportJsonBackup(pendingBackup.parsed);
-      setPendingBackup(null);
+      await onImportJsonBackup(pendingBackup.parsed, { clearExisting: false });
+      resetImportModal();
     } catch (err) {
       setImportError(err instanceof Error ? err.message : '匯入 JSON 備份失敗');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleClearAndImport = async () => {
+    if (!pendingBackup || importing || clearConfirmInput.trim() !== '清除') return;
+    setImporting(true);
+    setImportError('');
+    try {
+      // 清除現有資料前先自動下載一份目前資料的 JSON 備份
+      const today = getTaipeiToday();
+      const preClearBackup = buildJsonBackup(data);
+      triggerDownloadFile(
+        `true-north-pre-clear-backup-${today}.json`,
+        preClearBackup,
+        'application/json;charset=utf-8'
+      );
+
+      await onImportJsonBackup(pendingBackup.parsed, { clearExisting: true });
+      resetImportModal();
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : '清除並匯入 JSON 備份失敗');
     } finally {
       setImporting(false);
     }
@@ -254,7 +300,7 @@ export function CloudUtilityBar({
           aria-modal="true"
           aria-labelledby="import-json-title"
         >
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-2xl">
+          <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 shadow-2xl">
             <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-4">
               <div>
                 <h2
@@ -273,10 +319,7 @@ export function CloudUtilityBar({
               <button
                 type="button"
                 disabled={importing}
-                onClick={() => {
-                  setPendingBackup(null);
-                  setImportError('');
-                }}
+                onClick={resetImportModal}
                 aria-label="取消匯入"
                 className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40"
               >
@@ -284,7 +327,7 @@ export function CloudUtilityBar({
               </button>
             </div>
 
-            <div className="mt-4 space-y-3 text-xs text-slate-700">
+            <div className="mt-4 space-y-3.5 text-xs text-slate-700">
               <div className="font-semibold text-slate-900">備份內容筆數摘要：</div>
               <div className="grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
                 <div className="flex items-center justify-between">
@@ -331,11 +374,47 @@ export function CloudUtilityBar({
                 </div>
               </div>
 
-              <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-800 leading-relaxed">
-                {isCloudLoggedIn
-                  ? '雲端模式將逐表寫入您的 Supabase 帳戶（accounts → transactions → inbox_tasks → schedules → stocks → stock_prices → reflections），並由資料庫 trigger 重新計算帳戶餘額。'
-                  : '本機展示模式將以這份備份資料覆蓋目前的本機資料。'}
-              </p>
+              {/* Mandatory Duplicate Warning */}
+              <div
+                role="alert"
+                className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-amber-900 leading-relaxed font-medium"
+              >
+                匯入會新增資料而不會覆蓋或清除現有資料，若目前帳號已有資料，可能出現重複。
+              </div>
+
+              {hasExistingData && (
+                <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-600 leading-relaxed">
+                  目前帳號已偵測到現有資料，已停用「僅匯入到空白帳號」。請選擇「清除現有資料後匯入」。
+                </p>
+              )}
+
+              {clearStepActive && (
+                <div className="space-y-2.5 rounded-lg border border-rose-200 bg-rose-50/70 p-3.5 text-rose-900">
+                  <p className="font-semibold">
+                    二次確認：清除現有資料後匯入
+                  </p>
+                  <p className="leading-relaxed text-rose-800">
+                    執行清除前會自動下載一份目前資料的 JSON 備份，接著依外鍵順序刪除現有資料（先刪 transactions 由資料庫 trigger 還原餘額，再依序清除 schedules、inbox_tasks、stocks、stock_prices、reflections、accounts），最後逐表寫入新備份。
+                  </p>
+                  <div>
+                    <label
+                      htmlFor="clear-import-confirm-input"
+                      className="block font-medium text-rose-900 mb-1"
+                    >
+                      請輸入「清除」二字以確認執行：
+                    </label>
+                    <input
+                      id="clear-import-confirm-input"
+                      type="text"
+                      value={clearConfirmInput}
+                      onChange={(e) => setClearConfirmInput(e.target.value)}
+                      placeholder="請輸入「清除」"
+                      disabled={importing}
+                      className="w-full rounded-lg border border-rose-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-rose-600 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
 
               {importError && (
                 <div
@@ -347,27 +426,50 @@ export function CloudUtilityBar({
               )}
             </div>
 
-            <div className="mt-5 flex items-center justify-end gap-2">
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
                 disabled={importing}
-                onClick={() => {
-                  setPendingBackup(null);
-                  setImportError('');
-                }}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                onClick={resetImportModal}
+                className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
               >
                 取消
               </button>
+
               <button
                 type="button"
-                disabled={importing}
-                onClick={handleConfirmImport}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-40"
+                disabled={hasExistingData || importing}
+                onClick={handleImportBlankAccount}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-900 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                {importing ? '正在逐表寫入...' : '確定匯入備份'}
+                {importing && !clearStepActive ? '匯入中...' : '僅匯入到空白帳號'}
               </button>
+
+              {!clearStepActive ? (
+                <button
+                  type="button"
+                  disabled={importing}
+                  onClick={() => {
+                    setImportError('');
+                    setClearConfirmInput('');
+                    setClearStepActive(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-40"
+                >
+                  清除現有資料後匯入
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={importing || clearConfirmInput.trim() !== '清除'}
+                  onClick={handleClearAndImport}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-rose-800 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                  {importing ? '正在備份、清除並匯入...' : '確認清除並匯入備份'}
+                </button>
+              )}
             </div>
           </div>
         </div>

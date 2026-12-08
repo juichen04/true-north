@@ -34,11 +34,16 @@ import type {
   Transaction,
 } from './types/lifeos';
 import {
+  addStockTradeWithLinkedLocal,
   applyTransactionsBatchToAccounts,
   applyTransactionToAccounts,
   createBalanceAdjustmentPayload,
   createInitialBalancePayload,
   createLinkedStockTransactionPayload,
+  deleteAccountWithModeLocal,
+  deleteStockTradeWithLinkedLocal,
+  isDeletedAccountTransaction,
+  updateStockTradeWithLinkedLocal,
 } from './utils/financeMath';
 import type { ParsedJsonBackup } from './utils/exportBackup';
 
@@ -195,14 +200,18 @@ export default function App() {
     }
   };
 
-  const handleImportJsonBackup = async (backup: ParsedJsonBackup) => {
+  const handleImportJsonBackup = async (
+    backup: ParsedJsonBackup,
+    options?: { clearExisting?: boolean }
+  ) => {
     const useCloud = isCloudEnabled && Boolean(sessionUser);
     setSyncState(useCloud ? 'syncing' : 'local');
     setSyncError(null);
     try {
       const imported = await storageService.importJsonBackup(
         sessionUser?.id ?? null,
-        backup
+        backup,
+        options
       );
       setData({ ...imported, theme: loadTheme() });
       setSyncState(useCloud ? 'synced' : 'local');
@@ -416,14 +425,43 @@ export default function App() {
     });
   };
 
-  const handleDeleteAccount = (id: string) => {
-    setData((prev) => ({
-      ...prev,
-      accounts: prev.accounts.filter((a) => a.id !== id),
-    }));
+  const enrichTxAccountNames = (
+    tx: Omit<Transaction, 'id' | 'createdAt'>,
+    accountsList: Account[] = data.accounts
+  ): Omit<Transaction, 'id' | 'createdAt'> => {
+    const accMap = new Map(accountsList.map((a) => [a.id, a.name]));
+    return {
+      ...tx,
+      accountName:
+        (tx.accountId ? accMap.get(tx.accountId) : undefined) ?? tx.accountName,
+      toAccountName:
+        tx.type === 'transfer'
+          ? (tx.toAccountId ? accMap.get(tx.toAccountId) : undefined) ?? tx.toAccountName
+          : undefined,
+    };
+  };
 
-    runCloudWrite(async () => {
-      await storageService.deleteAccount(id, sessionUser?.id ?? null);
+  const handleDeleteAccount = async (id: string, mode: 'purge' | 'keep') => {
+    const useCloud = isCloudEnabled && Boolean(sessionUser);
+    const userId = sessionUser?.id ?? null;
+
+    if (!useCloud || !userId) {
+      setData((prev) => ({
+        ...prev,
+        ...deleteAccountWithModeLocal(prev.accounts, prev.transactions, id, mode),
+      }));
+      return;
+    }
+
+    await runCloudWrite(async () => {
+      const result = await storageService.deleteAccountWithMode(id, mode, userId);
+      if (result) {
+        setData((prev) => ({
+          ...prev,
+          accounts: result.accounts,
+          transactions: result.transactions,
+        }));
+      }
     });
   };
 
@@ -433,7 +471,8 @@ export default function App() {
     runCloudWrite(async () => {
       const useCloud = isCloudEnabled && Boolean(sessionUser);
       const userId = sessionUser?.id ?? null;
-      const saved = await storageService.createTransaction(tx, userId);
+      const enriched = enrichTxAccountNames(tx);
+      const saved = await storageService.createTransaction(enriched, userId);
 
       if (useCloud && userId) {
         const freshAccounts = await storageService.fetchAccounts(userId);
@@ -521,21 +560,37 @@ export default function App() {
   ) => {
     const useCloud = isCloudEnabled && Boolean(sessionUser);
     const userId = sessionUser?.id ?? null;
+    const oldTx = data.transactions.find((t) => t.id === id);
+    const isDeletedAccountTx = oldTx ? isDeletedAccountTransaction(oldTx) : false;
+    const enrichedTx = isDeletedAccountTx && oldTx
+      ? {
+          ...tx,
+          accountId: oldTx.accountId,
+          accountName: oldTx.accountName,
+          toAccountId: oldTx.type === 'transfer' ? oldTx.toAccountId : undefined,
+          toAccountName: oldTx.type === 'transfer' ? oldTx.toAccountName : undefined,
+        }
+      : enrichTxAccountNames(tx);
 
     if (!useCloud || !userId) {
-      const oldTx = data.transactions.find((t) => t.id === id);
       const updatedLocal: Transaction = {
-        ...tx,
+        ...enrichedTx,
         id,
-        fee: tx.type === 'transfer' ? tx.fee ?? 0 : 0,
-        toAccountId: tx.type === 'transfer' ? tx.toAccountId : undefined,
+        fee: enrichedTx.type === 'transfer' ? enrichedTx.fee ?? 0 : 0,
+        toAccountId:
+          enrichedTx.type === 'transfer' ? enrichedTx.toAccountId ?? null : undefined,
         createdAt: oldTx?.createdAt || new Date().toISOString(),
       };
       setData((prev) => {
-        const afterUndo = oldTx
-          ? applyTransactionToAccounts(prev.accounts, oldTx, -1)
-          : prev.accounts;
-        const afterApply = applyTransactionToAccounts(afterUndo, updatedLocal, 1);
+        const shouldTouchBalance =
+          !isDeletedAccountTx && !isDeletedAccountTransaction(updatedLocal);
+        const afterUndo =
+          shouldTouchBalance && oldTx
+            ? applyTransactionToAccounts(prev.accounts, oldTx, -1)
+            : prev.accounts;
+        const afterApply = shouldTouchBalance
+          ? applyTransactionToAccounts(afterUndo, updatedLocal, 1)
+          : afterUndo;
         return {
           ...prev,
           accounts: afterApply,
@@ -546,11 +601,13 @@ export default function App() {
     }
 
     runCloudWrite(async () => {
-      const updated = await storageService.updateTransaction(id, tx, userId);
-      const freshAccounts = await storageService.fetchAccounts(userId);
+      const updated = await storageService.updateTransaction(id, enrichedTx, userId);
+      const freshAccounts = isDeletedAccountTx
+        ? data.accounts
+        : await storageService.fetchAccounts(userId);
       setData((prev) => ({
         ...prev,
-        accounts: freshAccounts,
+        accounts: isDeletedAccountTx ? prev.accounts : freshAccounts,
         transactions: prev.transactions.map((t) => (t.id === id ? updated : t)),
       }));
     });
@@ -618,8 +675,11 @@ export default function App() {
       const userId = sessionUser?.id ?? null;
       const saved = await storageService.createStockTrade(trade, userId);
 
-      const linkedPayload = linkedAccountId
+      const rawLinkedPayload = linkedAccountId
         ? createLinkedStockTransactionPayload(saved, linkedAccountId)
+        : null;
+      const linkedPayload = rawLinkedPayload
+        ? enrichTxAccountNames(rawLinkedPayload)
         : null;
       const savedLinkedTx = linkedPayload
         ? await storageService.createTransaction(linkedPayload, userId)
@@ -641,23 +701,20 @@ export default function App() {
           },
         }));
       } else {
-        setData((prev) => ({
-          ...prev,
-          accounts: savedLinkedTx
-            ? applyTransactionToAccounts(prev.accounts, savedLinkedTx, 1)
-            : prev.accounts,
-          transactions: savedLinkedTx
-            ? [savedLinkedTx, ...prev.transactions]
-            : prev.transactions,
-          stockTrades: [saved, ...prev.stockTrades],
-          stockPrices: {
-            ...prev.stockPrices,
-            [saved.symbol]:
-              saved.side === 'dividend'
-                ? prev.stockPrices[saved.symbol]
-                : prev.stockPrices[saved.symbol] ?? saved.price,
-          },
-        }));
+        setData((prev) => {
+          const nextLinked = addStockTradeWithLinkedLocal(prev, saved, savedLinkedTx);
+          return {
+            ...prev,
+            ...nextLinked,
+            stockPrices: {
+              ...prev.stockPrices,
+              [saved.symbol]:
+                saved.side === 'dividend'
+                  ? prev.stockPrices[saved.symbol]
+                  : prev.stockPrices[saved.symbol] ?? saved.price,
+            },
+          };
+        });
       }
     });
   };
@@ -671,50 +728,111 @@ export default function App() {
       const useCloud = isCloudEnabled && Boolean(sessionUser);
       const userId = sessionUser?.id ?? null;
       const existing = data.stockTrades.find((t) => t.id === id);
+      const existingLinkedTx = data.transactions.find((t) => t.stockTradeId === id);
+
       const updated = await storageService.updateStockTrade(
         id,
         { ...trade, createdAt: existing?.createdAt },
         userId
       );
 
-      const linkedPayload = linkedAccountId
-        ? createLinkedStockTransactionPayload(updated, linkedAccountId)
-        : null;
-      const savedLinkedTx = linkedPayload
-        ? await storageService.createTransaction(linkedPayload, userId)
-        : null;
+      if (useCloud && userId) {
+        let nextLinkedTx: Transaction | null = null;
+        let removedLinkedId: string | null = null;
 
-      if (useCloud && userId && savedLinkedTx) {
-        const freshAccounts = await storageService.fetchAccounts(userId);
-        setData((prev) => ({
-          ...prev,
-          accounts: freshAccounts,
-          transactions: [savedLinkedTx, ...prev.transactions],
-          stockTrades: prev.stockTrades.map((t) => (t.id === id ? updated : t)),
-        }));
+        if (existingLinkedTx && linkedAccountId) {
+          const rawPayload = createLinkedStockTransactionPayload(
+            updated,
+            linkedAccountId
+          );
+          const linkedPayload = rawPayload ? enrichTxAccountNames(rawPayload) : null;
+          if (linkedPayload) {
+            nextLinkedTx = await storageService.updateTransaction(
+              existingLinkedTx.id,
+              { ...linkedPayload, stockTradeId: id },
+              userId
+            );
+          } else {
+            await storageService.deleteTransaction(existingLinkedTx.id, userId);
+            removedLinkedId = existingLinkedTx.id;
+          }
+        } else if (existingLinkedTx && !linkedAccountId) {
+          await storageService.deleteTransaction(existingLinkedTx.id, userId);
+          removedLinkedId = existingLinkedTx.id;
+        } else if (!existingLinkedTx && linkedAccountId) {
+          const rawPayload = createLinkedStockTransactionPayload(
+            updated,
+            linkedAccountId
+          );
+          const linkedPayload = rawPayload ? enrichTxAccountNames(rawPayload) : null;
+          if (linkedPayload) {
+            nextLinkedTx = await storageService.createTransaction(linkedPayload, userId);
+          }
+        }
+
+        const didTouchTx = Boolean(nextLinkedTx || removedLinkedId);
+        const freshAccounts = didTouchTx
+          ? await storageService.fetchAccounts(userId)
+          : data.accounts;
+
+        setData((prev) => {
+          let nextTransactions = prev.transactions;
+          if (existingLinkedTx && nextLinkedTx) {
+            nextTransactions = prev.transactions.map((t) =>
+              t.id === existingLinkedTx.id ? nextLinkedTx! : t
+            );
+          } else if (removedLinkedId) {
+            nextTransactions = prev.transactions.filter((t) => t.id !== removedLinkedId);
+          } else if (nextLinkedTx) {
+            nextTransactions = [nextLinkedTx, ...prev.transactions];
+          }
+          return {
+            ...prev,
+            accounts: didTouchTx ? freshAccounts : prev.accounts,
+            transactions: nextTransactions,
+            stockTrades: prev.stockTrades.map((t) => (t.id === id ? updated : t)),
+          };
+        });
       } else {
+        let newLinkedTx: Transaction | null = null;
+        if (!existingLinkedTx && linkedAccountId) {
+          const linkedPayload = createLinkedStockTransactionPayload(
+            updated,
+            linkedAccountId
+          );
+          if (linkedPayload) {
+            newLinkedTx = await storageService.createTransaction(linkedPayload, null);
+          }
+        }
         setData((prev) => ({
           ...prev,
-          accounts: savedLinkedTx
-            ? applyTransactionToAccounts(prev.accounts, savedLinkedTx, 1)
-            : prev.accounts,
-          transactions: savedLinkedTx
-            ? [savedLinkedTx, ...prev.transactions]
-            : prev.transactions,
-          stockTrades: prev.stockTrades.map((t) => (t.id === id ? updated : t)),
+          ...updateStockTradeWithLinkedLocal(prev, updated, linkedAccountId, newLinkedTx),
         }));
       }
     });
   };
 
   const handleDeleteStockTrade = (id: string) => {
-    setData((prev) => ({
-      ...prev,
-      stockTrades: prev.stockTrades.filter((t) => t.id !== id),
-    }));
+    const useCloud = isCloudEnabled && Boolean(sessionUser);
+    const userId = sessionUser?.id ?? null;
+
+    if (!useCloud || !userId) {
+      setData((prev) => ({
+        ...prev,
+        ...deleteStockTradeWithLinkedLocal(prev, id),
+      }));
+      return;
+    }
 
     runCloudWrite(async () => {
-      await storageService.deleteStockTrade(id, sessionUser?.id ?? null);
+      await storageService.deleteStockTrade(id, userId);
+      const freshAccounts = await storageService.fetchAccounts(userId);
+      setData((prev) => ({
+        ...prev,
+        accounts: freshAccounts,
+        transactions: prev.transactions.filter((t) => t.stockTradeId !== id),
+        stockTrades: prev.stockTrades.filter((t) => t.id !== id),
+      }));
     });
   };
 
@@ -868,6 +986,7 @@ export default function App() {
                 trades={data.stockTrades}
                 stockPrices={data.stockPrices}
                 accounts={data.accounts}
+                transactions={data.transactions}
                 onAddTrade={handleAddStockTrade}
                 onUpdateTrade={handleUpdateStockTrade}
                 onDeleteTrade={handleDeleteStockTrade}

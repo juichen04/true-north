@@ -15,6 +15,7 @@ import {
   generateIcsCalendar,
 } from './icsGenerator';
 import {
+  addStockTradeWithLinkedLocal,
   applyTransactionsBatchToAccounts,
   applyTransactionToAccounts,
   BALANCE_ADJUSTMENT_CATEGORY,
@@ -24,8 +25,12 @@ import {
   createBalanceAdjustmentPayload,
   createInitialBalancePayload,
   createLinkedStockTransactionPayload,
+  deleteAccountWithModeLocal,
+  deleteStockTradeWithLinkedLocal,
   formatCurrency,
   INITIAL_BALANCE_CATEGORY,
+  isDeletedAccountTransaction,
+  updateStockTradeWithLinkedLocal,
   validateStockTradesChronology,
 } from './financeMath';
 import type { Account, StockTrade, TimeBlock, Transaction } from '../types/lifeos';
@@ -1457,3 +1462,314 @@ test('ExcelJS parses .xlsx statement workbook rows cleanly for StatementImportMo
   assert.equal(sheet.getRow(2).getCell(2).value, '星巴克咖啡');
   assert.equal(sheet.getRow(2).getCell(3).value, 165);
 });
+
+test('linked stock trade lifecycle keeps account balances accurate across add, edit, unlink, and delete', () => {
+  const initialAccounts: Account[] = [
+    { id: 'sec', name: '投資證券', type: '投資證券', balance: 500000, currency: 'TWD' },
+    { id: 'bank', name: '銀行活存', type: '銀行活存', balance: 100000, currency: 'TWD' },
+  ];
+
+  // 1. 新增連動買入：2330 100 股 @ 1000 + fee 85 => 扣款 100,085
+  const trade1: StockTrade = {
+    id: 'st1',
+    symbol: '2330',
+    name: '台積電',
+    date: '2026-12-01',
+    side: 'buy',
+    shares: 100,
+    price: 1000,
+    fee: 85,
+    tax: 0,
+    createdAt: '2026-12-01T09:00:00Z',
+  };
+  const payload1 = createLinkedStockTransactionPayload(trade1, 'sec');
+  assert.ok(payload1);
+  assert.equal(payload1.stockTradeId, 'st1');
+  const linkedTx1: Transaction = {
+    ...payload1,
+    id: 'tx_link_1',
+    createdAt: '2026-12-01T09:00:01Z',
+  };
+
+  let state = addStockTradeWithLinkedLocal(
+    { accounts: initialAccounts, transactions: [], stockTrades: [] },
+    trade1,
+    linkedTx1
+  );
+  assert.equal(state.accounts.find((a) => a.id === 'sec')!.balance, 399915);
+  assert.equal(state.transactions.length, 1);
+  assert.equal(state.transactions[0].stockTradeId, 'st1');
+
+  // 2a. 編輯已連動的股票交易（改價格 1050、手續費 90，並更換為 bank 帳戶）：不可新增第二筆，應原地更新並同步兩帳戶餘額
+  const editedTrade1: StockTrade = {
+    ...trade1,
+    price: 1050,
+    fee: 90,
+  };
+  state = updateStockTradeWithLinkedLocal(state, editedTrade1, 'bank');
+  assert.equal(state.transactions.length, 1);
+  assert.equal(state.transactions[0].id, 'tx_link_1');
+  assert.equal(state.transactions[0].accountId, 'bank');
+  assert.equal(state.transactions[0].amount, 105090);
+  // sec 應完全還原回 500,000；bank 應扣款 105,090 => -5,090
+  assert.equal(state.accounts.find((a) => a.id === 'sec')!.balance, 500000);
+  assert.equal(state.accounts.find((a) => a.id === 'bank')!.balance, -5090);
+
+  // 3. 取消連動（編輯時取消勾選）：應刪除該筆連動交易並完全還原 bank 餘額
+  state = updateStockTradeWithLinkedLocal(state, editedTrade1, undefined);
+  assert.equal(state.transactions.length, 0);
+  assert.equal(state.stockTrades.length, 1);
+  assert.equal(state.accounts.find((a) => a.id === 'sec')!.balance, 500000);
+  assert.equal(state.accounts.find((a) => a.id === 'bank')!.balance, 100000);
+
+  // 2b. 原本沒連動，編輯時重新勾選連動 sec 帳戶：應新增一筆連動交易並扣款
+  const reLinkedPayload = createLinkedStockTransactionPayload(editedTrade1, 'sec');
+  assert.ok(reLinkedPayload);
+  const reLinkedTx: Transaction = {
+    ...reLinkedPayload,
+    id: 'tx_link_2',
+    createdAt: '2026-12-01T10:00:00Z',
+  };
+  state = updateStockTradeWithLinkedLocal(state, editedTrade1, 'sec', reLinkedTx);
+  assert.equal(state.transactions.length, 1);
+  assert.equal(state.transactions[0].stockTradeId, 'st1');
+  assert.equal(state.accounts.find((a) => a.id === 'sec')!.balance, 394910);
+
+  // 4. 刪除股票交易：連動交易一併刪除，帳戶餘額還原至初始值 500,000
+  state = deleteStockTradeWithLinkedLocal(state, 'st1');
+  assert.equal(state.stockTrades.length, 0);
+  assert.equal(state.transactions.length, 0);
+  assert.equal(state.accounts.find((a) => a.id === 'sec')!.balance, 500000);
+  assert.equal(state.accounts.find((a) => a.id === 'bank')!.balance, 100000);
+});
+
+test('parseJsonBackup preserves stockTradeId on linked transactions', () => {
+  const sample: LifeOSData = {
+    theme: 'light',
+    inboxTasks: [],
+    timeBlocks: [],
+    accounts: [{ id: 'sec', name: '投資證券', type: '投資證券', balance: 400000, currency: 'TWD' }],
+    transactions: [
+      {
+        id: 'tx_stock_1',
+        date: '2026-12-01',
+        type: 'expense',
+        amount: 100085,
+        fee: 0,
+        accountId: 'sec',
+        stockTradeId: 'st_linked_1',
+        category: '投資交易',
+        note: '2330 買入',
+        createdAt: '2026-12-01T01:00:00Z',
+      },
+    ],
+    stockTrades: [
+      {
+        id: 'st_linked_1',
+        symbol: '2330',
+        name: '台積電',
+        date: '2026-12-01',
+        side: 'buy',
+        shares: 100,
+        price: 1000,
+        fee: 85,
+        tax: 0,
+        createdAt: '2026-12-01T01:00:00Z',
+      },
+    ],
+    stockPrices: {},
+    reflections: {},
+  };
+
+  const json = buildJsonBackup(sample, '2026-12-02T12:00:00Z');
+  const parsed = parseJsonBackup(json);
+  assert.equal(parsed.transactions[0].stockTradeId, 'st_linked_1');
+});
+
+test('deleteAccountWithModeLocal purge handles normal transactions and restores counterparty transfer balances', () => {
+  const accounts: Account[] = [
+    { id: 'bank', name: '國泰活存', type: '銀行活存', balance: 50000, currency: 'TWD' },
+    { id: 'cash', name: '隨身錢包', type: '現金', balance: 3000, currency: 'TWD' },
+    { id: 'savings', name: '台新儲蓄', type: '銀行活存', balance: 20000, currency: 'TWD' },
+  ];
+
+  // bank 薪資 +50000、bank->cash 轉帳 5000 (fee 15)、savings->bank 轉帳 10000 (fee 10)、cash 餐費 -500
+  const transactions: Transaction[] = [
+    {
+      id: 'tx-inc',
+      date: '2026-12-01',
+      type: 'income',
+      amount: 50000,
+      accountId: 'bank',
+      category: '薪資收入',
+      createdAt: '2026-12-01T01:00:00Z',
+    },
+    {
+      id: 'tx-t1',
+      date: '2026-12-02',
+      type: 'transfer',
+      amount: 5000,
+      fee: 15,
+      accountId: 'bank',
+      toAccountId: 'cash',
+      category: '帳戶互轉',
+      createdAt: '2026-12-02T01:00:00Z',
+    },
+    {
+      id: 'tx-t2',
+      date: '2026-12-03',
+      type: 'transfer',
+      amount: 10000,
+      fee: 10,
+      accountId: 'savings',
+      toAccountId: 'bank',
+      category: '帳戶互轉',
+      createdAt: '2026-12-03T01:00:00Z',
+    },
+    {
+      id: 'tx-exp',
+      date: '2026-12-04',
+      type: 'expense',
+      amount: 500,
+      accountId: 'cash',
+      category: '吃',
+      createdAt: '2026-12-04T01:00:00Z',
+    },
+  ];
+
+  // Purge 國泰活存 (bank)
+  const purged = deleteAccountWithModeLocal(accounts, transactions, 'bank', 'purge');
+  assert.equal(purged.accounts.length, 2);
+  assert.equal(purged.accounts.some((a) => a.id === 'bank'), false);
+
+  // cash 原 3000 收到來自 bank 的 5000 被撤銷 => -2000
+  assert.equal(purged.accounts.find((a) => a.id === 'cash')!.balance, 3000 - 5000);
+  // savings 原 20000 轉給 bank 的 10000 + 手續費 10 被還原 => 30010
+  assert.equal(purged.accounts.find((a) => a.id === 'savings')!.balance, 30010);
+
+  // 僅剩與 bank 無關的 tx-exp
+  assert.deepEqual(
+    purged.transactions.map((t) => t.id),
+    ['tx-exp']
+  );
+
+  // 統計同步更新（netWorth = -2000 + 30010 = 28010；monthlyIncome = 0；monthlyExpense = 500）
+  const summary = computeFinanceSummary(purged.accounts, purged.transactions, '2026-12');
+  assert.equal(summary.netWorth, 28010);
+  assert.equal(summary.monthlyIncome, 0);
+  assert.equal(summary.monthlyExpense, 500);
+});
+
+test('deleteAccountWithModeLocal keep preserves transactions with accountName snapshots, keeps counterparty balances unchanged, and updates netWorth & exports', () => {
+  const accounts: Account[] = [
+    { id: 'bank', name: '國泰活存', type: '銀行活存', balance: 50000, currency: 'TWD' },
+    { id: 'cash', name: '隨身錢包', type: '現金', balance: 8000, currency: 'TWD' },
+    { id: 'savings', name: '台新儲蓄', type: '銀行活存', balance: 20000, currency: 'TWD' },
+  ];
+
+  const transactions: Transaction[] = [
+    {
+      id: 'tx-inc',
+      date: '2026-12-01',
+      type: 'income',
+      amount: 50000,
+      accountId: 'bank',
+      category: '薪資收入',
+      createdAt: '2026-12-01T01:00:00Z',
+    },
+    {
+      id: 'tx-exp-bank',
+      date: '2026-12-02',
+      type: 'expense',
+      amount: 1200,
+      accountId: 'bank',
+      category: '購物',
+      createdAt: '2026-12-02T01:00:00Z',
+    },
+    {
+      id: 'tx-t1',
+      date: '2026-12-03',
+      type: 'transfer',
+      amount: 5000,
+      fee: 15,
+      accountId: 'bank',
+      toAccountId: 'cash',
+      category: '帳戶互轉',
+      createdAt: '2026-12-03T01:00:00Z',
+    },
+    {
+      id: 'tx-t2',
+      date: '2026-12-04',
+      type: 'transfer',
+      amount: 10000,
+      fee: 10,
+      accountId: 'savings',
+      toAccountId: 'bank',
+      category: '帳戶互轉',
+      createdAt: '2026-12-04T01:00:00Z',
+    },
+  ];
+
+  const kept = deleteAccountWithModeLocal(accounts, transactions, 'bank', 'keep');
+
+  // 帳戶移除，但另一邊帳戶餘額完全不變
+  assert.equal(kept.accounts.length, 2);
+  assert.equal(kept.accounts.find((a) => a.id === 'cash')!.balance, 8000);
+  assert.equal(kept.accounts.find((a) => a.id === 'savings')!.balance, 20000);
+
+  // 交易全數保留，並設定 null 與快照名稱
+  assert.equal(kept.transactions.length, 4);
+  const keptInc = kept.transactions.find((t) => t.id === 'tx-inc')!;
+  assert.equal(keptInc.accountId, null);
+  assert.equal(keptInc.accountName, '國泰活存');
+  assert.equal(isDeletedAccountTransaction(keptInc), true);
+
+  const keptTransferOut = kept.transactions.find((t) => t.id === 'tx-t1')!;
+  assert.equal(keptTransferOut.accountId, null);
+  assert.equal(keptTransferOut.accountName, '國泰活存');
+  assert.equal(keptTransferOut.toAccountId, 'cash');
+  assert.equal(isDeletedAccountTransaction(keptTransferOut), true);
+
+  const keptTransferIn = kept.transactions.find((t) => t.id === 'tx-t2')!;
+  assert.equal(keptTransferIn.accountId, 'savings');
+  assert.equal(keptTransferIn.toAccountId, null);
+  assert.equal(keptTransferIn.toAccountName, '國泰活存');
+  assert.equal(isDeletedAccountTransaction(keptTransferIn), true);
+
+  // 統計：淨資產扣除已刪除帳戶餘額 (8000 + 20000 = 28000)，收支與支出分類仍保留該月所有紀錄
+  const summary = computeFinanceSummary(kept.accounts, kept.transactions, '2026-12');
+  assert.equal(summary.netWorth, 28000);
+  assert.equal(summary.monthlyIncome, 50000);
+  assert.equal(summary.monthlyExpense, 1200 + 15 + 10);
+
+  // CSV 與 JSON 匯出匯入皆保留帳戶名稱快照與 accountId=null
+  const lifeosAfterKeep: LifeOSData = {
+    theme: 'light',
+    inboxTasks: [],
+    timeBlocks: [],
+    accounts: kept.accounts,
+    transactions: kept.transactions,
+    stockTrades: [],
+    stockPrices: {},
+    reflections: {},
+  };
+
+  const csv = buildCsvBackup(lifeosAfterKeep);
+  assert.ok(csv.includes('國泰活存(已刪除)'));
+  assert.ok(csv.includes('隨身錢包'));
+  assert.ok(csv.includes('台新儲蓄'));
+
+  const json = buildJsonBackup(lifeosAfterKeep, '2026-12-05T00:00:00Z');
+  const parsed = parseJsonBackup(json);
+  assert.equal(parsed.transactions.length, 4);
+  const parsedInc = parsed.transactions.find((t) => t.id === 'tx-inc')!;
+  assert.equal(parsedInc.accountId, null);
+  assert.equal(parsedInc.accountName, '國泰活存');
+  const parsedT2 = parsed.transactions.find((t) => t.id === 'tx-t2')!;
+  assert.equal(parsedT2.accountId, 'savings');
+  assert.equal(parsedT2.accountName, '台新儲蓄');
+  assert.equal(parsedT2.toAccountId, null);
+  assert.equal(parsedT2.toAccountName, '國泰活存');
+});
+
+

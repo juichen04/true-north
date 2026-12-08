@@ -297,6 +297,7 @@ export function StatementImportModal({
     setImporting(true);
     setErrorMsg('');
     try {
+      const targetAccName = accounts.find((a) => a.id === effectiveAccountId)?.name;
       const payload: Array<Omit<Transaction, 'id' | 'createdAt'>> =
         selectedRows.map((row) => ({
           date: row.date,
@@ -304,6 +305,7 @@ export function StatementImportModal({
           amount: row.amount,
           fee: 0,
           accountId: effectiveAccountId,
+          ...(targetAccName ? { accountName: targetAccName } : {}),
           category: row.category,
           note: row.note,
         }));

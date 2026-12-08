@@ -23,22 +23,41 @@ CREATE TABLE IF NOT EXISTS public.accounts (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 1.2 記帳與轉帳紀錄 (transactions) — 支援支出/收入/轉帳與「餘額校正」
+-- 1.2 股票買賣交易紀錄 (stocks) — 置於 transactions 之前以供 stock_trade_id 外鍵參照
+CREATE TABLE IF NOT EXISTS public.stocks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
+  symbol TEXT NOT NULL,
+  name TEXT NOT NULL,
+  side TEXT NOT NULL CHECK (side IN ('buy', 'sell', 'dividend')),
+  date DATE NOT NULL,
+  shares NUMERIC NOT NULL CHECK (shares > 0),
+  price NUMERIC NOT NULL CHECK (price > 0),
+  fee NUMERIC NOT NULL DEFAULT 0 CHECK (fee >= 0),
+  tax NUMERIC NOT NULL DEFAULT 0 CHECK (tax >= 0),
+  note TEXT DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 1.3 記帳與轉帳紀錄 (transactions) — 支援支出/收入/轉帳、「餘額校正」、股票連動外鍵及帳戶名稱快照
 CREATE TABLE IF NOT EXISTS public.transactions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
   type TEXT NOT NULL CHECK (type IN ('expense', 'income', 'transfer')),
   amount NUMERIC NOT NULL CHECK (amount > 0),
   fee NUMERIC NOT NULL DEFAULT 0 CHECK (fee >= 0),
-  account_id UUID NOT NULL REFERENCES public.accounts(id) ON DELETE CASCADE,
+  account_id UUID REFERENCES public.accounts(id) ON DELETE SET NULL,
+  account_name TEXT,
   to_account_id UUID REFERENCES public.accounts(id) ON DELETE SET NULL,
+  to_account_name TEXT,
+  stock_trade_id UUID REFERENCES public.stocks(id) ON DELETE CASCADE,
   category TEXT NOT NULL,
   date DATE NOT NULL,
   note TEXT DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 1.3 30 分鐘時間軸行程 (schedules)
+-- 1.4 30 分鐘時間軸行程 (schedules)
 CREATE TABLE IF NOT EXISTS public.schedules (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -55,7 +74,7 @@ CREATE TABLE IF NOT EXISTS public.schedules (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 1.4 待辦事項池 (inbox_tasks)
+-- 1.5 待辦事項池 (inbox_tasks)
 CREATE TABLE IF NOT EXISTS public.inbox_tasks (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -65,22 +84,6 @@ CREATE TABLE IF NOT EXISTS public.inbox_tasks (
   priority TEXT NOT NULL DEFAULT '中' CHECK (priority IN ('高', '中', '低')),
   scheduled_date DATE,
   completed BOOLEAN NOT NULL DEFAULT false,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
--- 1.5 股票買賣交易紀錄 (stocks)
-CREATE TABLE IF NOT EXISTS public.stocks (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
-  symbol TEXT NOT NULL,
-  name TEXT NOT NULL,
-  side TEXT NOT NULL CHECK (side IN ('buy', 'sell', 'dividend')),
-  date DATE NOT NULL,
-  shares NUMERIC NOT NULL CHECK (shares > 0),
-  price NUMERIC NOT NULL CHECK (price > 0),
-  fee NUMERIC NOT NULL DEFAULT 0 CHECK (fee >= 0),
-  tax NUMERIC NOT NULL DEFAULT 0 CHECK (tax >= 0),
-  note TEXT DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -156,17 +159,64 @@ BEGIN
   END IF;
 END $$;
 
--- transactions 補齊欄位
+-- transactions 補齊欄位與帳戶刪除保留快照遷移
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS type TEXT;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS amount NUMERIC;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS fee NUMERIC NOT NULL DEFAULT 0;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS account_id UUID;
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS account_name TEXT;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS to_account_id UUID;
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS to_account_name TEXT;
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS stock_trade_id UUID REFERENCES public.stocks(id) ON DELETE CASCADE;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS category TEXT;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS date DATE;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS note TEXT DEFAULT '';
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+ALTER TABLE public.transactions ALTER COLUMN account_id DROP NOT NULL;
+
+DO $$
+DECLARE
+  r RECORD;
+  has_set_null BOOLEAN := FALSE;
+BEGIN
+  FOR r IN
+    SELECT c.conname, c.confdeltype
+    FROM pg_constraint c
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+    WHERE c.conrelid = 'public.transactions'::regclass
+      AND c.contype = 'f'
+      AND a.attname = 'account_id'
+  LOOP
+    IF r.confdeltype = 'n' AND NOT has_set_null THEN
+      has_set_null := TRUE;
+    ELSE
+      EXECUTE format('ALTER TABLE public.transactions DROP CONSTRAINT %I', r.conname);
+    END IF;
+  END LOOP;
+
+  IF NOT has_set_null THEN
+    ALTER TABLE public.transactions
+      ADD CONSTRAINT transactions_account_id_fkey
+      FOREIGN KEY (account_id) REFERENCES public.accounts(id) ON DELETE SET NULL;
+  END IF;
+END $$;
+
+UPDATE public.transactions AS t
+SET
+  account_name = CASE
+    WHEN (t.account_name IS NULL OR t.account_name = '') AND t.account_id IS NOT NULL
+    THEN (SELECT a.name FROM public.accounts a WHERE a.id = t.account_id)
+    ELSE t.account_name
+  END,
+  to_account_name = CASE
+    WHEN (t.to_account_name IS NULL OR t.to_account_name = '') AND t.to_account_id IS NOT NULL
+    THEN (SELECT a.name FROM public.accounts a WHERE a.id = t.to_account_id)
+    ELSE t.to_account_name
+  END
+WHERE ((t.account_name IS NULL OR t.account_name = '') AND t.account_id IS NOT NULL)
+   OR ((t.to_account_name IS NULL OR t.to_account_name = '') AND t.to_account_id IS NOT NULL);
 
 -- schedules 補齊欄位
 ALTER TABLE public.schedules ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
@@ -250,6 +300,7 @@ ALTER TABLE public.calendar_feeds ADD COLUMN IF NOT EXISTS created_at TIMESTAMPT
 -- ============================================================================
 CREATE INDEX IF NOT EXISTS idx_accounts_user ON public.accounts (user_id);
 CREATE INDEX IF NOT EXISTS idx_transactions_user_date ON public.transactions (user_id, date DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_stock_trade ON public.transactions (stock_trade_id) WHERE stock_trade_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_schedules_user_date ON public.schedules (user_id, date, start_slot);
 CREATE INDEX IF NOT EXISTS idx_inbox_tasks_user ON public.inbox_tasks (user_id, completed);
 CREATE INDEX IF NOT EXISTS idx_stocks_user_date ON public.stocks (user_id, date DESC);
@@ -361,7 +412,39 @@ CREATE POLICY "calendar_feeds_delete_own" ON public.calendar_feeds
   USING (auth.uid() = user_id);
 
 -- ============================================================================
--- 6. 交易變動自動原子同步帳戶餘額 Trigger (SECURITY INVOKER)
+-- 6. 新增交易自動寫入帳戶名稱快照 Trigger (BEFORE INSERT, SECURITY INVOKER)
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.fill_transaction_account_names()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF (NEW.account_name IS NULL OR NEW.account_name = '') AND NEW.account_id IS NOT NULL THEN
+    SELECT a.name INTO NEW.account_name
+    FROM public.accounts a
+    WHERE a.id = NEW.account_id AND a.user_id = NEW.user_id;
+  END IF;
+
+  IF (NEW.to_account_name IS NULL OR NEW.to_account_name = '') AND NEW.to_account_id IS NOT NULL THEN
+    SELECT a.name INTO NEW.to_account_name
+    FROM public.accounts a
+    WHERE a.id = NEW.to_account_id AND a.user_id = NEW.user_id;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_transactions_fill_account_names ON public.transactions;
+CREATE TRIGGER trg_transactions_fill_account_names
+  BEFORE INSERT ON public.transactions
+  FOR EACH ROW
+  EXECUTE FUNCTION public.fill_transaction_account_names();
+
+-- ============================================================================
+-- 7. 交易變動自動原子同步帳戶餘額 Trigger (SECURITY INVOKER)
 -- ============================================================================
 CREATE OR REPLACE FUNCTION public.sync_account_balance_from_transaction()
 RETURNS TRIGGER
@@ -370,7 +453,18 @@ SECURITY INVOKER
 SET search_path = public, pg_temp
 AS $$
 BEGIN
-  -- UPDATE 時若影響餘額的欄位皆未變更（例如僅修改分類），直接跳過更新
+  -- UPDATE 時若帳戶被刪除並保留紀錄（account_id 從非空變成 NULL、轉帳目標變 NULL 或原帳戶已為 NULL），
+  -- 整筆交易不再對任何帳戶餘額做加減，避免誤動到轉帳另一邊的帳戶
+  IF TG_OP = 'UPDATE' AND (
+    (OLD.account_id IS NOT NULL AND NEW.account_id IS NULL)
+    OR (OLD.to_account_id IS NOT NULL AND NEW.to_account_id IS NULL)
+    OR OLD.account_id IS NULL
+    OR (OLD.type = 'transfer' AND OLD.to_account_id IS NULL)
+  ) THEN
+    RETURN NEW;
+  END IF;
+
+  -- UPDATE 時若影響餘額的欄位皆未變更（例如僅修改分類或帳戶名稱快照），直接跳過更新
   IF TG_OP = 'UPDATE'
      AND OLD.type IS NOT DISTINCT FROM NEW.type
      AND OLD.amount IS NOT DISTINCT FROM NEW.amount
@@ -436,4 +530,62 @@ CREATE TRIGGER trg_transactions_sync_account_balance
   AFTER INSERT OR UPDATE OR DELETE ON public.transactions
   FOR EACH ROW
   EXECUTE FUNCTION public.sync_account_balance_from_transaction();
+
+-- ============================================================================
+-- 8. 刪除帳戶雙模式原子 RPC (SECURITY INVOKER)
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.delete_account_with_mode(
+  p_account_id UUID,
+  p_mode TEXT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_account_name TEXT;
+  v_uid UUID := auth.uid();
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Authentication required';
+  END IF;
+
+  SELECT name INTO v_account_name
+  FROM public.accounts
+  WHERE id = p_account_id AND user_id = v_uid;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Account not found or access denied';
+  END IF;
+
+  IF p_mode = 'purge' THEN
+    DELETE FROM public.transactions
+    WHERE user_id = v_uid
+      AND (account_id = p_account_id OR to_account_id = p_account_id);
+
+    DELETE FROM public.accounts
+    WHERE id = p_account_id AND user_id = v_uid;
+  ELSIF p_mode = 'keep' THEN
+    UPDATE public.transactions
+    SET account_name = v_account_name
+    WHERE user_id = v_uid
+      AND account_id = p_account_id;
+
+    UPDATE public.transactions
+    SET to_account_name = v_account_name
+    WHERE user_id = v_uid
+      AND to_account_id = p_account_id;
+
+    DELETE FROM public.accounts
+    WHERE id = p_account_id AND user_id = v_uid;
+  ELSE
+    RAISE EXCEPTION 'Invalid delete mode: %', COALESCE(p_mode, 'NULL');
+  END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.delete_account_with_mode(UUID, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.delete_account_with_mode(UUID, TEXT) TO authenticated;
+
 

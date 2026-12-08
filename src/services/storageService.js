@@ -403,6 +403,27 @@ function isMissingColumnError(error, colName) {
   return msg.includes(colName);
 }
 
+function mapTransactionRow(row) {
+  return {
+    id: row.id,
+    date: row.date,
+    type: row.type,
+    amount: Number(row.amount),
+    fee: Number(row.fee ?? 0),
+    accountId: row.account_id ?? null,
+    accountName: row.account_name || undefined,
+    toAccountId:
+      row.type === 'transfer'
+        ? row.to_account_id ?? null
+        : row.to_account_id ?? undefined,
+    toAccountName: row.to_account_name || undefined,
+    stockTradeId: row.stock_trade_id ?? undefined,
+    category: row.category,
+    note: row.note ?? '',
+    createdAt: row.created_at,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Supabase Auth & CRUD Service
 // ---------------------------------------------------------------------------
@@ -523,18 +544,7 @@ export const storageService = {
         currency: row.currency || 'TWD',
         note: row.note ?? '',
       })),
-      transactions: (txRes.data ?? []).map((row) => ({
-        id: row.id,
-        date: row.date,
-        type: row.type,
-        amount: Number(row.amount),
-        fee: Number(row.fee ?? 0),
-        accountId: row.account_id,
-        toAccountId: row.to_account_id ?? undefined,
-        category: row.category,
-        note: row.note ?? '',
-        createdAt: row.created_at,
-      })),
+      transactions: (txRes.data ?? []).map(mapTransactionRow),
       timeBlocks: (schedulesRes.data ?? []).map((row) => ({
         id: row.id,
         date: row.date,
@@ -834,6 +844,40 @@ export const storageService = {
     if (error) throw error;
   },
 
+  /**
+   * 依模式刪除帳戶：
+   * - purge：刪除所有關聯交易（由 DB trigger 還原對方帳戶餘額）後刪除帳戶
+   * - keep：將帳戶名稱寫入關聯交易快照並保留交易明細，再刪除帳戶（外鍵自動設為 NULL）
+   * 雲端模式完成後重新讀取 accounts 與 transactions。
+   * @param {string} id
+   * @param {'purge' | 'keep'} mode
+   * @param {string | null} [userId]
+   * @returns {Promise<{ accounts: import('../types/lifeos').Account[]; transactions: import('../types/lifeos').Transaction[] } | null>}
+   */
+  async deleteAccountWithMode(id, mode, userId = null) {
+    if (mode !== 'purge' && mode !== 'keep') {
+      throw new Error(`無效的帳戶刪除模式：${mode}`);
+    }
+    if (!supabase || !userId) return null;
+
+    const { error } = await supabase.rpc('delete_account_with_mode', {
+      p_account_id: id,
+      p_mode: mode,
+    });
+    if (error) throw error;
+
+    const [accounts, txRes] = await Promise.all([
+      this.fetchAccounts(userId),
+      supabase.from('transactions').select('*').order('date', { ascending: false }),
+    ]);
+    if (txRes.error) throw txRes.error;
+
+    return {
+      accounts,
+      transactions: (txRes.data ?? []).map(mapTransactionRow),
+    };
+  },
+
   // --- Transactions ---
   /**
    * @param {any} tx
@@ -853,8 +897,11 @@ export const storageService = {
         type: tx.type,
         amount: tx.amount,
         fee: tx.fee ?? 0,
-        account_id: tx.accountId,
-        to_account_id: tx.toAccountId || null,
+        account_id: tx.accountId ?? null,
+        account_name: tx.accountName || null,
+        to_account_id: tx.type === 'transfer' ? tx.toAccountId ?? null : null,
+        to_account_name: tx.type === 'transfer' ? tx.toAccountName || null : null,
+        stock_trade_id: tx.stockTradeId || null,
         category: tx.category,
         date: tx.date,
         note: tx.note || '',
@@ -862,18 +909,7 @@ export const storageService = {
       .select()
       .single();
     if (error) throw error;
-    return {
-      id: data.id,
-      date: data.date,
-      type: data.type,
-      amount: Number(data.amount),
-      fee: Number(data.fee ?? 0),
-      accountId: data.account_id,
-      toAccountId: data.to_account_id ?? undefined,
-      category: data.category,
-      note: data.note ?? '',
-      createdAt: data.created_at,
-    };
+    return mapTransactionRow(data);
   },
 
   /**
@@ -899,8 +935,11 @@ export const storageService = {
       type: tx.type,
       amount: tx.amount,
       fee: tx.fee ?? 0,
-      account_id: tx.accountId,
-      to_account_id: tx.toAccountId || null,
+      account_id: tx.accountId ?? null,
+      account_name: tx.accountName || null,
+      to_account_id: tx.type === 'transfer' ? tx.toAccountId ?? null : null,
+      to_account_name: tx.type === 'transfer' ? tx.toAccountName || null : null,
+      stock_trade_id: tx.stockTradeId || null,
       category: tx.category,
       date: tx.date,
       note: tx.note || '',
@@ -912,22 +951,12 @@ export const storageService = {
       .select();
     if (error) throw error;
 
-    return (data ?? []).map((row) => ({
-      id: row.id,
-      date: row.date,
-      type: row.type,
-      amount: Number(row.amount),
-      fee: Number(row.fee ?? 0),
-      accountId: row.account_id,
-      toAccountId: row.to_account_id ?? undefined,
-      category: row.category,
-      note: row.note ?? '',
-      createdAt: row.created_at,
-    }));
+    return (data ?? []).map(mapTransactionRow);
   },
 
   /**
-   * 更新單筆交易紀錄（雲端模式下由 DB trigger 自動撤銷舊值並套用新值至 accounts.balance）
+   * 更新單筆交易紀錄（雲端模式下由 DB trigger 自動撤銷舊值並套用新值至 accounts.balance；
+   * 若關聯帳戶已被刪除且保留紀錄，DB trigger 會略過餘額異動）
    * @param {string} id
    * @param {any} tx
    * @param {string | null} [userId]
@@ -939,41 +968,42 @@ export const storageService = {
         ...tx,
         id,
         fee: tx.type === 'transfer' ? Number(tx.fee ?? 0) : 0,
-        toAccountId: tx.type === 'transfer' ? tx.toAccountId : undefined,
+        toAccountId: tx.type === 'transfer' ? tx.toAccountId ?? null : undefined,
         createdAt: tx.createdAt || new Date().toISOString(),
       };
     }
 
+    const updateFields = {
+      date: tx.date,
+      type: tx.type,
+      amount: tx.amount,
+      fee: tx.type === 'transfer' ? tx.fee ?? 0 : 0,
+      account_id: tx.accountId ?? null,
+      to_account_id: tx.type === 'transfer' ? tx.toAccountId ?? null : null,
+      category: tx.category,
+      note: tx.note || '',
+    };
+    if (tx.accountName !== undefined) {
+      updateFields.account_name = tx.accountName || null;
+    }
+    if (tx.toAccountName !== undefined) {
+      updateFields.to_account_name =
+        tx.type === 'transfer' ? tx.toAccountName || null : null;
+    }
+    if (tx.stockTradeId !== undefined) {
+      updateFields.stock_trade_id = tx.stockTradeId || null;
+    }
+
     const { data, error } = await supabase
       .from('transactions')
-      .update({
-        date: tx.date,
-        type: tx.type,
-        amount: tx.amount,
-        fee: tx.type === 'transfer' ? tx.fee ?? 0 : 0,
-        account_id: tx.accountId,
-        to_account_id: tx.type === 'transfer' ? tx.toAccountId || null : null,
-        category: tx.category,
-        note: tx.note || '',
-      })
+      .update(updateFields)
       .eq('id', id)
       .eq('user_id', userId)
       .select()
       .single();
 
     if (error) throw error;
-    return {
-      id: data.id,
-      date: data.date,
-      type: data.type,
-      amount: Number(data.amount),
-      fee: Number(data.fee ?? 0),
-      accountId: data.account_id,
-      toAccountId: data.to_account_id ?? undefined,
-      category: data.category,
-      note: data.note ?? '',
-      createdAt: data.created_at,
-    };
+    return mapTransactionRow(data);
   },
 
   /**
@@ -1245,13 +1275,37 @@ export const storageService = {
   },
 
   /**
-   * 匯入 JSON 備份：雲端模式下逐表寫入（accounts -> transactions -> inbox_tasks -> schedules -> stocks -> stock_prices -> reflections）
+   * 依外鍵順序清除目前使用者的所有雲端資料（保留 calendar_feeds 私人訂閱金鑰）：
+   * transactions（先刪，由 trigger 自動還原帳戶餘額）-> schedules -> inbox_tasks -> stocks -> stock_prices -> reflections -> accounts
+   * @param {string} userId
+   */
+  async clearAllUserData(userId) {
+    if (!supabase || !userId) return;
+    const orderedTables = [
+      'transactions',
+      'schedules',
+      'inbox_tasks',
+      'stocks',
+      'stock_prices',
+      'reflections',
+      'accounts',
+    ];
+    for (const table of orderedTables) {
+      const { error } = await supabase.from(table).delete().eq('user_id', userId);
+      if (error) throw error;
+    }
+  },
+
+  /**
+   * 匯入 JSON 備份：可選擇先依外鍵順序清除現有資料，再逐表寫入
+   * （accounts -> stocks -> transactions -> inbox_tasks -> schedules -> stock_prices -> reflections）
    * 並重新從雲端載入資料以取得 trigger 計算後的最新餘額。
    * @param {string | null} userId
    * @param {import('../utils/exportBackup').ParsedJsonBackup} backup
+   * @param {{ clearExisting?: boolean }} [options]
    * @returns {Promise<import('../types/lifeos').LifeOSData>}
    */
-  async importJsonBackup(userId, backup) {
+  async importJsonBackup(userId, backup, options = {}) {
     if (!supabase || !userId) {
       const reflectionsMap = {};
       for (const ref of backup.reflections ?? []) {
@@ -1269,6 +1323,10 @@ export const storageService = {
       };
       saveLocalData(nextData);
       return nextData;
+    }
+
+    if (options.clearExisting) {
+      await this.clearAllUserData(userId);
     }
 
     const CHUNK_SIZE = 500;
@@ -1292,13 +1350,15 @@ export const storageService = {
     const txDeltaByAccId = new Map();
 
     for (const tx of backup.transactions ?? []) {
-      if (tx.type === 'income') {
+      if (tx.type === 'income' && tx.accountId) {
         txDeltaByAccId.set(tx.accountId, (txDeltaByAccId.get(tx.accountId) ?? 0) + tx.amount);
-      } else if (tx.type === 'expense') {
+      } else if (tx.type === 'expense' && tx.accountId) {
         txDeltaByAccId.set(tx.accountId, (txDeltaByAccId.get(tx.accountId) ?? 0) - tx.amount);
       } else if (tx.type === 'transfer') {
         const fee = tx.fee ?? 0;
-        txDeltaByAccId.set(tx.accountId, (txDeltaByAccId.get(tx.accountId) ?? 0) - (tx.amount + fee));
+        if (tx.accountId) {
+          txDeltaByAccId.set(tx.accountId, (txDeltaByAccId.get(tx.accountId) ?? 0) - (tx.amount + fee));
+        }
         if (tx.toAccountId) {
           txDeltaByAccId.set(tx.toAccountId, (txDeltaByAccId.get(tx.toAccountId) ?? 0) + tx.amount);
         }
@@ -1334,6 +1394,7 @@ export const storageService = {
           fee: initialPayload.fee ?? 0,
           account_id: newAccId,
           to_account_id: null,
+          stock_trade_id: null,
           category: initialPayload.category,
           date: initialPayload.date,
           note: initialPayload.note || '',
@@ -1344,12 +1405,39 @@ export const storageService = {
       await insertInChunks('accounts', accountRows);
     }
 
-    // 2. transactions (先寫入開戶初始差額，再寫入備份交易明細)
+    // 2. stocks (先建立以供 transactions.stock_trade_id 外鍵對應)
+    const stockIdMap = new Map();
+    const stockRows = (backup.stockTrades ?? []).map((st) => {
+      const newStockId = makeUuid();
+      stockIdMap.set(st.id, newStockId);
+      return {
+        id: newStockId,
+        user_id: userId,
+        symbol: st.symbol,
+        name: st.name,
+        side: st.side,
+        date: st.date,
+        shares: st.shares,
+        price: st.price,
+        fee: st.fee ?? 0,
+        tax: st.tax ?? 0,
+        note: st.note || '',
+      };
+    });
+    if (stockRows.length > 0) {
+      await insertInChunks('stocks', stockRows);
+    }
+
+    // 3. transactions (先寫入開戶初始差額，再寫入備份交易明細；支援已刪除帳戶的 account_id=null 快照)
     const txRows = [...openingTxRows];
     for (const tx of backup.transactions ?? []) {
-      const mappedAccId = accIdMap.get(tx.accountId);
-      if (!mappedAccId) continue;
-      const mappedToId = tx.toAccountId ? accIdMap.get(tx.toAccountId) || null : null;
+      const mappedAccId = tx.accountId ? accIdMap.get(tx.accountId) ?? null : null;
+      const mappedToId =
+        tx.type === 'transfer' && tx.toAccountId
+          ? accIdMap.get(tx.toAccountId) ?? null
+          : null;
+      if (!mappedAccId && !tx.accountName && tx.accountId !== null) continue;
+      const mappedStockTradeId = tx.stockTradeId ? stockIdMap.get(tx.stockTradeId) || null : null;
       txRows.push({
         id: makeUuid(),
         user_id: userId,
@@ -1357,7 +1445,10 @@ export const storageService = {
         amount: tx.amount,
         fee: tx.type === 'transfer' ? tx.fee ?? 0 : 0,
         account_id: mappedAccId,
+        account_name: tx.accountName || null,
         to_account_id: tx.type === 'transfer' ? mappedToId : null,
+        to_account_name: tx.type === 'transfer' ? tx.toAccountName || null : null,
+        stock_trade_id: mappedStockTradeId,
         category: tx.category,
         date: tx.date,
         note: tx.note || '',
@@ -1367,7 +1458,7 @@ export const storageService = {
       await insertInChunks('transactions', txRows);
     }
 
-    // 3. inbox_tasks
+    // 4. inbox_tasks
     const inboxIdMap = new Map();
     const inboxRows = (backup.inboxTasks ?? []).map((task) => {
       const newId = makeUuid();
@@ -1387,7 +1478,7 @@ export const storageService = {
       await insertInChunks('inbox_tasks', inboxRows);
     }
 
-    // 4. schedules
+    // 5. schedules
     const scheduleRows = (backup.timeBlocks ?? []).map((blk) => ({
       id: makeUuid(),
       user_id: userId,
@@ -1404,24 +1495,6 @@ export const storageService = {
     }));
     if (scheduleRows.length > 0) {
       await insertInChunks('schedules', scheduleRows);
-    }
-
-    // 5. stocks
-    const stockRows = (backup.stockTrades ?? []).map((st) => ({
-      id: makeUuid(),
-      user_id: userId,
-      symbol: st.symbol,
-      name: st.name,
-      side: st.side,
-      date: st.date,
-      shares: st.shares,
-      price: st.price,
-      fee: st.fee ?? 0,
-      tax: st.tax ?? 0,
-      note: st.note || '',
-    }));
-    if (stockRows.length > 0) {
-      await insertInChunks('stocks', stockRows);
     }
 
     // 6. stock_prices

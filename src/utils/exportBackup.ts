@@ -26,6 +26,22 @@ function csvEscape(value: string | number | boolean | undefined | null): string 
  * Generates a complete JSON backup payload containing all LifeOS modules.
  */
 export function buildJsonBackup(data: LifeOSData, exportedAt = new Date().toISOString()): string {
+  const accountNameMap = new Map(data.accounts.map((acc) => [acc.id, acc.name]));
+  const enrichedTransactions = data.transactions.map((tx) => {
+    const resolvedAccountName =
+      (tx.accountId ? accountNameMap.get(tx.accountId) : undefined) ?? tx.accountName;
+    const resolvedToAccountName =
+      tx.type === 'transfer'
+        ? (tx.toAccountId ? accountNameMap.get(tx.toAccountId) : undefined) ?? tx.toAccountName
+        : undefined;
+
+    return {
+      ...tx,
+      ...(resolvedAccountName ? { accountName: resolvedAccountName } : {}),
+      ...(resolvedToAccountName ? { toAccountName: resolvedToAccountName } : {}),
+    };
+  });
+
   return JSON.stringify(
     {
       version: '1.0',
@@ -33,7 +49,7 @@ export function buildJsonBackup(data: LifeOSData, exportedAt = new Date().toISOS
       exportedAt,
       data: {
         accounts: data.accounts,
-        transactions: data.transactions,
+        transactions: enrichedTransactions,
         schedules: data.timeBlocks,
         inboxTasks: data.inboxTasks,
         stocks: data.stockTrades,
@@ -139,20 +155,41 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
       const rawType = String(item.type ?? 'expense') as TransactionType;
       const type: TransactionType = VALID_TX_TYPES.has(rawType) ? rawType : 'expense';
       const amount = Math.abs(Number(item.amount ?? 0));
+      const rawAccId = item.accountId;
+      const accountId =
+        rawAccId === null || rawAccId === undefined || String(rawAccId).trim() === ''
+          ? null
+          : String(rawAccId);
+      const accountName = item.accountName ? String(item.accountName) : undefined;
+      const rawToAccId = item.toAccountId;
+      const toAccountId =
+        type === 'transfer'
+          ? rawToAccId === null || rawToAccId === undefined || String(rawToAccId).trim() === ''
+            ? null
+            : String(rawToAccId)
+          : undefined;
+      const toAccountName =
+        type === 'transfer' && item.toAccountName ? String(item.toAccountName) : undefined;
+
       return {
         id: String(item.id || `imp-tx-${idx}`),
         date: String(item.date ?? '').slice(0, 10),
         type,
         amount: Number.isFinite(amount) ? amount : 0,
         fee: Math.max(0, Number(item.fee ?? 0) || 0),
-        accountId: String(item.accountId ?? ''),
-        toAccountId: item.toAccountId ? String(item.toAccountId) : undefined,
+        accountId,
+        ...(accountName ? { accountName } : {}),
+        ...(toAccountId !== undefined ? { toAccountId } : {}),
+        ...(toAccountName ? { toAccountName } : {}),
+        ...(item.stockTradeId ? { stockTradeId: String(item.stockTradeId) } : {}),
         category: String(item.category ?? '').trim() || '其他',
         note: String(item.note ?? ''),
         createdAt: String(item.createdAt || nowIso),
+        _hasAccountRef: accountId !== null || Boolean(accountName) || 'accountId' in item,
       };
     })
-    .filter((tx) => /^\d{4}-\d{2}-\d{2}$/.test(tx.date) && tx.amount > 0 && tx.accountId);
+    .filter((tx) => /^\d{4}-\d{2}-\d{2}$/.test(tx.date) && tx.amount > 0 && tx._hasAccountRef)
+    .map(({ _hasAccountRef: _ignored, ...tx }) => tx);
 
   const rawSchedules = Array.isArray(payload.schedules)
     ? payload.schedules
@@ -292,11 +329,23 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
 export function buildCsvBackup(data: LifeOSData): string {
   const lines: string[] = [];
 
+  const accountNameMap = new Map(data.accounts.map((acc) => [acc.id, acc.name]));
+
   lines.push('[記帳與轉帳明細 Transactions]');
-  lines.push('日期,類型,分類,金額,手續費,來源帳戶ID,目標帳戶ID,備註');
+  lines.push('日期,類型,分類,金額,手續費,來源帳戶,來源帳戶ID,目標帳戶,目標帳戶ID,備註');
   for (const tx of data.transactions) {
     const typeLabel =
       tx.type === 'expense' ? '支出' : tx.type === 'income' ? '收入' : '帳戶互轉';
+    const sourceName = tx.accountId
+      ? accountNameMap.get(tx.accountId) ?? tx.accountName ?? '已刪除帳戶'
+      : `${tx.accountName || '未知帳戶'}(已刪除)`;
+    const destName =
+      tx.type === 'transfer'
+        ? tx.toAccountId
+          ? accountNameMap.get(tx.toAccountId) ?? tx.toAccountName ?? '已刪除帳戶'
+          : `${tx.toAccountName || '未知帳戶'}(已刪除)`
+        : '';
+
     lines.push(
       [
         tx.date,
@@ -304,7 +353,9 @@ export function buildCsvBackup(data: LifeOSData): string {
         tx.category,
         tx.amount,
         tx.fee ?? 0,
-        tx.accountId,
+        sourceName,
+        tx.accountId ?? '',
+        destName,
         tx.toAccountId ?? '',
         tx.note ?? '',
       ]

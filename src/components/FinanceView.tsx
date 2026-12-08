@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowLeftRight,
   ChevronLeft,
   ChevronRight,
@@ -25,6 +26,7 @@ import {
   createBalanceAdjustmentPayload,
   formatCurrency,
   formatMonthLabel,
+  isDeletedAccountTransaction,
   MIN_FINANCE_MONTH,
 } from '../utils/financeMath';
 import { getTaipeiToday } from '../services/storageService';
@@ -67,7 +69,7 @@ interface FinanceViewProps {
   accounts: Account[];
   transactions: Transaction[];
   onSaveAccount: (account: Omit<Account, 'id'> & { id?: string }) => void;
-  onDeleteAccount: (id: string) => void;
+  onDeleteAccount: (id: string, mode: 'purge' | 'keep') => void | Promise<void>;
   onAddTransaction: (tx: Omit<Transaction, 'id' | 'createdAt'>) => void;
   onUpdateTransaction: (
     id: string,
@@ -144,6 +146,13 @@ export function FinanceView({
   const [txNote, setTxNote] = useState('');
   const [txError, setTxError] = useState('');
 
+  // Delete Account Modal
+  const [deletingAccount, setDeletingAccount] = useState<Account | null>(null);
+  const [deleteMode, setDeleteMode] = useState<'purge' | 'keep' | null>(null);
+  const [deleteConfirmName, setDeleteConfirmName] = useState('');
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
+  const [deleteAccountError, setDeleteAccountError] = useState('');
+
   // Import Wizard Modal
   const [importModalOpen, setImportModalOpen] = useState(false);
 
@@ -176,6 +185,14 @@ export function FinanceView({
     return map;
   }, [accounts]);
 
+  const deletingRelatedCount = useMemo(() => {
+    if (!deletingAccount) return 0;
+    return transactions.filter(
+      (tx) =>
+        tx.accountId === deletingAccount.id || tx.toAccountId === deletingAccount.id
+    ).length;
+  }, [deletingAccount, transactions]);
+
   const filteredTransactions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return transactions
@@ -185,7 +202,9 @@ export function FinanceView({
         if (categoryFilter && (tx.type !== 'expense' || tx.category !== categoryFilter)) {
           return false;
         }
-        if (
+        if (accountFilter === '__deleted__') {
+          if (!isDeletedAccountTransaction(tx)) return false;
+        } else if (
           accountFilter !== 'all' &&
           tx.accountId !== accountFilter &&
           tx.toAccountId !== accountFilter
@@ -193,9 +212,15 @@ export function FinanceView({
           return false;
         }
         if (q) {
-          const hay = `${tx.category} ${tx.note ?? ''} ${
-            accountNameMap.get(tx.accountId) ?? ''
-          } ${accountNameMap.get(tx.toAccountId ?? '') ?? ''}`.toLowerCase();
+          const sourceLabel = tx.accountId
+            ? accountNameMap.get(tx.accountId) ?? tx.accountName ?? ''
+            : `${tx.accountName ?? ''}(已刪除)`;
+          const destLabel = tx.toAccountId
+            ? accountNameMap.get(tx.toAccountId) ?? tx.toAccountName ?? ''
+            : tx.type === 'transfer'
+            ? `${tx.toAccountName ?? ''}(已刪除)`
+            : '';
+          const hay = `${tx.category} ${tx.note ?? ''} ${sourceLabel} ${destLabel}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -293,18 +318,58 @@ export function FinanceView({
     setTxModalOpen(true);
   };
 
+  const openDeleteAccountModal = (acc: Account) => {
+    setDeletingAccount(acc);
+    setDeleteMode(null);
+    setDeleteConfirmName('');
+    setDeleteAccountError('');
+    setIsDeletingAccount(false);
+  };
+
+  const handleConfirmDeleteAccount = async () => {
+    if (!deletingAccount || !deleteMode) return;
+    if (deleteMode === 'purge' && deleteConfirmName.trim() !== deletingAccount.name) {
+      return;
+    }
+    setIsDeletingAccount(true);
+    setDeleteAccountError('');
+    try {
+      await onDeleteAccount(deletingAccount.id, deleteMode);
+      setDeletingAccount(null);
+      setDeleteMode(null);
+      setDeleteConfirmName('');
+    } catch (err) {
+      setDeleteAccountError(
+        err instanceof Error ? err.message : '刪除帳戶失敗，請稍後再試'
+      );
+    } finally {
+      setIsDeletingAccount(false);
+    }
+  };
+
+  const isEditingDeletedAccountTx = Boolean(
+    editingTx && isDeletedAccountTransaction(editingTx)
+  );
+
   const openEditTxModal = (tx: Transaction) => {
+    const isDeletedTx = isDeletedAccountTransaction(tx);
     setEditingTx(tx);
     setTxType(tx.type);
     setTxDate(tx.date);
     setTxAmount(String(tx.amount));
     setTxFee(String(tx.fee ?? 0));
-    setTxAccountId(tx.accountId || accounts[0]?.id || '');
+    setTxAccountId(
+      tx.accountId ?? (isDeletedTx ? '' : accounts[0]?.id ?? '')
+    );
     setTxToAccountId(
-      tx.toAccountId ??
-        accounts.find((a) => a.id !== tx.accountId)?.id ??
-        accounts[0]?.id ??
-        ''
+      tx.type === 'transfer'
+        ? tx.toAccountId ??
+            (isDeletedTx
+              ? ''
+              : accounts.find((a) => a.id !== tx.accountId)?.id ??
+                accounts[0]?.id ??
+                '')
+        : accounts.find((a) => a.id !== tx.accountId)?.id ?? accounts[0]?.id ?? ''
     );
     setTxCategory(tx.category);
     setTxNote(tx.note ?? '');
@@ -313,6 +378,7 @@ export function FinanceView({
   };
 
   const handleTxTypeChange = (nextType: TransactionType) => {
+    if (isEditingDeletedAccountTx) return;
     setTxType(nextType);
     setTxError('');
     if (nextType === 'income') setTxCategory(INCOME_CATEGORIES[0]);
@@ -324,7 +390,7 @@ export function FinanceView({
     e.preventDefault();
     const amount = Number(txAmount);
     const fee = Number(txFee || '0');
-    if (!txAccountId) {
+    if (!isEditingDeletedAccountTx && !txAccountId) {
       setTxError('請先建立至少一個資金帳戶');
       return;
     }
@@ -336,23 +402,50 @@ export function FinanceView({
       setTxError('手續費不可小於 0');
       return;
     }
-    if (txType === 'transfer') {
+    if (!isEditingDeletedAccountTx && txType === 'transfer') {
       if (!txToAccountId || txToAccountId === txAccountId) {
         setTxError('轉出與轉入帳戶不可相同');
         return;
       }
     }
 
-    const payload: Omit<Transaction, 'id' | 'createdAt'> = {
-      date: txDate,
-      type: txType,
-      amount,
-      fee: txType === 'transfer' ? fee : 0,
-      accountId: txAccountId,
-      toAccountId: txType === 'transfer' ? txToAccountId : undefined,
-      category: txType === 'transfer' ? '帳戶互轉' : txCategory,
-      note: txNote.trim(),
-    };
+    const payload: Omit<Transaction, 'id' | 'createdAt'> =
+      isEditingDeletedAccountTx && editingTx
+        ? {
+            date: txDate,
+            type: editingTx.type,
+            amount,
+            fee: editingTx.type === 'transfer' ? editingTx.fee ?? 0 : 0,
+            accountId: editingTx.accountId,
+            accountName: editingTx.accountName,
+            toAccountId:
+              editingTx.type === 'transfer' ? editingTx.toAccountId : undefined,
+            toAccountName:
+              editingTx.type === 'transfer' ? editingTx.toAccountName : undefined,
+            ...(editingTx.stockTradeId
+              ? { stockTradeId: editingTx.stockTradeId }
+              : {}),
+            category: editingTx.type === 'transfer' ? '帳戶互轉' : txCategory,
+            note: txNote.trim(),
+          }
+        : {
+            date: txDate,
+            type: txType,
+            amount,
+            fee: txType === 'transfer' ? fee : 0,
+            accountId: txAccountId,
+            accountName: accountNameMap.get(txAccountId),
+            toAccountId: txType === 'transfer' ? txToAccountId : undefined,
+            toAccountName:
+              txType === 'transfer'
+                ? accountNameMap.get(txToAccountId)
+                : undefined,
+            ...(editingTx?.stockTradeId
+              ? { stockTradeId: editingTx.stockTradeId }
+              : {}),
+            category: txType === 'transfer' ? '帳戶互轉' : txCategory,
+            note: txNote.trim(),
+          };
 
     if (editingTx) {
       onUpdateTransaction(editingTx.id, payload);
@@ -603,7 +696,7 @@ export function FinanceView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => onDeleteAccount(acc.id)}
+                        onClick={() => openDeleteAccountModal(acc)}
                         aria-label={`刪除帳戶：${acc.name}`}
                         className="p-1.5 rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                       >
@@ -684,6 +777,7 @@ export function FinanceView({
                     {a.name}
                   </option>
                 ))}
+                <option value="__deleted__">已刪除帳戶</option>
               </select>
 
               <div className="relative">
@@ -722,11 +816,28 @@ export function FinanceView({
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
                   {filteredTransactions.map((tx) => {
-                    const sourceName =
-                      accountNameMap.get(tx.accountId) ?? '已刪除帳戶';
-                    const destName = tx.toAccountId
-                      ? accountNameMap.get(tx.toAccountId) ?? '已刪除帳戶'
-                      : '';
+                    const activeSourceName = tx.accountId
+                      ? accountNameMap.get(tx.accountId)
+                      : undefined;
+                    const sourceDeleted = !activeSourceName;
+                    const sourceLabel = activeSourceName
+                      ? activeSourceName
+                      : tx.accountName
+                      ? `${tx.accountName}(已刪除)`
+                      : '已刪除帳戶';
+
+                    const activeDestName = tx.toAccountId
+                      ? accountNameMap.get(tx.toAccountId)
+                      : undefined;
+                    const destDeleted = tx.type === 'transfer' && !activeDestName;
+                    const destLabel =
+                      tx.type === 'transfer'
+                        ? activeDestName
+                          ? activeDestName
+                          : tx.toAccountName
+                          ? `${tx.toAccountName}(已刪除)`
+                          : '已刪除帳戶'
+                        : '';
 
                     const isAdjustment =
                       tx.category === BALANCE_ADJUSTMENT_CATEGORY;
@@ -761,10 +872,24 @@ export function FinanceView({
                             </div>
                           )}
                         </td>
-                        <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
+                        <td className="px-4 py-3 text-xs whitespace-nowrap">
                           {tx.type === 'transfer' ? (
                             <span>
-                              {sourceName} → {destName}
+                              <span
+                                className={
+                                  sourceDeleted ? 'text-slate-400' : 'text-slate-600'
+                                }
+                              >
+                                {sourceLabel}
+                              </span>
+                              <span className="text-slate-400 mx-1">→</span>
+                              <span
+                                className={
+                                  destDeleted ? 'text-slate-400' : 'text-slate-600'
+                                }
+                              >
+                                {destLabel}
+                              </span>
                               {tx.fee && tx.fee > 0 ? (
                                 <span className="ml-1.5 font-mono text-slate-500">
                                   （手續費 {formatCurrency(tx.fee)}）
@@ -772,7 +897,13 @@ export function FinanceView({
                               ) : null}
                             </span>
                           ) : (
-                            sourceName
+                            <span
+                              className={
+                                sourceDeleted ? 'text-slate-400' : 'text-slate-600'
+                              }
+                            >
+                              {sourceLabel}
+                            </span>
                           )}
                         </td>
                         <td
@@ -978,6 +1109,180 @@ export function FinanceView({
         </div>
       )}
 
+      {/* Delete Account Modal */}
+      {deletingAccount && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-acc-modal-title"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <h2
+                id="delete-acc-modal-title"
+                className="flex items-center gap-2 text-base font-semibold text-slate-900"
+              >
+                <AlertTriangle className="h-4 w-4 text-rose-600" aria-hidden="true" />
+                刪除資金帳戶
+              </h2>
+              <button
+                type="button"
+                onClick={() => setDeletingAccount(null)}
+                aria-label="關閉刪除帳戶視窗"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-4">
+              <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500">帳戶名稱</span>
+                  <span className="font-semibold text-slate-900">
+                    {deletingAccount.name}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500">目前餘額</span>
+                  <span
+                    className={`font-mono tabular-nums font-semibold ${
+                      deletingAccount.balance >= 0
+                        ? 'text-slate-900'
+                        : 'text-rose-600'
+                    }`}
+                  >
+                    {formatCurrency(deletingAccount.balance)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500">關聯交易筆數</span>
+                  <span className="font-mono tabular-nums font-semibold text-slate-900">
+                    {deletingRelatedCount} 筆
+                  </span>
+                </div>
+              </div>
+
+              <fieldset className="space-y-2.5">
+                <legend className="text-xs font-medium text-slate-700 mb-1">
+                  請選擇刪除處理方式（必選）
+                </legend>
+
+                <label
+                  className={`flex items-start gap-2.5 rounded-lg border p-3 cursor-pointer transition-colors ${
+                    deleteMode === 'purge'
+                      ? 'border-rose-500 bg-rose-50/50'
+                      : 'border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="delete-account-mode"
+                    value="purge"
+                    checked={deleteMode === 'purge'}
+                    onChange={() => {
+                      setDeleteMode('purge');
+                      setDeleteConfirmName('');
+                      setDeleteAccountError('');
+                    }}
+                    className="mt-0.5 text-rose-600"
+                  />
+                  <div className="text-xs space-y-0.5">
+                    <div className="font-semibold text-slate-900">
+                      刪除全部紀錄
+                    </div>
+                    <p className="text-slate-600 leading-relaxed">
+                      此帳戶的所有收支都會取消；與它有關的轉帳也會取消，對方帳戶餘額會還原
+                    </p>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex items-start gap-2.5 rounded-lg border p-3 cursor-pointer transition-colors ${
+                    deleteMode === 'keep'
+                      ? 'border-blue-600 bg-blue-50/40'
+                      : 'border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="delete-account-mode"
+                    value="keep"
+                    checked={deleteMode === 'keep'}
+                    onChange={() => {
+                      setDeleteMode('keep');
+                      setDeleteConfirmName('');
+                      setDeleteAccountError('');
+                    }}
+                    className="mt-0.5 text-blue-600"
+                  />
+                  <div className="text-xs space-y-0.5">
+                    <div className="font-semibold text-slate-900">
+                      保留收支紀錄
+                    </div>
+                    <p className="text-slate-600 leading-relaxed">
+                      帳戶會刪除，但收支明細會保留，並標示原帳戶名稱；此帳戶的餘額會從淨資產扣除
+                    </p>
+                  </div>
+                </label>
+              </fieldset>
+
+              {deleteMode === 'purge' && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50/70 p-3 space-y-2">
+                  <label
+                    htmlFor="delete-account-confirm-name"
+                    className="block text-xs font-medium text-rose-800"
+                  >
+                    此操作無法復原。請輸入帳戶名稱「
+                    <span className="font-semibold">{deletingAccount.name}</span>
+                    」以確認刪除全部紀錄：
+                  </label>
+                  <input
+                    id="delete-account-confirm-name"
+                    type="text"
+                    value={deleteConfirmName}
+                    onChange={(e) => setDeleteConfirmName(e.target.value)}
+                    placeholder={deletingAccount.name}
+                    className="w-full rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-rose-500 focus:outline-none"
+                  />
+                </div>
+              )}
+
+              {deleteAccountError && (
+                <p role="alert" className="text-xs font-medium text-rose-600">
+                  {deleteAccountError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDeletingAccount(null)}
+                  disabled={isDeletingAccount}
+                  className="px-4 py-2 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmDeleteAccount}
+                  disabled={
+                    !deleteMode ||
+                    isDeletingAccount ||
+                    (deleteMode === 'purge' &&
+                      deleteConfirmName.trim() !== deletingAccount.name)
+                  }
+                  className="px-4 py-2 rounded-lg bg-rose-600 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-40"
+                >
+                  {isDeletingAccount ? '刪除中...' : '確認刪除'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Transaction Add/Edit Modal */}
       {txModalOpen && (
         <div
@@ -1005,6 +1310,12 @@ export function FinanceView({
             </div>
 
             <form onSubmit={handleTxSubmit} className="mt-4 space-y-4">
+              {isEditingDeletedAccountTx && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                  此交易關聯的帳戶已刪除，帳戶欄位已鎖定且無法變更；修改金額、日期、分類或備註不會異動任何現有帳戶餘額。
+                </div>
+              )}
+
               <div className="grid grid-cols-3 gap-1.5 rounded-lg bg-slate-100 p-1">
                 {(
                   [
@@ -1016,8 +1327,9 @@ export function FinanceView({
                   <button
                     key={mode.id}
                     type="button"
+                    disabled={isEditingDeletedAccountTx}
                     onClick={() => handleTxTypeChange(mode.id)}
-                    className={`py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                    className={`py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed ${
                       txType === mode.id
                         ? 'bg-slate-900 text-white'
                         : 'text-slate-600 hover:text-slate-900'
@@ -1076,10 +1388,18 @@ export function FinanceView({
                     </label>
                     <select
                       id="tx-from"
+                      disabled={isEditingDeletedAccountTx}
                       value={txAccountId}
                       onChange={(e) => setTxAccountId(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
                     >
+                      {!accounts.some((a) => a.id === txAccountId) && (
+                        <option value={txAccountId}>
+                          {editingTx?.accountName
+                            ? `${editingTx.accountName}(已刪除)`
+                            : '已刪除帳戶'}
+                        </option>
+                      )}
                       {accounts.map((a) => (
                         <option key={a.id} value={a.id}>
                           {a.name}
@@ -1096,10 +1416,18 @@ export function FinanceView({
                     </label>
                     <select
                       id="tx-to"
+                      disabled={isEditingDeletedAccountTx}
                       value={txToAccountId}
                       onChange={(e) => setTxToAccountId(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
                     >
+                      {!accounts.some((a) => a.id === txToAccountId) && (
+                        <option value={txToAccountId}>
+                          {editingTx?.toAccountName
+                            ? `${editingTx.toAccountName}(已刪除)`
+                            : '已刪除帳戶'}
+                        </option>
+                      )}
                       {accounts.map((a) => (
                         <option key={a.id} value={a.id}>
                           {a.name}
@@ -1119,9 +1447,10 @@ export function FinanceView({
                       type="number"
                       min="0"
                       step="1"
+                      disabled={isEditingDeletedAccountTx}
                       value={txFee}
                       onChange={(e) => setTxFee(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
                     />
                   </div>
                 </div>
@@ -1136,10 +1465,18 @@ export function FinanceView({
                     </label>
                     <select
                       id="tx-account"
+                      disabled={isEditingDeletedAccountTx}
                       value={txAccountId}
                       onChange={(e) => setTxAccountId(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
                     >
+                      {!accounts.some((a) => a.id === txAccountId) && (
+                        <option value={txAccountId}>
+                          {editingTx?.accountName
+                            ? `${editingTx.accountName}(已刪除)`
+                            : '已刪除帳戶'}
+                        </option>
+                      )}
                       {accounts.map((a) => (
                         <option key={a.id} value={a.id}>
                           {a.name}

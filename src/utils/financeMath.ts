@@ -52,7 +52,7 @@ export function applyTransactionsBatchToAccounts(
   if (txList.length === 0) return accounts;
 
   const deltaMap = new Map<string, number>();
-  const addDelta = (accountId: string | undefined, delta: number) => {
+  const addDelta = (accountId: string | null | undefined, delta: number) => {
     if (!accountId || !Number.isFinite(delta) || delta === 0) return;
     deltaMap.set(accountId, (deltaMap.get(accountId) ?? 0) + delta);
   };
@@ -74,6 +74,58 @@ export function applyTransactionsBatchToAccounts(
     const delta = deltaMap.get(acc.id) ?? 0;
     return delta === 0 ? acc : { ...acc, balance: acc.balance + delta };
   });
+}
+
+export function isDeletedAccountTransaction(
+  tx: Pick<Transaction, 'type' | 'accountId' | 'toAccountId'>
+): boolean {
+  return tx.accountId == null || (tx.type === 'transfer' && !tx.toAccountId);
+}
+
+/**
+ * Local mode: deletes an account with either 'purge' (removes related txs & reverses
+ * impacts on counterparty accounts) or 'keep' (preserves txs with accountName/toAccountName
+ * snapshots and sets accountId/toAccountId to null without altering other balances).
+ */
+export function deleteAccountWithModeLocal(
+  accounts: Account[],
+  transactions: Transaction[],
+  accountId: string,
+  mode: 'purge' | 'keep'
+): { accounts: Account[]; transactions: Transaction[] } {
+  const target = accounts.find((a) => a.id === accountId);
+  if (!target) {
+    return { accounts, transactions };
+  }
+
+  const remainingAccounts = accounts.filter((a) => a.id !== accountId);
+
+  if (mode === 'purge') {
+    const relatedTxs = transactions.filter(
+      (tx) => tx.accountId === accountId || tx.toAccountId === accountId
+    );
+    return {
+      accounts: applyTransactionsBatchToAccounts(remainingAccounts, relatedTxs, -1),
+      transactions: transactions.filter(
+        (tx) => tx.accountId !== accountId && tx.toAccountId !== accountId
+      ),
+    };
+  }
+
+  return {
+    accounts: remainingAccounts,
+    transactions: transactions.map((tx) => {
+      const matchesSource = tx.accountId === accountId;
+      const matchesDest = tx.toAccountId === accountId;
+      if (!matchesSource && !matchesDest) return tx;
+
+      return {
+        ...tx,
+        ...(matchesSource ? { accountId: null, accountName: target.name } : {}),
+        ...(matchesDest ? { toAccountId: null, toAccountName: target.name } : {}),
+      };
+    }),
+  };
 }
 
 /**
@@ -376,7 +428,7 @@ export function createLinkedStockTransactionPayload(
   trade: Pick<
     StockTrade,
     'symbol' | 'name' | 'date' | 'side' | 'shares' | 'price' | 'fee' | 'tax'
-  >,
+  > & { id?: string },
   accountId: string
 ): Omit<Transaction, 'id' | 'createdAt'> | null {
   if (!accountId) return null;
@@ -385,6 +437,7 @@ export function createLinkedStockTransactionPayload(
   const tax = trade.tax ?? 0;
   const sym = trade.symbol.trim().toUpperCase();
   const label = trade.name?.trim() ? `${sym} ${trade.name.trim()}` : sym;
+  const stockTradeField = trade.id ? { stockTradeId: trade.id } : {};
 
   if (trade.side === 'buy') {
     const amount = Math.round((gross + fee + tax) * 100) / 100;
@@ -395,6 +448,7 @@ export function createLinkedStockTransactionPayload(
       amount,
       fee: 0,
       accountId,
+      ...stockTradeField,
       category: '投資交易',
       note: `${label} 買入 ${trade.shares} 股 @ ${trade.price}（含手續費 ${fee}）`,
     };
@@ -409,6 +463,7 @@ export function createLinkedStockTransactionPayload(
       amount,
       fee: 0,
       accountId,
+      ...stockTradeField,
       category: '投資交易',
       note: `${label} 賣出 ${trade.shares} 股 @ ${trade.price}（扣手續費 ${fee}、稅 ${tax}）`,
     };
@@ -422,8 +477,128 @@ export function createLinkedStockTransactionPayload(
     amount,
     fee: 0,
     accountId,
+    ...stockTradeField,
     category: '股息配息',
     note: `${label} 現金股利（${trade.shares} 股 × ${trade.price}）`,
+  };
+}
+
+export interface StockLinkedLocalState {
+  accounts: Account[];
+  transactions: Transaction[];
+  stockTrades: StockTrade[];
+}
+
+/**
+ * Local mode: adds a saved stock trade and optional linked funding transaction.
+ */
+export function addStockTradeWithLinkedLocal(
+  state: StockLinkedLocalState,
+  savedTrade: StockTrade,
+  savedLinkedTx: Transaction | null
+): StockLinkedLocalState {
+  return {
+    accounts: savedLinkedTx
+      ? applyTransactionToAccounts(state.accounts, savedLinkedTx, 1)
+      : state.accounts,
+    transactions: savedLinkedTx
+      ? [savedLinkedTx, ...state.transactions]
+      : state.transactions,
+    stockTrades: [savedTrade, ...state.stockTrades],
+  };
+}
+
+/**
+ * Local mode: updates a stock trade and synchronizes its linked transaction
+ * (update existing / delete when unlinked / create when newly linked).
+ */
+export function updateStockTradeWithLinkedLocal(
+  state: StockLinkedLocalState,
+  updatedTrade: StockTrade,
+  linkedAccountId?: string,
+  newLinkedTx?: Transaction | null
+): StockLinkedLocalState {
+  const existingLinkedTx = state.transactions.find(
+    (t) => t.stockTradeId === updatedTrade.id
+  );
+  const nextStockTrades = state.stockTrades.map((t) =>
+    t.id === updatedTrade.id ? updatedTrade : t
+  );
+
+  // Case 1: Existing linked transaction + still linked => update in place (no duplicate)
+  if (existingLinkedTx && linkedAccountId) {
+    const nextPayload = createLinkedStockTransactionPayload(
+      updatedTrade,
+      linkedAccountId
+    );
+    if (!nextPayload) {
+      return {
+        accounts: applyTransactionToAccounts(state.accounts, existingLinkedTx, -1),
+        transactions: state.transactions.filter((t) => t.id !== existingLinkedTx.id),
+        stockTrades: nextStockTrades,
+      };
+    }
+    const updatedTx: Transaction = {
+      ...nextPayload,
+      id: existingLinkedTx.id,
+      stockTradeId: updatedTrade.id,
+      createdAt: existingLinkedTx.createdAt,
+    };
+    const afterUndo = applyTransactionToAccounts(state.accounts, existingLinkedTx, -1);
+    const afterApply = applyTransactionToAccounts(afterUndo, updatedTx, 1);
+    return {
+      accounts: afterApply,
+      transactions: state.transactions.map((t) =>
+        t.id === existingLinkedTx.id ? updatedTx : t
+      ),
+      stockTrades: nextStockTrades,
+    };
+  }
+
+  // Case 2: Existing linked transaction + unlinked => delete linked transaction & reverse balance
+  if (existingLinkedTx && !linkedAccountId) {
+    return {
+      accounts: applyTransactionToAccounts(state.accounts, existingLinkedTx, -1),
+      transactions: state.transactions.filter((t) => t.id !== existingLinkedTx.id),
+      stockTrades: nextStockTrades,
+    };
+  }
+
+  // Case 3: No existing linked transaction + newly linked => add linked transaction
+  if (!existingLinkedTx && linkedAccountId && newLinkedTx) {
+    return {
+      accounts: applyTransactionToAccounts(state.accounts, newLinkedTx, 1),
+      transactions: [newLinkedTx, ...state.transactions],
+      stockTrades: nextStockTrades,
+    };
+  }
+
+  // Case 4: Unlinked before & after
+  return {
+    accounts: state.accounts,
+    transactions: state.transactions,
+    stockTrades: nextStockTrades,
+  };
+}
+
+/**
+ * Local mode: deletes a stock trade and cascade-deletes its linked transaction(s)
+ * while reversing their impact on account balances.
+ */
+export function deleteStockTradeWithLinkedLocal(
+  state: StockLinkedLocalState,
+  stockTradeId: string
+): StockLinkedLocalState {
+  const linkedTxs = state.transactions.filter(
+    (t) => t.stockTradeId === stockTradeId
+  );
+  return {
+    accounts:
+      linkedTxs.length > 0
+        ? applyTransactionsBatchToAccounts(state.accounts, linkedTxs, -1)
+        : state.accounts,
+    transactions: state.transactions.filter((t) => t.stockTradeId !== stockTradeId),
+    stockTrades: state.stockTrades.filter((t) => t.id !== stockTradeId),
   };
 }
 

@@ -504,8 +504,16 @@ export function ExpenseDonutCard({
                           <td className="px-5 py-3 font-mono text-xs tabular-nums text-slate-600 whitespace-nowrap">
                             {tx.date}
                           </td>
-                          <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
-                            {accountNameMap.get(tx.accountId) ?? '已刪除帳戶'}
+                          <td className="px-4 py-3 text-xs whitespace-nowrap">
+                            {tx.accountId && accountNameMap.get(tx.accountId) ? (
+                              <span className="text-slate-600">
+                                {accountNameMap.get(tx.accountId)}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">
+                                {tx.accountName ? `${tx.accountName}(已刪除)` : '已刪除帳戶'}
+                              </span>
+                            )}
                           </td>
                           <td className="px-4 py-3 text-sm text-slate-900 break-words">
                             {tx.note ? (

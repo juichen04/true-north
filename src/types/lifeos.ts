@@ -49,8 +49,11 @@ export interface Transaction {
   type: TransactionType;
   amount: number; // positive number
   fee?: number; // transfer fee deducted from source account
-  accountId: string; // primary account (or source account for transfer)
-  toAccountId?: string; // destination account for transfer
+  accountId: string | null; // primary account (or source account for transfer), null if deleted
+  accountName?: string; // snapshot of primary/source account name
+  toAccountId?: string | null; // destination account for transfer, null if deleted
+  toAccountName?: string; // snapshot of destination account name
+  stockTradeId?: string; // linked stock trade id (cascade delete)
   category: string;
   note?: string;
   createdAt: string;

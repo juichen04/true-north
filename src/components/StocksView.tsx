@@ -9,7 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import type { Account, StockSide, StockTrade } from '../types/lifeos';
+import type { Account, StockSide, StockTrade, Transaction } from '../types/lifeos';
 import {
   calculateTaiwanStockCosts,
   computeStockPortfolio,
@@ -58,6 +58,7 @@ interface StocksViewProps {
   trades: StockTrade[];
   stockPrices: Record<string, number>;
   accounts?: Account[];
+  transactions?: Transaction[];
   onAddTrade: (
     trade: Omit<StockTrade, 'id' | 'createdAt'>,
     linkedAccountId?: string
@@ -75,6 +76,7 @@ export function StocksView({
   trades,
   stockPrices,
   accounts = [],
+  transactions = [],
   onAddTrade,
   onUpdateTrade,
   onDeleteTrade,
@@ -125,6 +127,11 @@ export function StocksView({
     const secAcc = accounts.find((a) => a.type === '投資證券');
     return secAcc?.id ?? accounts[0]?.id ?? '';
   }, [accounts]);
+
+  const editingLinkedTx = useMemo(() => {
+    if (!editingTrade) return undefined;
+    return transactions.find((t) => t.stockTradeId === editingTrade.id);
+  }, [editingTrade, transactions]);
 
   const portfolio = useMemo(
     () => computeStockPortfolio(trades, stockPrices),
@@ -240,8 +247,20 @@ export function StocksView({
     setFeeOverridden(true);
     setTaxOverridden(true);
     setNote(trade.note ?? '');
-    setLinkAccount(false);
-    setLinkedAccountId(defaultBrokerageAccountId);
+    const existingLinkedTx = transactions.find(
+      (t) => t.stockTradeId === trade.id && Boolean(t.accountId)
+    );
+    if (existingLinkedTx) {
+      setLinkAccount(true);
+      setLinkedAccountId(
+        accounts.some((a) => a.id === existingLinkedTx.accountId)
+          ? (existingLinkedTx.accountId ?? defaultBrokerageAccountId)
+          : defaultBrokerageAccountId
+      );
+    } else {
+      setLinkAccount(false);
+      setLinkedAccountId(defaultBrokerageAccountId);
+    }
     setFormError('');
     setModalOpen(true);
   };
@@ -1098,8 +1117,8 @@ export function StocksView({
                     className="rounded border-slate-300 text-blue-600"
                   />
                   <span>
-                    {editingTrade
-                      ? '同時補記一筆資金帳戶收支（預設關閉）'
+                    {editingTrade && editingLinkedTx
+                      ? '連動資金帳戶（已連動，儲存時將同步更新或取消該筆交易）'
                       : '連動資金帳戶扣款／入帳（預設關閉）'}
                   </span>
                 </label>
