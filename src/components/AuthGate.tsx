@@ -17,18 +17,15 @@ export function AuthGate({
   onEnterLocalDemo,
   onAuthSuccess,
 }: AuthGateProps) {
-  const [mode, setMode] = useState<'login' | 'signup'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const [infoMsg, setInfoMsg] = useState('');
   const [copiedHint, setCopiedHint] = useState(false);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
-    setInfoMsg('');
 
     const trimmedEmail = email.trim();
     if (!trimmedEmail || !password) {
@@ -38,17 +35,8 @@ export function AuthGate({
 
     setLoading(true);
     try {
-      if (mode === 'login') {
-        await storageService.signInWithEmail(trimmedEmail, password);
-        onAuthSuccess();
-      } else {
-        const res = await storageService.signUpWithEmail(trimmedEmail, password);
-        if (res.session) {
-          onAuthSuccess();
-        } else {
-          setInfoMsg('註冊成功！請前往信箱點擊驗證連結，完成後即可登入。');
-        }
-      }
+      await storageService.signInWithEmail(trimmedEmail, password);
+      onAuthSuccess();
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : '驗證失敗，請確認帳號密碼';
@@ -82,37 +70,8 @@ export function AuthGate({
 
         {isCloudConfigured ? (
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-            <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1 dark:bg-zinc-800">
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('login');
-                  setErrorMsg('');
-                  setInfoMsg('');
-                }}
-                className={`py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                  mode === 'login'
-                    ? 'bg-white text-slate-900 shadow-xs dark:bg-zinc-950 dark:text-zinc-100'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400'
-                }`}
-              >
-                帳號登入
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('signup');
-                  setErrorMsg('');
-                  setInfoMsg('');
-                }}
-                className={`py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                  mode === 'signup'
-                    ? 'bg-white text-slate-900 shadow-xs dark:bg-zinc-950 dark:text-zinc-100'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400'
-                }`}
-              >
-                註冊新帳號
-              </button>
+            <div className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+              帳號登入
             </div>
 
             <div>
@@ -173,26 +132,24 @@ export function AuthGate({
               </p>
             )}
 
-            {infoMsg && (
-              <p
-                role="status"
-                className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300"
-              >
-                {infoMsg}
-              </p>
-            )}
-
             <button
               type="submit"
               disabled={loading}
               className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
             >
-              {loading
-                ? '驗證中...'
-                : mode === 'login'
-                ? '登入 LifeOS 雲端空間'
-                : '建立個人雲端帳號'}
+              {loading ? '驗證中...' : '登入 True North 雲端空間'}
             </button>
+
+            <div className="pt-3 border-t border-slate-200 dark:border-zinc-800">
+              <button
+                type="button"
+                onClick={onEnterLocalDemo}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200 dark:hover:bg-zinc-900"
+              >
+                <span>進入本機展示</span>
+                <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
           </form>
         ) : (
           <div className="mt-6 space-y-4">
@@ -234,7 +191,7 @@ export function AuthGate({
               onClick={onEnterLocalDemo}
               className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
             >
-              <span>先以本機模式進入體驗介面</span>
+              <span>進入本機展示</span>
               <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>

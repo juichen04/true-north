@@ -56,7 +56,7 @@ export interface Transaction {
   createdAt: string;
 }
 
-export type StockSide = 'buy' | 'sell';
+export type StockSide = 'buy' | 'sell' | 'dividend';
 
 export interface StockTrade {
   id: string;

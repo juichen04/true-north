@@ -18,9 +18,15 @@ import {
   applyTransactionsBatchToAccounts,
   applyTransactionToAccounts,
   BALANCE_ADJUSTMENT_CATEGORY,
+  calculateTaiwanStockCosts,
   computeFinanceSummary,
   computeStockPortfolio,
   createBalanceAdjustmentPayload,
+  createInitialBalancePayload,
+  createLinkedStockTransactionPayload,
+  formatCurrency,
+  INITIAL_BALANCE_CATEGORY,
+  validateStockTradesChronology,
 } from './financeMath';
 import type { Account, StockTrade, TimeBlock, Transaction } from '../types/lifeos';
 
@@ -264,7 +270,8 @@ test('computeStockPortfolio calculates moving weighted average cost, realized an
   assert.equal(Math.round(tsmc.realizedPnL), 14320);
 });
 
-import { buildCsvBackup, buildJsonBackup } from './exportBackup';
+import { buildCsvBackup, buildJsonBackup, parseJsonBackup } from './exportBackup';
+import ExcelJS from 'exceljs';
 import type { LifeOSData } from '../types/lifeos';
 
 test('buildCsvBackup and buildJsonBackup serialize all LifeOS modules safely', () => {
@@ -333,6 +340,7 @@ test('buildCsvBackup and buildJsonBackup serialize all LifeOS modules safely', (
 
 import calendarHandler, {
   buildIcsFromSchedules,
+  createCalendarHandler,
   formatTaipeiDateTime as formatApiTaipeiDateTime,
 } from '../../api/calendar.js';
 
@@ -372,7 +380,7 @@ test('api/calendar.js buildIcsFromSchedules supports start_slot/end_slot and sta
   assert.ok(ics.includes('DTEND;TZID=Asia/Taipei:20261201T000000\r\n'));
 });
 
-test('api/calendar.js handler enforces GET, returns text/calendar charset=utf-8, and handles token auth', async () => {
+test('api/calendar.js handler enforces per-user token auth, isolates user schedules, returns 503 without Supabase env, and hides DB errors', async () => {
   const createMockRes = () => {
     const headers: Record<string, string> = {};
     let statusCode = 200;
@@ -409,17 +417,139 @@ test('api/calendar.js handler enforces GET, returns text/calendar charset=utf-8,
   assert.equal(postRes.statusCode, 405);
   assert.equal(postRes.headers['allow'], 'GET');
 
-  // Optional token guard
-  const prevToken = process.env.CALENDAR_FEED_TOKEN;
-  process.env.CALENDAR_FEED_TOKEN = 'secret-feed-123';
-  try {
-    const unauthorizedRes = createMockRes();
-    await calendarHandler({ method: 'GET', query: { token: 'wrong' } }, unauthorizedRes);
-    assert.equal(unauthorizedRes.statusCode, 401);
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
+  try {
+    // Missing Supabase env -> 503 (never return demo schedules)
+    delete process.env.SUPABASE_URL;
+    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const missingEnvRes = createMockRes();
+    await calendarHandler({ method: 'GET', query: { token: 'any-token' } }, missingEnvRes);
+    assert.equal(missingEnvRes.statusCode, 503);
+    assert.ok(!String(missingEnvRes.body).includes('BEGIN:VCALENDAR'));
+
+    // With Supabase env configured
+    process.env.SUPABASE_URL = 'https://example.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'service-role-secret';
+
+    const feedRows: Record<string, string> = {
+      'user-a-token-123': 'user-a-uuid',
+      'user-b-token-456': 'user-b-uuid',
+    };
+    const allSchedules = [
+      {
+        id: 'a-plan',
+        user_id: 'user-a-uuid',
+        date: '2026-11-30',
+        status: 'plan',
+        title: 'User A 專屬計畫',
+        description: '',
+        category: '深度工作',
+        start_slot: 18,
+        end_slot: 20,
+      },
+      {
+        id: 'a-log',
+        user_id: 'user-a-uuid',
+        date: '2026-11-30',
+        status: 'log',
+        title: 'User A 專屬紀錄',
+        description: '',
+        category: '學習成長',
+        start_slot: 20,
+        end_slot: 21,
+      },
+      {
+        id: 'b-plan',
+        user_id: 'user-b-uuid',
+        date: '2026-11-30',
+        status: 'plan',
+        title: 'User B 機密行程',
+        description: '',
+        category: '深度工作',
+        start_slot: 18,
+        end_slot: 20,
+      },
+    ];
+
+    let forceDbError = false;
+    const mockHandler = createCalendarHandler({
+      createSupabaseClient: () => ({
+        from(table: string) {
+          if (table === 'calendar_feeds') {
+            let queriedToken = '';
+            return {
+              select() {
+                return this;
+              },
+              eq(col: string, val: string) {
+                if (col === 'token') queriedToken = val;
+                return this;
+              },
+              async maybeSingle() {
+                if (forceDbError) {
+                  return {
+                    data: null,
+                    error: { message: 'SENSITIVE_POSTGRES_DETAILS_SHOULD_NOT_LEAK' },
+                  };
+                }
+                const uid = feedRows[queriedToken];
+                return { data: uid ? { user_id: uid } : null, error: null };
+              },
+            };
+          }
+
+          if (table === 'schedules') {
+            const filters: Record<string, string> = {};
+            const builder = {
+              select() {
+                return builder;
+              },
+              eq(col: string, val: string) {
+                filters[col] = val;
+                return builder;
+              },
+              order() {
+                return builder;
+              },
+              then(resolve: (val: { data: typeof allSchedules; error: null }) => void) {
+                const matched = allSchedules.filter((row) => {
+                  if (filters.user_id && row.user_id !== filters.user_id) return false;
+                  if (filters.status && row.status !== filters.status) return false;
+                  return true;
+                });
+                resolve({ data: matched, error: null });
+              },
+            };
+            return builder;
+          }
+
+          throw new Error(`Unexpected table: ${table}`);
+        },
+      }),
+    });
+
+    // Missing token -> 401
+    const noTokenRes = createMockRes();
+    await mockHandler({ method: 'GET', query: {} }, noTokenRes);
+    assert.equal(noTokenRes.statusCode, 401);
+
+    // Invalid / unknown token -> 401
+    const badTokenRes = createMockRes();
+    await mockHandler(
+      { method: 'GET', query: { token: 'invalid-token', uid: 'user-a-uuid' } },
+      badTokenRes
+    );
+    assert.equal(badTokenRes.statusCode, 401);
+
+    // Valid token for user A with spoofed uid=user-b-uuid -> ignores uid and only returns user A's plan items
     const authorizedRes = createMockRes();
-    await calendarHandler(
-      { method: 'GET', query: { filter: 'plan', token: 'secret-feed-123' } },
+    await mockHandler(
+      {
+        method: 'GET',
+        query: { filter: 'plan', token: 'user-a-token-123', uid: 'user-b-uuid' },
+      },
       authorizedRes
     );
     assert.equal(authorizedRes.statusCode, 200);
@@ -430,13 +560,29 @@ test('api/calendar.js handler enforces GET, returns text/calendar charset=utf-8,
     const text = String(authorizedRes.body);
     assert.ok(text.includes('BEGIN:VCALENDAR\r\n'));
     assert.ok(text.includes('X-WR-CALNAME:LifeOS 計畫時間箱\r\n'));
-    assert.ok(text.includes('[計畫]'));
-    assert.ok(!text.includes('[紀錄]'));
+    assert.ok(text.includes('User A 專屬計畫'));
+    assert.ok(!text.includes('User A 專屬紀錄'));
+    assert.ok(!text.includes('User B 機密行程'));
+
+    // Supabase error -> 500 generic message without leaking Supabase details
+    forceDbError = true;
+    const errorRes = createMockRes();
+    await mockHandler(
+      { method: 'GET', query: { token: 'user-a-token-123' } },
+      errorRes
+    );
+    assert.equal(errorRes.statusCode, 500);
+    assert.ok(!String(errorRes.body).includes('SENSITIVE_POSTGRES_DETAILS_SHOULD_NOT_LEAK'));
   } finally {
-    if (prevToken === undefined) {
-      delete process.env.CALENDAR_FEED_TOKEN;
+    if (prevUrl === undefined) {
+      delete process.env.SUPABASE_URL;
     } else {
-      process.env.CALENDAR_FEED_TOKEN = prevToken;
+      process.env.SUPABASE_URL = prevUrl;
+    }
+    if (prevServiceKey === undefined) {
+      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    } else {
+      process.env.SUPABASE_SERVICE_ROLE_KEY = prevServiceKey;
     }
   }
 });
@@ -657,6 +803,657 @@ test('computeDraggedSlotRange snaps Y offset to 30-min slots and clamps to 0..48
   assert.deepEqual(computeDraggedSlotRange(50 * 40, 40, 3), { startSlot: 45, endSlot: 48 });
 });
 
+test('createInitialBalancePayload creates income/expense opening balance transactions and skips zero or non-finite values', () => {
+  assert.deepEqual(createInitialBalancePayload('acc-1', 25000, '2026-12-08'), {
+    date: '2026-12-08',
+    type: 'income',
+    amount: 25000,
+    fee: 0,
+    accountId: 'acc-1',
+    category: INITIAL_BALANCE_CATEGORY,
+    note: '開戶初始餘額',
+  });
 
+  assert.deepEqual(createInitialBalancePayload('acc-card', -4200.556, '2026-12-08'), {
+    date: '2026-12-08',
+    type: 'expense',
+    amount: 4200.56,
+    fee: 0,
+    accountId: 'acc-card',
+    category: INITIAL_BALANCE_CATEGORY,
+    note: '開戶初始餘額（負債）',
+  });
 
+  assert.equal(createInitialBalancePayload('acc-1', 0, '2026-12-08'), null);
+  assert.equal(createInitialBalancePayload('acc-1', Number.NaN, '2026-12-08'), null);
+  assert.equal(createInitialBalancePayload('acc-1', Number.POSITIVE_INFINITY, '2026-12-08'), null);
+});
 
+test('applyTransactionsBatchToAccounts handles empty list, self-transfers with fee, unknown accounts, and negative adjustment payloads', () => {
+  const accounts: Account[] = [
+    { id: 'a1', name: '主帳戶', type: '銀行活存', balance: 10000, currency: 'TWD' },
+    { id: 'a2', name: '備用帳戶', type: '現金', balance: 2000, currency: 'TWD' },
+  ];
+
+  // Empty txList returns accounts unchanged
+  assert.equal(applyTransactionsBatchToAccounts(accounts, [], 1), accounts);
+
+  // Self-transfer deducts only the fee, unknown accountId is safely ignored
+  const afterSelfTransfer = applyTransactionsBatchToAccounts(
+    accounts,
+    [
+      {
+        type: 'transfer',
+        amount: 3000,
+        fee: 15,
+        accountId: 'a1',
+        toAccountId: 'a1',
+      },
+      {
+        type: 'expense',
+        amount: 500,
+        accountId: 'missing-id',
+      },
+    ],
+    1
+  );
+  assert.equal(afterSelfTransfer.find((a) => a.id === 'a1')!.balance, 9985);
+  assert.equal(afterSelfTransfer.find((a) => a.id === 'a2')!.balance, 2000);
+
+  // Reversing restores exact initial balance
+  const reversed = applyTransactionsBatchToAccounts(
+    afterSelfTransfer,
+    [
+      {
+        type: 'transfer',
+        amount: 3000,
+        fee: 15,
+        accountId: 'a1',
+        toAccountId: 'a1',
+      },
+    ],
+    -1
+  );
+  assert.equal(reversed.find((a) => a.id === 'a1')!.balance, 10000);
+
+  // Negative-to-negative balance adjustments & decimal precision
+  const negToLessNeg = createBalanceAdjustmentPayload('a2', -5000, -3200.25, '2026-12-08');
+  assert.deepEqual(negToLessNeg, {
+    date: '2026-12-08',
+    type: 'income',
+    amount: 1799.75,
+    fee: 0,
+    accountId: 'a2',
+    category: BALANCE_ADJUSTMENT_CATEGORY,
+    note: '修改金額 +1799.75',
+  });
+  assert.equal(
+    createBalanceAdjustmentPayload('a2', Number.POSITIVE_INFINITY, 100, '2026-12-08'),
+    null
+  );
+});
+
+test('computeExpenseBreakdown, computeStockPortfolio full sell, and formatCurrency handle edge cases', () => {
+  const txs: Transaction[] = [
+    {
+      id: 'x1',
+      date: '2026-10-01',
+      type: 'expense',
+      amount: 300,
+      accountId: 'a1',
+      category: '  ',
+      createdAt: '',
+    },
+    {
+      id: 'x2',
+      date: '2026-10-02',
+      type: 'expense',
+      amount: 700,
+      accountId: 'a1',
+      category: '吃',
+      createdAt: '',
+    },
+    {
+      id: 'x3',
+      date: '2026-10-03',
+      type: 'transfer',
+      amount: 5000,
+      fee: 15,
+      accountId: 'a1',
+      toAccountId: 'a2',
+      category: '帳戶互轉',
+      createdAt: '',
+    },
+  ];
+  const breakdown = computeExpenseBreakdown(txs, '2026-10');
+  assert.equal(breakdown.totalExpense, 1000);
+  assert.equal(breakdown.slices.length, 2);
+  assert.equal(breakdown.slices[0].category, '吃');
+  assert.equal(breakdown.slices[0].percentage, 70);
+  assert.equal(breakdown.slices[1].category, '其他');
+  assert.equal(breakdown.slices[1].percentage, 30);
+
+  const portfolio = computeStockPortfolio(
+    [
+      {
+        id: 'b1',
+        symbol: '0050',
+        name: '元大台灣50',
+        date: '2026-10-01',
+        side: 'buy',
+        shares: 100,
+        price: 180,
+        fee: 25,
+        tax: 0,
+        createdAt: '2026-10-01T09:00:00Z',
+      },
+      {
+        id: 's1',
+        symbol: '0050',
+        name: '元大台灣50',
+        date: '2026-10-15',
+        side: 'sell',
+        shares: 100,
+        price: 195,
+        fee: 27,
+        tax: 58,
+        createdAt: '2026-10-15T09:00:00Z',
+      },
+      {
+        id: 'b2',
+        symbol: '2317',
+        name: '鴻海',
+        date: '2026-10-20',
+        side: 'buy',
+        shares: 50,
+        price: 200,
+        fee: 20,
+        tax: 0,
+        createdAt: '2026-10-20T09:00:00Z',
+      },
+    ],
+    {} // empty currentPrices falls back to lastPrice
+  );
+  assert.equal(portfolio.holdings.length, 1);
+  assert.equal(portfolio.holdings[0].symbol, '2317');
+  assert.equal(portfolio.holdings[0].currentPrice, 200);
+  // 0050 realized: (19500 - 27 - 58) - (18000 + 25) = 19415 - 18025 = 1390
+  assert.equal(portfolio.totalRealizedPnL, 1390);
+
+  assert.equal(formatCurrency(12500), '$12,500');
+  assert.equal(formatCurrency(12500, true), '+$12,500');
+  assert.equal(formatCurrency(-420.4), '-$420');
+  assert.equal(formatCurrency(0, true), '$0');
+});
+
+test('calculateTaiwanStockCosts handles fee discounts, minFee (20 vs 1 odd-lot), ETF 0.1% vs 0.3% sell tax, and dividends', () => {
+  // Ordinary stock buy: 1000 shares @ 100 = 100,000 => 100000 * 0.001425 * 0.6 = 85.5 -> floor 85, tax 0
+  assert.deepEqual(
+    calculateTaiwanStockCosts({
+      side: 'buy',
+      shares: 1000,
+      price: 100,
+      feeDiscount: 0.6,
+      minFee: 20,
+      isEtf: false,
+    }),
+    { fee: 85, tax: 0 }
+  );
+
+  // Small trade hits minFee 20 (standard) vs 1 (odd-lot): 10 shares @ 100 = 1,000 => raw floor 0 -> minFee
+  assert.deepEqual(
+    calculateTaiwanStockCosts({
+      side: 'buy',
+      shares: 10,
+      price: 100,
+      feeDiscount: 0.6,
+      minFee: 20,
+    }),
+    { fee: 20, tax: 0 }
+  );
+  assert.deepEqual(
+    calculateTaiwanStockCosts({
+      side: 'buy',
+      shares: 10,
+      price: 100,
+      feeDiscount: 0.6,
+      minFee: 1,
+    }),
+    { fee: 1, tax: 0 }
+  );
+
+  // Ordinary stock sell (0.3%): 1000 @ 100 = 100,000 => fee 85, tax 300
+  assert.deepEqual(
+    calculateTaiwanStockCosts({
+      side: 'sell',
+      shares: 1000,
+      price: 100,
+      feeDiscount: 0.6,
+      minFee: 20,
+      isEtf: false,
+    }),
+    { fee: 85, tax: 300 }
+  );
+
+  // ETF sell (0.1%): 1000 @ 100 = 100,000 => fee 85, tax 100
+  assert.deepEqual(
+    calculateTaiwanStockCosts({
+      side: 'sell',
+      shares: 1000,
+      price: 100,
+      feeDiscount: 0.6,
+      minFee: 20,
+      isEtf: true,
+    }),
+    { fee: 85, tax: 100 }
+  );
+
+  // Dividend always defaults to 0 fee & 0 tax
+  assert.deepEqual(
+    calculateTaiwanStockCosts({
+      side: 'dividend',
+      shares: 1000,
+      price: 2.5,
+      feeDiscount: 0.6,
+      minFee: 20,
+    }),
+    { fee: 0, tax: 0 }
+  );
+});
+
+test('computeStockPortfolio includes cash dividends in realized P&L and totalReturn without changing cost basis or lastPrice', () => {
+  const trades: StockTrade[] = [
+    {
+      id: 'b1',
+      symbol: '0056',
+      name: '元大高股息',
+      date: '2026-08-01',
+      side: 'buy',
+      shares: 1000,
+      price: 36,
+      fee: 30,
+      tax: 0,
+      createdAt: '2026-08-01T09:00:00Z',
+    },
+    {
+      id: 'd1',
+      symbol: '0056',
+      name: '元大高股息',
+      date: '2026-10-15',
+      side: 'dividend',
+      shares: 1000,
+      price: 1.07, // 每股股利 1.07 元 => 1070
+      fee: 10, // 匯費
+      tax: 0,
+      createdAt: '2026-10-15T09:00:00Z',
+    },
+  ];
+
+  // Without explicit currentPrices entry, lastPrice must remain 36 (NOT 1.07)
+  const portfolio = computeStockPortfolio(trades, {});
+  assert.equal(portfolio.holdings.length, 1);
+  const pos = portfolio.holdings[0];
+  assert.equal(pos.shares, 1000);
+  assert.equal(pos.totalInvested, 36030);
+  assert.equal(pos.avgCost, 36.03);
+  assert.equal(pos.currentPrice, 36);
+  assert.equal(pos.marketValue, 36000);
+  assert.equal(pos.unrealizedPnL, -30);
+  assert.equal(pos.realizedPnL, 1060);
+  assert.equal(portfolio.totalRealizedPnL, 1060);
+  assert.equal(portfolio.totalReturn, 1030);
+  assert.deepEqual(portfolio.warnings, []);
+});
+
+test('computeStockPortfolio caps oversold sell proceeds to held shares and emits anomaly warning', () => {
+  const trades: StockTrade[] = [
+    {
+      id: 'b1',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-11-01',
+      side: 'buy',
+      shares: 100,
+      price: 1000,
+      fee: 100,
+      tax: 0,
+      createdAt: '2026-11-01T09:00:00Z',
+    },
+    {
+      id: 's-over',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-11-05',
+      side: 'sell',
+      shares: 150, // oversell by 50 shares
+      price: 1100,
+      fee: 140,
+      tax: 330,
+      createdAt: '2026-11-05T09:00:00Z',
+    },
+    {
+      id: 's-zero',
+      symbol: '2317',
+      name: '鴻海',
+      date: '2026-11-06',
+      side: 'sell',
+      shares: 50, // sold with 0 held shares
+      price: 200,
+      fee: 20,
+      tax: 30,
+      createdAt: '2026-11-06T09:00:00Z',
+    },
+  ];
+
+  const portfolio = computeStockPortfolio(trades, {});
+  assert.equal(portfolio.holdings.length, 0);
+  // 2330 capped to 100 shares: (100 * 1100 - 140 - 330) - (100 * 1000 + 100) = 109530 - 100100 = 9430
+  // 2317 has 0 available shares => netProceeds = 0, realizedPnL = 0
+  assert.equal(portfolio.totalRealizedPnL, 9430);
+  assert.deepEqual(portfolio.warnings, [
+    '資料異常：2330 賣出超過庫存',
+    '資料異常：2317 賣出超過庫存',
+  ]);
+});
+
+test('validateStockTradesChronology blocks edits/deletes causing negative inventory and respects targetSymbols', () => {
+  const baseTrades: StockTrade[] = [
+    {
+      id: 'b1',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-11-01',
+      side: 'buy',
+      shares: 100,
+      price: 1000,
+      fee: 85,
+      tax: 0,
+      createdAt: '2026-11-01T09:00:00Z',
+    },
+    {
+      id: 's1',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-11-10',
+      side: 'sell',
+      shares: 80,
+      price: 1050,
+      fee: 71,
+      tax: 252,
+      createdAt: '2026-11-10T09:00:00Z',
+    },
+    {
+      // Unrelated symbol with historical oversell anomaly
+      id: 'legacy-over',
+      symbol: '9999',
+      name: '異常股',
+      date: '2026-11-02',
+      side: 'sell',
+      shares: 10,
+      price: 50,
+      fee: 20,
+      tax: 1,
+      createdAt: '2026-11-02T09:00:00Z',
+    },
+  ];
+
+  // Deleting b1 would leave 2330 at -80 on 2026-11-10
+  const afterDeleteBuy = validateStockTradesChronology(
+    baseTrades.filter((t) => t.id !== 'b1'),
+    ['2330']
+  );
+  assert.equal(afterDeleteBuy.valid, false);
+  assert.equal(afterDeleteBuy.symbol, '2330');
+  assert.equal(afterDeleteBuy.shortfall, 80);
+
+  // Editing b1 shares down to 50 would also leave 2330 short by 30
+  const afterShrinkBuy = validateStockTradesChronology(
+    baseTrades.map((t) => (t.id === 'b1' ? { ...t, shares: 50 } : t)),
+    ['2330']
+  );
+  assert.equal(afterShrinkBuy.valid, false);
+  assert.equal(afterShrinkBuy.shortfall, 30);
+
+  // Deleting s1 is valid and unaffected by legacy 9999 oversell when targetSymbols=['2330']
+  const afterDeleteSell = validateStockTradesChronology(
+    baseTrades.filter((t) => t.id !== 's1'),
+    ['2330']
+  );
+  assert.equal(afterDeleteSell.valid, true);
+});
+
+test('createLinkedStockTransactionPayload calculates gross +/- fees & tax and respects opt-out', () => {
+  assert.equal(
+    createLinkedStockTransactionPayload(
+      {
+        symbol: '2330',
+        name: '台積電',
+        date: '2026-12-01',
+        side: 'buy',
+        shares: 100,
+        price: 1000,
+        fee: 85,
+        tax: 0,
+      },
+      ''
+    ),
+    null
+  );
+
+  assert.deepEqual(
+    createLinkedStockTransactionPayload(
+      {
+        symbol: '2330',
+        name: '台積電',
+        date: '2026-12-01',
+        side: 'buy',
+        shares: 100,
+        price: 1000,
+        fee: 85,
+        tax: 0,
+      },
+      'sec-acc'
+    ),
+    {
+      date: '2026-12-01',
+      type: 'expense',
+      amount: 100085,
+      fee: 0,
+      accountId: 'sec-acc',
+      category: '投資交易',
+      note: '2330 台積電 買入 100 股 @ 1000（含手續費 85）',
+    }
+  );
+
+  assert.deepEqual(
+    createLinkedStockTransactionPayload(
+      {
+        symbol: '0050',
+        name: '元大台灣50',
+        date: '2026-12-05',
+        side: 'sell',
+        shares: 1000,
+        price: 190,
+        fee: 162,
+        tax: 190,
+      },
+      'sec-acc'
+    ),
+    {
+      date: '2026-12-05',
+      type: 'income',
+      amount: 189648,
+      fee: 0,
+      accountId: 'sec-acc',
+      category: '投資交易',
+      note: '0050 元大台灣50 賣出 1000 股 @ 190（扣手續費 162、稅 190）',
+    }
+  );
+
+  assert.deepEqual(
+    createLinkedStockTransactionPayload(
+      {
+        symbol: '0056',
+        name: '元大高股息',
+        date: '2026-12-08',
+        side: 'dividend',
+        shares: 2000,
+        price: 1.07,
+        fee: 10,
+        tax: 0,
+      },
+      'sec-acc'
+    ),
+    {
+      date: '2026-12-08',
+      type: 'income',
+      amount: 2130,
+      fee: 0,
+      accountId: 'sec-acc',
+      category: '股息配息',
+      note: '0056 元大高股息 現金股利（2000 股 × 1.07）',
+    }
+  );
+});
+
+test('editing a transaction in local mode accurately reverses old impact and applies updated account/type/amount', () => {
+  const initialAccounts: Account[] = [
+    { id: 'cash', name: '現金', type: '現金', balance: 5000, currency: 'TWD' },
+    { id: 'bank', name: '銀行', type: '銀行活存', balance: 10000, currency: 'TWD' },
+  ];
+  const oldTx: Transaction = {
+    id: 'tx-edit',
+    date: '2026-12-01',
+    type: 'expense',
+    amount: 400,
+    fee: 0,
+    accountId: 'cash',
+    category: '吃',
+    createdAt: '',
+  };
+  const afterOld = applyTransactionToAccounts(initialAccounts, oldTx, 1);
+  assert.equal(afterOld.find((a) => a.id === 'cash')!.balance, 4600);
+
+  // Edit to transfer 1000 + fee 15 from bank -> cash
+  const newTx: Transaction = {
+    id: 'tx-edit',
+    date: '2026-12-01',
+    type: 'transfer',
+    amount: 1000,
+    fee: 15,
+    accountId: 'bank',
+    toAccountId: 'cash',
+    category: '帳戶互轉',
+    createdAt: '',
+  };
+  const afterEdit = applyTransactionToAccounts(
+    applyTransactionToAccounts(afterOld, oldTx, -1),
+    newTx,
+    1
+  );
+  assert.equal(afterEdit.find((a) => a.id === 'cash')!.balance, 6000);
+  assert.equal(afterEdit.find((a) => a.id === 'bank')!.balance, 8985);
+});
+
+test('parseJsonBackup round-trips buildJsonBackup and rejects malformed payloads', () => {
+  const sample: LifeOSData = {
+    theme: 'light',
+    inboxTasks: [
+      {
+        id: 't1',
+        title: '任務一',
+        category: '深度工作',
+        estimatedSlots: 2,
+        priority: '高',
+        completed: false,
+        createdAt: '2026-12-01T00:00:00Z',
+      },
+    ],
+    timeBlocks: [
+      {
+        id: 'b1',
+        date: '2026-12-01',
+        kind: 'plan',
+        title: '規劃',
+        category: '深度工作',
+        startSlot: 18,
+        endSlot: 20,
+        createdAt: '2026-12-01T00:00:00Z',
+      },
+    ],
+    accounts: [
+      { id: 'a1', name: '銀行', type: '銀行活存', balance: 50000, currency: 'TWD' },
+    ],
+    transactions: [
+      {
+        id: 'tx1',
+        date: '2026-12-01',
+        type: 'expense',
+        amount: 250,
+        accountId: 'a1',
+        category: '吃',
+        createdAt: '2026-12-01T01:00:00Z',
+      },
+    ],
+    stockTrades: [
+      {
+        id: 'st1',
+        symbol: '0056',
+        name: '元大高股息',
+        date: '2026-12-02',
+        side: 'dividend',
+        shares: 1000,
+        price: 1.07,
+        fee: 10,
+        tax: 0,
+        createdAt: '2026-12-02T01:00:00Z',
+      },
+    ],
+    stockPrices: { '0056': 37.5 },
+    reflections: {
+      '2026-12-01': {
+        date: '2026-12-01',
+        mood: '極佳',
+        focusScore: 5,
+        highlights: '順利完成',
+        timeReview: '穩定',
+        tomorrowMit: '繼續推進',
+        updatedAt: '2026-12-01T10:00:00Z',
+      },
+    },
+  };
+
+  const json = buildJsonBackup(sample, '2026-12-02T12:00:00Z');
+  const parsed = parseJsonBackup(json);
+  assert.equal(parsed.accounts.length, 1);
+  assert.equal(parsed.transactions.length, 1);
+  assert.equal(parsed.timeBlocks.length, 1);
+  assert.equal(parsed.inboxTasks.length, 1);
+  assert.equal(parsed.stockTrades.length, 1);
+  assert.equal(parsed.stockTrades[0].side, 'dividend');
+  assert.equal(parsed.stockPrices['0056'], 37.5);
+  assert.equal(parsed.reflections.length, 1);
+
+  const csv = buildCsvBackup(sample);
+  assert.ok(csv.includes('現金股利'));
+
+  assert.throws(() => parseJsonBackup('not-json'), /JSON 格式無效/);
+  assert.throws(() => parseJsonBackup('{"foo": 123}'), /找不到可識別/);
+});
+
+test('ExcelJS parses .xlsx statement workbook rows cleanly for StatementImportModal', async () => {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('對帳單');
+  ws.addRow(['交易日期', '消費明細', '支出金額', '退款金額']);
+  ws.addRow(['114/06/15', '星巴克咖啡', 165, '']);
+  ws.addRow([new Date('2025-07-02T00:00:00Z'), '刷卡現金回饋', '', 88]);
+
+  const buffer = await wb.xlsx.writeBuffer();
+  const loaded = new ExcelJS.Workbook();
+  await loaded.xlsx.load(buffer);
+  const sheet = loaded.worksheets[0];
+  assert.ok(sheet);
+  assert.equal(sheet.rowCount, 3);
+  assert.equal(sheet.getRow(2).getCell(2).value, '星巴克咖啡');
+  assert.equal(sheet.getRow(2).getCell(3).value, 165);
+});

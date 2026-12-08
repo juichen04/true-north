@@ -7,9 +7,9 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import ExcelJS from 'exceljs';
 import Papa from 'papaparse';
 import { useMemo, useState, type ChangeEvent } from 'react';
-import * as XLSX from 'xlsx';
 import type { Account, Transaction } from '../types/lifeos';
 import { formatCurrency } from '../utils/financeMath';
 import {
@@ -193,18 +193,41 @@ export function StatementImportModal({
           skipEmptyLines: true,
         });
         parsed = normalizeTableMatrix(result.data ?? []);
-      } else if (lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls')) {
+      } else if (lowerName.endsWith('.xlsx')) {
         const buffer = await file.arrayBuffer();
-        const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
-        const firstSheet = workbook.SheetNames[0];
-        if (!firstSheet) throw new Error('試算表內找不到工作表');
-        const matrix = XLSX.utils.sheet_to_json<unknown[]>(
-          workbook.Sheets[firstSheet],
-          { header: 1, raw: true }
-        );
+        const workbook = new ExcelJS.Workbook();
+        await workbook.xlsx.load(buffer);
+        const worksheet = workbook.worksheets[0];
+        if (!worksheet) throw new Error('試算表內找不到工作表');
+
+        const extractCellValue = (val: unknown): unknown => {
+          if (val === null || val === undefined) return '';
+          if (val instanceof Date || typeof val !== 'object') return val;
+          const obj = val as Record<string, unknown>;
+          if ('result' in obj) return extractCellValue(obj.result);
+          if (Array.isArray(obj.richText)) {
+            return obj.richText
+              .map((part) => (part && typeof part === 'object' ? String((part as Record<string, unknown>).text ?? '') : ''))
+              .join('');
+          }
+          if ('text' in obj) return String(obj.text ?? '');
+          return '';
+        };
+
+        const matrix: unknown[][] = [];
+        worksheet.eachRow({ includeEmpty: false }, (row) => {
+          const rowArr: unknown[] = [];
+          row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+            rowArr[colNumber - 1] = extractCellValue(cell.value);
+          });
+          matrix.push(rowArr);
+        });
         parsed = normalizeTableMatrix(matrix);
+      } else if (lowerName.endsWith('.xls')) {
+        setErrorMsg('為確保解析安全性，舊版二進位 .xls 檔案請先另存為 .xlsx 或 .csv 格式後再匯入。');
+        return;
       } else {
-        setErrorMsg('僅支援 .csv、.xlsx 或 .xls 格式的對帳單檔案。');
+        setErrorMsg('僅支援 .csv 或 .xlsx 格式的對帳單檔案。');
         return;
       }
 
@@ -398,7 +421,7 @@ export function StatementImportModal({
 
               <div>
                 <span className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  步驟 2：上傳對帳單檔案（.csv / .xlsx / .xls）
+                  步驟 2：上傳對帳單檔案（.csv / .xlsx）
                 </span>
                 <label
                   htmlFor="statement-file-input"
@@ -409,12 +432,12 @@ export function StatementImportModal({
                     點擊選擇或拖曳帳單試算表至此
                   </span>
                   <span className="mt-1 text-xs text-slate-500">
-                    支援 UTF-8 / Big5 編碼 CSV，以及 Excel (.xlsx / .xls) 活頁簿
+                    支援 UTF-8 / Big5 編碼 CSV，以及 Excel (.xlsx) 活頁簿
                   </span>
                   <input
                     id="statement-file-input"
                     type="file"
-                    accept=".csv,.xlsx,.xls"
+                    accept=".csv,.xlsx"
                     onChange={handleFileUpload}
                     className="sr-only"
                   />

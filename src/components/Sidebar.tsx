@@ -122,7 +122,7 @@ export function Sidebar({
       {/* Mobile Bottom Navigation */}
       <nav
         aria-label="行動版功能導覽"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-40 flex items-center justify-around border-t border-slate-200 bg-white/95 backdrop-blur px-2 py-1.5 dark:border-zinc-800 dark:bg-zinc-950/95"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 grid grid-cols-4 border-t border-slate-200 bg-white/95 backdrop-blur px-1 py-1.5 dark:border-zinc-800 dark:bg-zinc-950/95"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -133,14 +133,14 @@ export function Sidebar({
               type="button"
               onClick={() => onSelectTab(item.id)}
               aria-current={isActive ? 'page' : undefined}
-              className={`flex flex-col items-center justify-center gap-1 min-h-[44px] px-3 py-1 rounded-lg text-xs font-medium transition-colors ${
+              className={`flex flex-col items-center justify-center gap-1 min-h-[44px] min-w-0 px-1 py-1 rounded-lg text-[11px] sm:text-xs font-medium transition-colors ${
                 isActive
                   ? 'text-blue-600 dark:text-blue-400'
                   : 'text-slate-500 dark:text-zinc-400'
               }`}
             >
               <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span className="whitespace-nowrap">{item.label}</span>
+              <span className="whitespace-nowrap truncate max-w-full">{item.label}</span>
             </button>
           );
         })}

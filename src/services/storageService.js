@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { createInitialBalancePayload } from '../utils/financeMath';
 import { slotToTime } from '../utils/timeSlots';
 
 const STORAGE_KEY = 'lifeos_v1_data';
@@ -441,20 +442,6 @@ export const storageService = {
     return data;
   },
 
-  /**
-   * @param {string} email
-   * @param {string} password
-   */
-  async signUpWithEmail(email, password) {
-    if (!supabase) throw new Error('尚未設定 Supabase 環境變數');
-    const { data, error } = await supabase.auth.signUp({
-      email,
-      password,
-    });
-    if (error) throw error;
-    return data;
-  },
-
   async signOut() {
     if (!supabase) return;
     const { error } = await supabase.auth.signOut();
@@ -710,21 +697,50 @@ export const storageService = {
 
   // --- Accounts ---
   /**
+   * 新增帳戶時一律以餘額 0 建檔（初始餘額改由「初始餘額」交易透過 DB trigger 計入）；
+   * 編輯既有帳戶時僅更新名稱、類型、幣別與備註，絕不直接寫入 balance。
    * @param {any} account
    * @param {string | null} [userId]
    * @returns {Promise<import('../types/lifeos').Account>}
    */
   async upsertAccount(account, userId = null) {
+    const isEditing = Boolean(account.id);
     const id = account.id || makeUuid();
-    const numericBalance = Number(account.balance ?? 0);
+    const fallbackBalance = isEditing ? Number(account.balance ?? 0) : 0;
+
     if (!supabase || !userId) {
       return {
         id,
         name: account.name,
         type: account.type,
-        balance: numericBalance,
+        balance: fallbackBalance,
         currency: account.currency || 'TWD',
         note: account.note ?? '',
+      };
+    }
+
+    if (isEditing) {
+      const { data, error } = await supabase
+        .from('accounts')
+        .update({
+          name: account.name,
+          type: account.type,
+          currency: account.currency || 'TWD',
+          note: account.note || '',
+        })
+        .eq('id', id)
+        .eq('user_id', userId)
+        .select()
+        .single();
+
+      if (error) throw error;
+      return {
+        id: data.id,
+        name: data.name,
+        type: data.type,
+        balance: Number(data.balance ?? data.current_balance ?? fallbackBalance),
+        currency: data.currency || 'TWD',
+        note: data.note ?? '',
       };
     }
 
@@ -742,9 +758,9 @@ export const storageService = {
 
     let { data, error } = await supabase
       .from('accounts')
-      .upsert({
+      .insert({
         ...baseRow,
-        [primaryCol]: numericBalance,
+        [primaryCol]: 0,
       })
       .select()
       .single();
@@ -752,9 +768,9 @@ export const storageService = {
     if (error && isMissingColumnError(error, primaryCol)) {
       const retry = await supabase
         .from('accounts')
-        .upsert({
+        .insert({
           ...baseRow,
-          [fallbackCol]: numericBalance,
+          [fallbackCol]: 0,
         })
         .select()
         .single();
@@ -770,46 +786,42 @@ export const storageService = {
       id: data.id,
       name: data.name,
       type: data.type,
-      balance: Number(data.balance ?? data.current_balance ?? numericBalance),
+      balance: Number(data.balance ?? data.current_balance ?? 0),
       currency: data.currency || 'TWD',
       note: data.note ?? '',
     };
   },
 
   /**
-   * @param {import('../types/lifeos').Account[]} accounts
+   * 從資料庫重新讀取帳戶清單，取得 DB trigger 原子更新後的最新餘額
    * @param {string | null} [userId]
+   * @returns {Promise<import('../types/lifeos').Account[]>}
    */
-  async syncAccountBalances(accounts, userId = null) {
-    if (!supabase || !userId || accounts.length === 0) return;
+  async fetchAccounts(userId = null) {
+    if (!supabase || !userId) return [];
+    const { data, error } = await supabase
+      .from('accounts')
+      .select('*')
+      .order('created_at', { ascending: true });
+    if (error) throw error;
 
-    const primaryCol = detectedBalanceColumn;
-    const fallbackCol = primaryCol === 'balance' ? 'current_balance' : 'balance';
-
-    const runUpdates = (colName) =>
-      Promise.all(
-        accounts.map((acc) =>
-          supabase
-            .from('accounts')
-            .update({ [colName]: acc.balance })
-            .eq('id', acc.id)
-        )
-      );
-
-    const results = await runUpdates(primaryCol);
-    const missingCol = results.find(
-      (res) => res.error && isMissingColumnError(res.error, primaryCol)
-    );
-    if (missingCol) {
-      const retryResults = await runUpdates(fallbackCol);
-      const retryErr = retryResults.find((res) => res.error)?.error;
-      if (retryErr) throw retryErr;
-      detectedBalanceColumn = fallbackCol;
-      return;
+    const rawAccounts = data ?? [];
+    if (rawAccounts.length > 0) {
+      if ('balance' in rawAccounts[0]) {
+        detectedBalanceColumn = 'balance';
+      } else if ('current_balance' in rawAccounts[0]) {
+        detectedBalanceColumn = 'current_balance';
+      }
     }
 
-    const firstErr = results.find((res) => res.error)?.error;
-    if (firstErr) throw firstErr;
+    return rawAccounts.map((row) => ({
+      id: row.id,
+      name: row.name,
+      type: row.type,
+      balance: Number(row.balance ?? row.current_balance ?? 0),
+      currency: row.currency || 'TWD',
+      note: row.note ?? '',
+    }));
   },
 
   /**
@@ -915,6 +927,56 @@ export const storageService = {
   },
 
   /**
+   * 更新單筆交易紀錄（雲端模式下由 DB trigger 自動撤銷舊值並套用新值至 accounts.balance）
+   * @param {string} id
+   * @param {any} tx
+   * @param {string | null} [userId]
+   * @returns {Promise<import('../types/lifeos').Transaction>}
+   */
+  async updateTransaction(id, tx, userId = null) {
+    if (!supabase || !userId) {
+      return {
+        ...tx,
+        id,
+        fee: tx.type === 'transfer' ? Number(tx.fee ?? 0) : 0,
+        toAccountId: tx.type === 'transfer' ? tx.toAccountId : undefined,
+        createdAt: tx.createdAt || new Date().toISOString(),
+      };
+    }
+
+    const { data, error } = await supabase
+      .from('transactions')
+      .update({
+        date: tx.date,
+        type: tx.type,
+        amount: tx.amount,
+        fee: tx.type === 'transfer' ? tx.fee ?? 0 : 0,
+        account_id: tx.accountId,
+        to_account_id: tx.type === 'transfer' ? tx.toAccountId || null : null,
+        category: tx.category,
+        note: tx.note || '',
+      })
+      .eq('id', id)
+      .eq('user_id', userId)
+      .select()
+      .single();
+
+    if (error) throw error;
+    return {
+      id: data.id,
+      date: data.date,
+      type: data.type,
+      amount: Number(data.amount),
+      fee: Number(data.fee ?? 0),
+      accountId: data.account_id,
+      toAccountId: data.to_account_id ?? undefined,
+      category: data.category,
+      note: data.note ?? '',
+      createdAt: data.created_at,
+    };
+  },
+
+  /**
    * @param {string} id
    * @param {string | null} [userId]
    */
@@ -981,6 +1043,56 @@ export const storageService = {
       })
       .select()
       .single();
+    if (error) throw error;
+    return {
+      id: data.id,
+      symbol: data.symbol,
+      name: data.name,
+      date: data.date,
+      side: data.side,
+      shares: Number(data.shares),
+      price: Number(data.price),
+      fee: Number(data.fee ?? 0),
+      tax: Number(data.tax ?? 0),
+      note: data.note ?? '',
+      createdAt: data.created_at,
+    };
+  },
+
+  /**
+   * 更新單筆股票買賣／股利紀錄
+   * @param {string} id
+   * @param {any} trade
+   * @param {string | null} [userId]
+   * @returns {Promise<import('../types/lifeos').StockTrade>}
+   */
+  async updateStockTrade(id, trade, userId = null) {
+    if (!supabase || !userId) {
+      return {
+        ...trade,
+        id,
+        createdAt: trade.createdAt || new Date().toISOString(),
+      };
+    }
+
+    const { data, error } = await supabase
+      .from('stocks')
+      .update({
+        symbol: trade.symbol,
+        name: trade.name,
+        side: trade.side,
+        date: trade.date,
+        shares: trade.shares,
+        price: trade.price,
+        fee: trade.fee ?? 0,
+        tax: trade.tax ?? 0,
+        note: trade.note || '',
+      })
+      .eq('id', id)
+      .eq('user_id', userId)
+      .select()
+      .single();
+
     if (error) throw error;
     return {
       id: data.id,
@@ -1067,12 +1179,33 @@ export const storageService = {
     const seed = createSeedData();
     const accIdMap = new Map();
 
+    const today = getTaipeiToday();
+    const txDeltaByAccId = new Map();
+    for (const tx of seed.transactions) {
+      if (tx.type === 'income') {
+        txDeltaByAccId.set(tx.accountId, (txDeltaByAccId.get(tx.accountId) ?? 0) + tx.amount);
+      } else if (tx.type === 'expense') {
+        txDeltaByAccId.set(tx.accountId, (txDeltaByAccId.get(tx.accountId) ?? 0) - tx.amount);
+      } else if (tx.type === 'transfer') {
+        const fee = tx.fee ?? 0;
+        txDeltaByAccId.set(tx.accountId, (txDeltaByAccId.get(tx.accountId) ?? 0) - (tx.amount + fee));
+        if (tx.toAccountId) {
+          txDeltaByAccId.set(tx.toAccountId, (txDeltaByAccId.get(tx.toAccountId) ?? 0) + tx.amount);
+        }
+      }
+    }
+
     for (const acc of seed.accounts) {
       const saved = await this.upsertAccount(
-        { ...acc, id: undefined },
+        { ...acc, id: undefined, balance: 0 },
         userId
       );
       accIdMap.set(acc.id, saved.id);
+      const openingBalance = acc.balance - (txDeltaByAccId.get(acc.id) ?? 0);
+      const initialTx = createInitialBalancePayload(saved.id, openingBalance, today);
+      if (initialTx) {
+        await this.createTransaction(initialTx, userId);
+      }
     }
 
     for (const tx of seed.transactions) {
@@ -1109,6 +1242,285 @@ export const storageService = {
     }
 
     return this.loadAll(userId);
+  },
+
+  /**
+   * 匯入 JSON 備份：雲端模式下逐表寫入（accounts -> transactions -> inbox_tasks -> schedules -> stocks -> stock_prices -> reflections）
+   * 並重新從雲端載入資料以取得 trigger 計算後的最新餘額。
+   * @param {string | null} userId
+   * @param {import('../utils/exportBackup').ParsedJsonBackup} backup
+   * @returns {Promise<import('../types/lifeos').LifeOSData>}
+   */
+  async importJsonBackup(userId, backup) {
+    if (!supabase || !userId) {
+      const reflectionsMap = {};
+      for (const ref of backup.reflections ?? []) {
+        reflectionsMap[ref.date] = ref;
+      }
+      const nextData = {
+        theme: loadTheme(),
+        accounts: backup.accounts ?? [],
+        transactions: backup.transactions ?? [],
+        timeBlocks: backup.timeBlocks ?? [],
+        inboxTasks: backup.inboxTasks ?? [],
+        stockTrades: backup.stockTrades ?? [],
+        stockPrices: backup.stockPrices ?? {},
+        reflections: reflectionsMap,
+      };
+      saveLocalData(nextData);
+      return nextData;
+    }
+
+    const CHUNK_SIZE = 500;
+    const insertInChunks = async (table, rows) => {
+      for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
+        const slice = rows.slice(i, i + CHUNK_SIZE);
+        const { error } = await supabase.from(table).insert(slice);
+        if (error) throw error;
+      }
+    };
+    const upsertInChunks = async (table, rows, onConflict) => {
+      for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
+        const slice = rows.slice(i, i + CHUNK_SIZE);
+        const { error } = await supabase.from(table).upsert(slice, { onConflict });
+        if (error) throw error;
+      }
+    };
+
+    const today = getTaipeiToday();
+    const accIdMap = new Map();
+    const txDeltaByAccId = new Map();
+
+    for (const tx of backup.transactions ?? []) {
+      if (tx.type === 'income') {
+        txDeltaByAccId.set(tx.accountId, (txDeltaByAccId.get(tx.accountId) ?? 0) + tx.amount);
+      } else if (tx.type === 'expense') {
+        txDeltaByAccId.set(tx.accountId, (txDeltaByAccId.get(tx.accountId) ?? 0) - tx.amount);
+      } else if (tx.type === 'transfer') {
+        const fee = tx.fee ?? 0;
+        txDeltaByAccId.set(tx.accountId, (txDeltaByAccId.get(tx.accountId) ?? 0) - (tx.amount + fee));
+        if (tx.toAccountId) {
+          txDeltaByAccId.set(tx.toAccountId, (txDeltaByAccId.get(tx.toAccountId) ?? 0) + tx.amount);
+        }
+      }
+    }
+
+    // 1. accounts (建檔時 balance 一律寫 0，交由 transactions trigger 計入初始差額與交易)
+    const accountRows = [];
+    const openingTxRows = [];
+    const balanceCol = detectedBalanceColumn || 'balance';
+
+    for (const acc of backup.accounts ?? []) {
+      const newAccId = makeUuid();
+      accIdMap.set(acc.id, newAccId);
+      accountRows.push({
+        id: newAccId,
+        user_id: userId,
+        name: acc.name,
+        type: acc.type,
+        [balanceCol]: 0,
+        currency: acc.currency || 'TWD',
+        note: acc.note || '',
+      });
+
+      const openingBalance = Math.round((acc.balance - (txDeltaByAccId.get(acc.id) ?? 0)) * 100) / 100;
+      const initialPayload = createInitialBalancePayload(newAccId, openingBalance, today);
+      if (initialPayload) {
+        openingTxRows.push({
+          id: makeUuid(),
+          user_id: userId,
+          type: initialPayload.type,
+          amount: initialPayload.amount,
+          fee: initialPayload.fee ?? 0,
+          account_id: newAccId,
+          to_account_id: null,
+          category: initialPayload.category,
+          date: initialPayload.date,
+          note: initialPayload.note || '',
+        });
+      }
+    }
+    if (accountRows.length > 0) {
+      await insertInChunks('accounts', accountRows);
+    }
+
+    // 2. transactions (先寫入開戶初始差額，再寫入備份交易明細)
+    const txRows = [...openingTxRows];
+    for (const tx of backup.transactions ?? []) {
+      const mappedAccId = accIdMap.get(tx.accountId);
+      if (!mappedAccId) continue;
+      const mappedToId = tx.toAccountId ? accIdMap.get(tx.toAccountId) || null : null;
+      txRows.push({
+        id: makeUuid(),
+        user_id: userId,
+        type: tx.type,
+        amount: tx.amount,
+        fee: tx.type === 'transfer' ? tx.fee ?? 0 : 0,
+        account_id: mappedAccId,
+        to_account_id: tx.type === 'transfer' ? mappedToId : null,
+        category: tx.category,
+        date: tx.date,
+        note: tx.note || '',
+      });
+    }
+    if (txRows.length > 0) {
+      await insertInChunks('transactions', txRows);
+    }
+
+    // 3. inbox_tasks
+    const inboxIdMap = new Map();
+    const inboxRows = (backup.inboxTasks ?? []).map((task) => {
+      const newId = makeUuid();
+      inboxIdMap.set(task.id, newId);
+      return {
+        id: newId,
+        user_id: userId,
+        title: task.title,
+        category: task.category || '深度工作',
+        estimated_slots: task.estimatedSlots ?? 2,
+        priority: task.priority || '中',
+        scheduled_date: task.scheduledDate || null,
+        completed: Boolean(task.completed),
+      };
+    });
+    if (inboxRows.length > 0) {
+      await insertInChunks('inbox_tasks', inboxRows);
+    }
+
+    // 4. schedules
+    const scheduleRows = (backup.timeBlocks ?? []).map((blk) => ({
+      id: makeUuid(),
+      user_id: userId,
+      date: blk.date,
+      title: blk.title,
+      description: blk.description || '',
+      category: blk.category || '深度工作',
+      start_slot: blk.startSlot,
+      end_slot: blk.endSlot,
+      start_time: slotToTime(blk.startSlot),
+      end_time: slotToTime(blk.endSlot),
+      status: blk.kind,
+      source_inbox_id: blk.sourceInboxId ? inboxIdMap.get(blk.sourceInboxId) || null : null,
+    }));
+    if (scheduleRows.length > 0) {
+      await insertInChunks('schedules', scheduleRows);
+    }
+
+    // 5. stocks
+    const stockRows = (backup.stockTrades ?? []).map((st) => ({
+      id: makeUuid(),
+      user_id: userId,
+      symbol: st.symbol,
+      name: st.name,
+      side: st.side,
+      date: st.date,
+      shares: st.shares,
+      price: st.price,
+      fee: st.fee ?? 0,
+      tax: st.tax ?? 0,
+      note: st.note || '',
+    }));
+    if (stockRows.length > 0) {
+      await insertInChunks('stocks', stockRows);
+    }
+
+    // 6. stock_prices
+    const nowIso = new Date().toISOString();
+    const stockPriceRows = Object.entries(backup.stockPrices ?? {}).map(([symbol, currentPrice]) => ({
+      user_id: userId,
+      symbol,
+      current_price: Number(currentPrice),
+      updated_at: nowIso,
+    }));
+    if (stockPriceRows.length > 0) {
+      await upsertInChunks('stock_prices', stockPriceRows, 'user_id,symbol');
+    }
+
+    // 7. reflections
+    const reflectionRows = (backup.reflections ?? []).map((ref) => ({
+      user_id: userId,
+      date: ref.date,
+      mood: ref.mood,
+      focus_score: ref.focusScore,
+      highlights: ref.highlights ?? '',
+      time_review: ref.timeReview ?? '',
+      tomorrow_mit: ref.tomorrowMit ?? '',
+      updated_at: nowIso,
+    }));
+    if (reflectionRows.length > 0) {
+      await upsertInChunks('reflections', reflectionRows, 'user_id,date');
+    }
+
+    return this.loadAll(userId);
+  },
+
+  // --- Apple Calendar Private Feed Tokens ---
+  /**
+   * 取得或建立目前使用者的 Apple 日曆私人訂閱 Token
+   * @param {string | null} [userId]
+   * @returns {Promise<string | null>}
+   */
+  async getOrCreateCalendarFeedToken(userId = null) {
+    if (!supabase || !userId) return null;
+
+    const { data: existing, error: selectError } = await supabase
+      .from('calendar_feeds')
+      .select('token')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (selectError) throw selectError;
+    if (existing?.token) return existing.token;
+
+    const { data: inserted, error: insertError } = await supabase
+      .from('calendar_feeds')
+      .insert({ user_id: userId })
+      .select('token')
+      .single();
+
+    if (insertError) {
+      if (insertError.code === '23505') {
+        const { data: retryData, error: retryError } = await supabase
+          .from('calendar_feeds')
+          .select('token')
+          .eq('user_id', userId)
+          .single();
+        if (retryError) throw retryError;
+        return retryData.token;
+      }
+      throw insertError;
+    }
+
+    return inserted.token;
+  },
+
+  /**
+   * 重新產生並取代目前使用者的 Apple 日曆私人訂閱 Token（舊連結立即失效）
+   * @param {string | null} [userId]
+   * @returns {Promise<string | null>}
+   */
+  async regenerateCalendarFeedToken(userId = null) {
+    if (!supabase || !userId) return null;
+
+    const bytes = new Uint8Array(24);
+    globalThis.crypto.getRandomValues(bytes);
+    const nextToken = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
+    const { data, error } = await supabase
+      .from('calendar_feeds')
+      .upsert(
+        {
+          user_id: userId,
+          token: nextToken,
+          created_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id' }
+      )
+      .select('token')
+      .single();
+
+    if (error) throw error;
+    return data.token;
   },
 
   resetLocalDemo() {

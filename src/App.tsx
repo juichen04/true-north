@@ -13,7 +13,6 @@ import { Sidebar } from './components/Sidebar';
 import { StocksView } from './components/StocksView';
 import { TimeboxingView } from './components/TimeboxingView';
 import {
-  createSeedData,
   getTaipeiToday,
   isSupabaseConfigured,
   loadLocalData,
@@ -38,7 +37,10 @@ import {
   applyTransactionsBatchToAccounts,
   applyTransactionToAccounts,
   createBalanceAdjustmentPayload,
+  createInitialBalancePayload,
+  createLinkedStockTransactionPayload,
 } from './utils/financeMath';
+import type { ParsedJsonBackup } from './utils/exportBackup';
 
 export default function App() {
   const isCloudEnabled = isSupabaseConfigured();
@@ -49,6 +51,7 @@ export default function App() {
   } | null>(null);
   const [authChecked, setAuthChecked] = useState(!isCloudEnabled);
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const [localDemoMode, setLocalDemoMode] = useState(false);
 
   const [data, setData] = useState<LifeOSData>(() => loadLocalData());
   const [loadingCloudData, setLoadingCloudData] = useState(isCloudEnabled);
@@ -111,6 +114,7 @@ export default function App() {
         if (!mounted) return;
         if (session?.user) {
           setSessionUser({ id: session.user.id, email: session.user.email });
+          setLocalDemoMode(false);
           setShowAuthModal(false);
           setLoadingCloudData(true);
           try {
@@ -188,6 +192,25 @@ export default function App() {
     } catch (err) {
       setSyncState('error');
       setSyncError(err instanceof Error ? err.message : '匯入範例資料失敗');
+    }
+  };
+
+  const handleImportJsonBackup = async (backup: ParsedJsonBackup) => {
+    const useCloud = isCloudEnabled && Boolean(sessionUser);
+    setSyncState(useCloud ? 'syncing' : 'local');
+    setSyncError(null);
+    try {
+      const imported = await storageService.importJsonBackup(
+        sessionUser?.id ?? null,
+        backup
+      );
+      setData({ ...imported, theme: loadTheme() });
+      setSyncState(useCloud ? 'synced' : 'local');
+    } catch (err) {
+      setSyncState('error');
+      const msg = err instanceof Error ? err.message : '匯入備份失敗';
+      setSyncError(msg);
+      throw err;
     }
   };
 
@@ -302,39 +325,94 @@ export default function App() {
     account: Omit<Account, 'id'> & { id?: string }
   ) => {
     runCloudWrite(async () => {
+      const today = getTaipeiToday();
+      const useCloud = isCloudEnabled && Boolean(sessionUser);
+      const userId = sessionUser?.id ?? null;
       const existingAcc = account.id
         ? data.accounts.find((a) => a.id === account.id)
         : undefined;
-      const adjustmentPayload = existingAcc
-        ? createBalanceAdjustmentPayload(
-            existingAcc.id,
-            existingAcc.balance,
-            account.balance,
-            getTaipeiToday()
-          )
-        : null;
 
-      const saved = await storageService.upsertAccount(
-        account,
-        sessionUser?.id ?? null
+      if (existingAcc) {
+        const adjustmentPayload = createBalanceAdjustmentPayload(
+          existingAcc.id,
+          existingAcc.balance,
+          account.balance,
+          today
+        );
+
+        const saved = await storageService.upsertAccount(
+          { ...account, balance: existingAcc.balance },
+          userId
+        );
+
+        const savedAdjustment = adjustmentPayload
+          ? await storageService.createTransaction(adjustmentPayload, userId)
+          : null;
+
+        if (useCloud && userId) {
+          const freshAccounts = await storageService.fetchAccounts(userId);
+          setData((prev) => ({
+            ...prev,
+            accounts: freshAccounts,
+            transactions: savedAdjustment
+              ? [savedAdjustment, ...prev.transactions]
+              : prev.transactions,
+          }));
+        } else {
+          setData((prev) => {
+            const nextAccounts = prev.accounts.map((a) =>
+              a.id === saved.id ? { ...saved, balance: a.balance } : a
+            );
+            return {
+              ...prev,
+              accounts: savedAdjustment
+                ? applyTransactionToAccounts(nextAccounts, savedAdjustment, 1)
+                : nextAccounts,
+              transactions: savedAdjustment
+                ? [savedAdjustment, ...prev.transactions]
+                : prev.transactions,
+            };
+          });
+        }
+        return;
+      }
+
+      const savedNew = await storageService.upsertAccount(
+        { ...account, id: undefined, balance: 0 },
+        userId
       );
-
-      const savedAdjustment = adjustmentPayload
-        ? await storageService.createTransaction(
-            adjustmentPayload,
-            sessionUser?.id ?? null
-          )
+      const initialPayload = createInitialBalancePayload(
+        savedNew.id,
+        account.balance,
+        today
+      );
+      const savedInitialTx = initialPayload
+        ? await storageService.createTransaction(initialPayload, userId)
         : null;
 
-      setData((prev) => ({
-        ...prev,
-        accounts: prev.accounts.some((a) => a.id === saved.id)
-          ? prev.accounts.map((a) => (a.id === saved.id ? saved : a))
-          : [...prev.accounts, saved],
-        transactions: savedAdjustment
-          ? [savedAdjustment, ...prev.transactions]
-          : prev.transactions,
-      }));
+      if (useCloud && userId) {
+        const freshAccounts = await storageService.fetchAccounts(userId);
+        setData((prev) => ({
+          ...prev,
+          accounts: freshAccounts,
+          transactions: savedInitialTx
+            ? [savedInitialTx, ...prev.transactions]
+            : prev.transactions,
+        }));
+      } else {
+        setData((prev) => {
+          const nextAccounts = [...prev.accounts, { ...savedNew, balance: 0 }];
+          return {
+            ...prev,
+            accounts: savedInitialTx
+              ? applyTransactionToAccounts(nextAccounts, savedInitialTx, 1)
+              : nextAccounts,
+            transactions: savedInitialTx
+              ? [savedInitialTx, ...prev.transactions]
+              : prev.transactions,
+          };
+        });
+      }
     });
   };
 
@@ -353,23 +431,23 @@ export default function App() {
     tx: Omit<Transaction, 'id' | 'createdAt'>
   ) => {
     runCloudWrite(async () => {
-      const saved = await storageService.createTransaction(
-        tx,
-        sessionUser?.id ?? null
-      );
-      const nextAccounts = applyTransactionToAccounts(data.accounts, saved, 1);
+      const useCloud = isCloudEnabled && Boolean(sessionUser);
+      const userId = sessionUser?.id ?? null;
+      const saved = await storageService.createTransaction(tx, userId);
 
-      setData((prev) => ({
-        ...prev,
-        accounts: applyTransactionToAccounts(prev.accounts, saved, 1),
-        transactions: [saved, ...prev.transactions],
-      }));
-
-      if (sessionUser) {
-        await storageService.syncAccountBalances(
-          nextAccounts,
-          sessionUser.id
-        );
+      if (useCloud && userId) {
+        const freshAccounts = await storageService.fetchAccounts(userId);
+        setData((prev) => ({
+          ...prev,
+          accounts: freshAccounts,
+          transactions: [saved, ...prev.transactions],
+        }));
+      } else {
+        setData((prev) => ({
+          ...prev,
+          accounts: applyTransactionToAccounts(prev.accounts, saved, 1),
+          transactions: [saved, ...prev.transactions],
+        }));
       }
     });
   };
@@ -378,30 +456,28 @@ export default function App() {
     txList: Array<Omit<Transaction, 'id' | 'createdAt'>>
   ) => {
     const useCloud = isCloudEnabled && Boolean(sessionUser);
+    const userId = sessionUser?.id ?? null;
     setSyncState(useCloud ? 'syncing' : 'local');
     setSyncError(null);
     try {
       const savedRows = await storageService.createTransactionsBatch(
         txList,
-        sessionUser?.id ?? null
-      );
-      const nextAccounts = applyTransactionsBatchToAccounts(
-        data.accounts,
-        savedRows,
-        1
+        userId
       );
 
-      setData((prev) => ({
-        ...prev,
-        accounts: applyTransactionsBatchToAccounts(prev.accounts, savedRows, 1),
-        transactions: [...savedRows, ...prev.transactions],
-      }));
-
-      if (sessionUser) {
-        await storageService.syncAccountBalances(
-          nextAccounts,
-          sessionUser.id
-        );
+      if (useCloud && userId) {
+        const freshAccounts = await storageService.fetchAccounts(userId);
+        setData((prev) => ({
+          ...prev,
+          accounts: freshAccounts,
+          transactions: [...savedRows, ...prev.transactions],
+        }));
+      } else {
+        setData((prev) => ({
+          ...prev,
+          accounts: applyTransactionsBatchToAccounts(prev.accounts, savedRows, 1),
+          transactions: [...savedRows, ...prev.transactions],
+        }));
       }
       setSyncState(useCloud ? 'synced' : 'local');
     } catch (err) {
@@ -413,28 +489,70 @@ export default function App() {
   };
 
   const handleDeleteTransaction = (id: string) => {
-    const targetTx = data.transactions.find((t) => t.id === id);
-    const nextTransactions = data.transactions.filter((t) => t.id !== id);
-    const nextAccounts = targetTx
-      ? applyTransactionToAccounts(data.accounts, targetTx, -1)
-      : data.accounts;
+    const useCloud = isCloudEnabled && Boolean(sessionUser);
+    const userId = sessionUser?.id ?? null;
 
-    setData((prev) => ({
-      ...prev,
-      accounts: targetTx
-        ? applyTransactionToAccounts(prev.accounts, targetTx, -1)
-        : prev.accounts,
-      transactions: nextTransactions,
-    }));
+    if (!useCloud || !userId) {
+      const targetTx = data.transactions.find((t) => t.id === id);
+      setData((prev) => ({
+        ...prev,
+        accounts: targetTx
+          ? applyTransactionToAccounts(prev.accounts, targetTx, -1)
+          : prev.accounts,
+        transactions: prev.transactions.filter((t) => t.id !== id),
+      }));
+      return;
+    }
 
     runCloudWrite(async () => {
-      await storageService.deleteTransaction(id, sessionUser?.id ?? null);
-      if (sessionUser && targetTx) {
-        await storageService.syncAccountBalances(
-          nextAccounts,
-          sessionUser.id
-        );
-      }
+      await storageService.deleteTransaction(id, userId);
+      const freshAccounts = await storageService.fetchAccounts(userId);
+      setData((prev) => ({
+        ...prev,
+        accounts: freshAccounts,
+        transactions: prev.transactions.filter((t) => t.id !== id),
+      }));
+    });
+  };
+
+  const handleUpdateTransaction = (
+    id: string,
+    tx: Omit<Transaction, 'id' | 'createdAt'>
+  ) => {
+    const useCloud = isCloudEnabled && Boolean(sessionUser);
+    const userId = sessionUser?.id ?? null;
+
+    if (!useCloud || !userId) {
+      const oldTx = data.transactions.find((t) => t.id === id);
+      const updatedLocal: Transaction = {
+        ...tx,
+        id,
+        fee: tx.type === 'transfer' ? tx.fee ?? 0 : 0,
+        toAccountId: tx.type === 'transfer' ? tx.toAccountId : undefined,
+        createdAt: oldTx?.createdAt || new Date().toISOString(),
+      };
+      setData((prev) => {
+        const afterUndo = oldTx
+          ? applyTransactionToAccounts(prev.accounts, oldTx, -1)
+          : prev.accounts;
+        const afterApply = applyTransactionToAccounts(afterUndo, updatedLocal, 1);
+        return {
+          ...prev,
+          accounts: afterApply,
+          transactions: prev.transactions.map((t) => (t.id === id ? updatedLocal : t)),
+        };
+      });
+      return;
+    }
+
+    runCloudWrite(async () => {
+      const updated = await storageService.updateTransaction(id, tx, userId);
+      const freshAccounts = await storageService.fetchAccounts(userId);
+      setData((prev) => ({
+        ...prev,
+        accounts: freshAccounts,
+        transactions: prev.transactions.map((t) => (t.id === id ? updated : t)),
+      }));
     });
   };
 
@@ -463,53 +581,129 @@ export default function App() {
   const handleBatchDeleteTransactions = (ids: string[]) => {
     if (ids.length === 0) return;
     const idSet = new Set(ids);
-    const targetTxs = data.transactions.filter((t) => idSet.has(t.id));
-    const nextTransactions = data.transactions.filter((t) => !idSet.has(t.id));
-    const nextAccounts =
-      targetTxs.length > 0
-        ? applyTransactionsBatchToAccounts(data.accounts, targetTxs, -1)
-        : data.accounts;
+    const useCloud = isCloudEnabled && Boolean(sessionUser);
+    const userId = sessionUser?.id ?? null;
 
-    setData((prev) => ({
-      ...prev,
-      accounts:
-        targetTxs.length > 0
-          ? applyTransactionsBatchToAccounts(prev.accounts, targetTxs, -1)
-          : prev.accounts,
-      transactions: prev.transactions.filter((t) => !idSet.has(t.id)),
-    }));
+    if (!useCloud || !userId) {
+      const targetTxs = data.transactions.filter((t) => idSet.has(t.id));
+      setData((prev) => ({
+        ...prev,
+        accounts:
+          targetTxs.length > 0
+            ? applyTransactionsBatchToAccounts(prev.accounts, targetTxs, -1)
+            : prev.accounts,
+        transactions: prev.transactions.filter((t) => !idSet.has(t.id)),
+      }));
+      return;
+    }
 
     runCloudWrite(async () => {
-      await storageService.deleteTransactionsBatch(
-        ids,
-        sessionUser?.id ?? null
-      );
-      if (sessionUser && targetTxs.length > 0) {
-        await storageService.syncAccountBalances(
-          nextAccounts,
-          sessionUser.id
-        );
-      }
+      await storageService.deleteTransactionsBatch(ids, userId);
+      const freshAccounts = await storageService.fetchAccounts(userId);
+      setData((prev) => ({
+        ...prev,
+        accounts: freshAccounts,
+        transactions: prev.transactions.filter((t) => !idSet.has(t.id)),
+      }));
     });
   };
 
   // --- Stock Handlers ---
   const handleAddStockTrade = (
-    trade: Omit<StockTrade, 'id' | 'createdAt'>
+    trade: Omit<StockTrade, 'id' | 'createdAt'>,
+    linkedAccountId?: string
   ) => {
     runCloudWrite(async () => {
-      const saved = await storageService.createStockTrade(
-        trade,
-        sessionUser?.id ?? null
+      const useCloud = isCloudEnabled && Boolean(sessionUser);
+      const userId = sessionUser?.id ?? null;
+      const saved = await storageService.createStockTrade(trade, userId);
+
+      const linkedPayload = linkedAccountId
+        ? createLinkedStockTransactionPayload(saved, linkedAccountId)
+        : null;
+      const savedLinkedTx = linkedPayload
+        ? await storageService.createTransaction(linkedPayload, userId)
+        : null;
+
+      if (useCloud && userId && savedLinkedTx) {
+        const freshAccounts = await storageService.fetchAccounts(userId);
+        setData((prev) => ({
+          ...prev,
+          accounts: freshAccounts,
+          transactions: [savedLinkedTx, ...prev.transactions],
+          stockTrades: [saved, ...prev.stockTrades],
+          stockPrices: {
+            ...prev.stockPrices,
+            [saved.symbol]:
+              saved.side === 'dividend'
+                ? prev.stockPrices[saved.symbol]
+                : prev.stockPrices[saved.symbol] ?? saved.price,
+          },
+        }));
+      } else {
+        setData((prev) => ({
+          ...prev,
+          accounts: savedLinkedTx
+            ? applyTransactionToAccounts(prev.accounts, savedLinkedTx, 1)
+            : prev.accounts,
+          transactions: savedLinkedTx
+            ? [savedLinkedTx, ...prev.transactions]
+            : prev.transactions,
+          stockTrades: [saved, ...prev.stockTrades],
+          stockPrices: {
+            ...prev.stockPrices,
+            [saved.symbol]:
+              saved.side === 'dividend'
+                ? prev.stockPrices[saved.symbol]
+                : prev.stockPrices[saved.symbol] ?? saved.price,
+          },
+        }));
+      }
+    });
+  };
+
+  const handleUpdateStockTrade = (
+    id: string,
+    trade: Omit<StockTrade, 'id' | 'createdAt'>,
+    linkedAccountId?: string
+  ) => {
+    runCloudWrite(async () => {
+      const useCloud = isCloudEnabled && Boolean(sessionUser);
+      const userId = sessionUser?.id ?? null;
+      const existing = data.stockTrades.find((t) => t.id === id);
+      const updated = await storageService.updateStockTrade(
+        id,
+        { ...trade, createdAt: existing?.createdAt },
+        userId
       );
-      setData((prev) => ({
-        ...prev,
-        stockTrades: [saved, ...prev.stockTrades],
-        stockPrices: {
-          ...prev.stockPrices,
-          [saved.symbol]: prev.stockPrices[saved.symbol] ?? saved.price,
-        },
-      }));
+
+      const linkedPayload = linkedAccountId
+        ? createLinkedStockTransactionPayload(updated, linkedAccountId)
+        : null;
+      const savedLinkedTx = linkedPayload
+        ? await storageService.createTransaction(linkedPayload, userId)
+        : null;
+
+      if (useCloud && userId && savedLinkedTx) {
+        const freshAccounts = await storageService.fetchAccounts(userId);
+        setData((prev) => ({
+          ...prev,
+          accounts: freshAccounts,
+          transactions: [savedLinkedTx, ...prev.transactions],
+          stockTrades: prev.stockTrades.map((t) => (t.id === id ? updated : t)),
+        }));
+      } else {
+        setData((prev) => ({
+          ...prev,
+          accounts: savedLinkedTx
+            ? applyTransactionToAccounts(prev.accounts, savedLinkedTx, 1)
+            : prev.accounts,
+          transactions: savedLinkedTx
+            ? [savedLinkedTx, ...prev.transactions]
+            : prev.transactions,
+          stockTrades: prev.stockTrades.map((t) => (t.id === id ? updated : t)),
+        }));
+      }
     });
   };
 
@@ -566,14 +760,21 @@ export default function App() {
     );
   }
 
-  if (isCloudEnabled && !sessionUser) {
+  const handleEnterLocalDemo = () => {
+    setData(loadLocalData());
+    setLocalDemoMode(true);
+    setShowAuthModal(false);
+    setLoadingCloudData(false);
+    setSyncError(null);
+    setSyncState('local');
+  };
+
+  if (isCloudEnabled && !sessionUser && !localDemoMode) {
     return (
       <AuthGate
         isCloudConfigured={true}
-        onEnterLocalDemo={() => {
-          setData(createSeedData());
-        }}
-        onAuthSuccess={() => {}}
+        onEnterLocalDemo={handleEnterLocalDemo}
+        onAuthSuccess={() => setLocalDemoMode(false)}
       />
     );
   }
@@ -582,8 +783,11 @@ export default function App() {
     return (
       <AuthGate
         isCloudConfigured={isCloudEnabled}
-        onEnterLocalDemo={() => setShowAuthModal(false)}
-        onAuthSuccess={() => setShowAuthModal(false)}
+        onEnterLocalDemo={handleEnterLocalDemo}
+        onAuthSuccess={() => {
+          setShowAuthModal(false);
+          setLocalDemoMode(false);
+        }}
       />
     );
   }
@@ -598,14 +802,19 @@ export default function App() {
 
       <main className="flex-1 flex flex-col min-w-0 min-h-screen lg:min-h-0 lg:h-screen lg:overflow-hidden">
         <CloudUtilityBar
+          data={data}
           syncState={syncState}
           userEmail={sessionUser?.email}
           isCloudEnabled={isCloudEnabled}
           isEmptyCloudAccount={isEmptyCloudAccount}
           onSeedCloudDemo={handleSeedCloudDemo}
-          onSignOut={() => storageService.signOut()}
+          onImportJsonBackup={handleImportJsonBackup}
+          onSignOut={() => {
+            setLocalDemoMode(false);
+            storageService.signOut();
+          }}
           onOpenAuthScreen={
-            !isCloudEnabled ? () => setShowAuthModal(true) : undefined
+            !sessionUser ? () => setShowAuthModal(true) : undefined
           }
         />
 
@@ -646,6 +855,7 @@ export default function App() {
                 onSaveAccount={handleSaveAccount}
                 onDeleteAccount={handleDeleteAccount}
                 onAddTransaction={handleAddTransaction}
+                onUpdateTransaction={handleUpdateTransaction}
                 onBatchAddTransactions={handleBatchAddTransactions}
                 onBatchUpdateCategory={handleBatchUpdateTransactionsCategory}
                 onBatchDeleteTransactions={handleBatchDeleteTransactions}
@@ -657,7 +867,9 @@ export default function App() {
               <StocksView
                 trades={data.stockTrades}
                 stockPrices={data.stockPrices}
+                accounts={data.accounts}
                 onAddTrade={handleAddStockTrade}
+                onUpdateTrade={handleUpdateStockTrade}
                 onDeleteTrade={handleDeleteStockTrade}
                 onUpdatePrice={handleUpdateStockPrice}
               />

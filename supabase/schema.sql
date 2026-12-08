@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS public.stocks (
   user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
   symbol TEXT NOT NULL,
   name TEXT NOT NULL,
-  side TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+  side TEXT NOT NULL CHECK (side IN ('buy', 'sell', 'dividend')),
   date DATE NOT NULL,
   shares NUMERIC NOT NULL CHECK (shares > 0),
   price NUMERIC NOT NULL CHECK (price > 0),
@@ -104,6 +104,13 @@ CREATE TABLE IF NOT EXISTS public.reflections (
   tomorrow_mit TEXT NOT NULL DEFAULT '',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (user_id, date)
+);
+
+-- 1.8 Apple 日曆私有訂閱金鑰 (calendar_feeds)
+CREATE TABLE IF NOT EXISTS public.calendar_feeds (
+  user_id UUID PRIMARY KEY DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
+  token TEXT NOT NULL UNIQUE DEFAULT encode(gen_random_bytes(24), 'hex'),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 -- ============================================================================
@@ -198,6 +205,25 @@ ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS tax NUMERIC NOT NULL DEFAULT 
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS note TEXT DEFAULT '';
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
+-- 升級 stocks.side CHECK 約束以支援現金股利 ('dividend')
+DO $$
+DECLARE
+  r RECORD;
+BEGIN
+  FOR r IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'public.stocks'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ILIKE '%side%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.stocks DROP CONSTRAINT %I', r.conname);
+  END LOOP;
+
+  ALTER TABLE public.stocks
+    ADD CONSTRAINT stocks_side_check CHECK (side IN ('buy', 'sell', 'dividend'));
+END $$;
+
 -- stock_prices 補齊欄位
 ALTER TABLE public.stock_prices ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
 ALTER TABLE public.stock_prices ADD COLUMN IF NOT EXISTS symbol TEXT;
@@ -214,6 +240,11 @@ ALTER TABLE public.reflections ADD COLUMN IF NOT EXISTS time_review TEXT NOT NUL
 ALTER TABLE public.reflections ADD COLUMN IF NOT EXISTS tomorrow_mit TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.reflections ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
+-- calendar_feeds 補齊欄位
+ALTER TABLE public.calendar_feeds ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
+ALTER TABLE public.calendar_feeds ADD COLUMN IF NOT EXISTS token TEXT NOT NULL DEFAULT encode(gen_random_bytes(24), 'hex');
+ALTER TABLE public.calendar_feeds ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
 -- ============================================================================
 -- 3. 建立常用查詢索引
 -- ============================================================================
@@ -223,6 +254,7 @@ CREATE INDEX IF NOT EXISTS idx_schedules_user_date ON public.schedules (user_id,
 CREATE INDEX IF NOT EXISTS idx_inbox_tasks_user ON public.inbox_tasks (user_id, completed);
 CREATE INDEX IF NOT EXISTS idx_stocks_user_date ON public.stocks (user_id, date DESC);
 CREATE INDEX IF NOT EXISTS idx_reflections_user_date ON public.reflections (user_id, date DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_feeds_token ON public.calendar_feeds (token);
 
 -- ============================================================================
 -- 4. GRANT 權限設定（避免登入後發生 403 permission denied for table）
@@ -236,7 +268,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.inbox_tasks,
   public.stocks,
   public.stock_prices,
-  public.reflections
+  public.reflections,
+  public.calendar_feeds
 TO authenticated;
 
 GRANT ALL ON TABLE
@@ -246,7 +279,8 @@ GRANT ALL ON TABLE
   public.inbox_tasks,
   public.stocks,
   public.stock_prices,
-  public.reflections
+  public.reflections,
+  public.calendar_feeds
 TO service_role;
 
 -- ============================================================================
@@ -259,6 +293,7 @@ ALTER TABLE public.inbox_tasks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stocks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stock_prices ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.reflections ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.calendar_feeds ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "accounts_owner_all" ON public.accounts;
 CREATE POLICY "accounts_owner_all" ON public.accounts
@@ -301,3 +336,104 @@ CREATE POLICY "reflections_owner_all" ON public.reflections
   FOR ALL TO authenticated
   USING (auth.uid() = user_id)
   WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "calendar_feeds_owner_all" ON public.calendar_feeds;
+DROP POLICY IF EXISTS "calendar_feeds_select_own" ON public.calendar_feeds;
+DROP POLICY IF EXISTS "calendar_feeds_insert_own" ON public.calendar_feeds;
+DROP POLICY IF EXISTS "calendar_feeds_update_own" ON public.calendar_feeds;
+DROP POLICY IF EXISTS "calendar_feeds_delete_own" ON public.calendar_feeds;
+
+CREATE POLICY "calendar_feeds_select_own" ON public.calendar_feeds
+  FOR SELECT TO authenticated
+  USING (auth.uid() = user_id);
+
+CREATE POLICY "calendar_feeds_insert_own" ON public.calendar_feeds
+  FOR INSERT TO authenticated
+  WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "calendar_feeds_update_own" ON public.calendar_feeds
+  FOR UPDATE TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "calendar_feeds_delete_own" ON public.calendar_feeds
+  FOR DELETE TO authenticated
+  USING (auth.uid() = user_id);
+
+-- ============================================================================
+-- 6. 交易變動自動原子同步帳戶餘額 Trigger (SECURITY INVOKER)
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.sync_account_balance_from_transaction()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  -- UPDATE 時若影響餘額的欄位皆未變更（例如僅修改分類），直接跳過更新
+  IF TG_OP = 'UPDATE'
+     AND OLD.type IS NOT DISTINCT FROM NEW.type
+     AND OLD.amount IS NOT DISTINCT FROM NEW.amount
+     AND OLD.fee IS NOT DISTINCT FROM NEW.fee
+     AND OLD.account_id IS NOT DISTINCT FROM NEW.account_id
+     AND OLD.to_account_id IS NOT DISTINCT FROM NEW.to_account_id
+     AND OLD.user_id IS NOT DISTINCT FROM NEW.user_id THEN
+    RETURN NEW;
+  END IF;
+
+  -- DELETE 或 UPDATE：先反向撤銷舊交易對帳戶餘額的影響（嚴格限定同一 user_id）
+  IF TG_OP = 'DELETE' OR TG_OP = 'UPDATE' THEN
+    IF OLD.type = 'income' THEN
+      UPDATE public.accounts
+      SET balance = COALESCE(balance, 0) - COALESCE(OLD.amount, 0)
+      WHERE id = OLD.account_id AND user_id = OLD.user_id;
+    ELSIF OLD.type = 'expense' THEN
+      UPDATE public.accounts
+      SET balance = COALESCE(balance, 0) + COALESCE(OLD.amount, 0)
+      WHERE id = OLD.account_id AND user_id = OLD.user_id;
+    ELSIF OLD.type = 'transfer' THEN
+      UPDATE public.accounts
+      SET balance = COALESCE(balance, 0) + (COALESCE(OLD.amount, 0) + COALESCE(OLD.fee, 0))
+      WHERE id = OLD.account_id AND user_id = OLD.user_id;
+
+      IF OLD.to_account_id IS NOT NULL THEN
+        UPDATE public.accounts
+        SET balance = COALESCE(balance, 0) - COALESCE(OLD.amount, 0)
+        WHERE id = OLD.to_account_id AND user_id = OLD.user_id;
+      END IF;
+    END IF;
+  END IF;
+
+  -- INSERT 或 UPDATE：再套用新交易對帳戶餘額的影響（嚴格限定同一 user_id）
+  IF TG_OP = 'INSERT' OR TG_OP = 'UPDATE' THEN
+    IF NEW.type = 'income' THEN
+      UPDATE public.accounts
+      SET balance = COALESCE(balance, 0) + COALESCE(NEW.amount, 0)
+      WHERE id = NEW.account_id AND user_id = NEW.user_id;
+    ELSIF NEW.type = 'expense' THEN
+      UPDATE public.accounts
+      SET balance = COALESCE(balance, 0) - COALESCE(NEW.amount, 0)
+      WHERE id = NEW.account_id AND user_id = NEW.user_id;
+    ELSIF NEW.type = 'transfer' THEN
+      UPDATE public.accounts
+      SET balance = COALESCE(balance, 0) - (COALESCE(NEW.amount, 0) + COALESCE(NEW.fee, 0))
+      WHERE id = NEW.account_id AND user_id = NEW.user_id;
+
+      IF NEW.to_account_id IS NOT NULL THEN
+        UPDATE public.accounts
+        SET balance = COALESCE(balance, 0) + COALESCE(NEW.amount, 0)
+        WHERE id = NEW.to_account_id AND user_id = NEW.user_id;
+      END IF;
+    END IF;
+  END IF;
+
+  RETURN COALESCE(NEW, OLD);
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_transactions_sync_account_balance ON public.transactions;
+CREATE TRIGGER trg_transactions_sync_account_balance
+  AFTER INSERT OR UPDATE OR DELETE ON public.transactions
+  FOR EACH ROW
+  EXECUTE FUNCTION public.sync_account_balance_from_transaction();
+

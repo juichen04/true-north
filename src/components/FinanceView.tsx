@@ -46,6 +46,7 @@ const EXPENSE_CATEGORIES = [
   '購物',
   '居住',
   '娛樂',
+  '投資交易',
   '投資手續費',
   '軟體訂閱',
   '醫療健康',
@@ -56,6 +57,7 @@ const INCOME_CATEGORIES = [
   '薪資收入',
   '獎金紅利',
   '股息配息',
+  '投資交易',
   '接案收入',
   '退款回饋',
   '其他收入',
@@ -67,6 +69,10 @@ interface FinanceViewProps {
   onSaveAccount: (account: Omit<Account, 'id'> & { id?: string }) => void;
   onDeleteAccount: (id: string) => void;
   onAddTransaction: (tx: Omit<Transaction, 'id' | 'createdAt'>) => void;
+  onUpdateTransaction: (
+    id: string,
+    tx: Omit<Transaction, 'id' | 'createdAt'>
+  ) => void;
   onBatchAddTransactions: (
     txList: Array<Omit<Transaction, 'id' | 'createdAt'>>
   ) => Promise<void>;
@@ -81,6 +87,7 @@ export function FinanceView({
   onSaveAccount,
   onDeleteAccount,
   onAddTransaction,
+  onUpdateTransaction,
   onBatchAddTransactions,
   onBatchUpdateCategory,
   onBatchDeleteTransactions,
@@ -124,6 +131,7 @@ export function FinanceView({
 
   // Transaction Modal
   const [txModalOpen, setTxModalOpen] = useState(false);
+  const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [txType, setTxType] = useState<TransactionType>('expense');
   const [txDate, setTxDate] = useState(today);
   const [txAmount, setTxAmount] = useState('');
@@ -266,6 +274,7 @@ export function FinanceView({
   };
 
   const openNewTxModal = (presetType: TransactionType = 'expense') => {
+    setEditingTx(null);
     setTxType(presetType);
     setTxDate(today);
     setTxAmount('');
@@ -280,6 +289,25 @@ export function FinanceView({
         : EXPENSE_CATEGORIES[0]
     );
     setTxNote('');
+    setTxError('');
+    setTxModalOpen(true);
+  };
+
+  const openEditTxModal = (tx: Transaction) => {
+    setEditingTx(tx);
+    setTxType(tx.type);
+    setTxDate(tx.date);
+    setTxAmount(String(tx.amount));
+    setTxFee(String(tx.fee ?? 0));
+    setTxAccountId(tx.accountId || accounts[0]?.id || '');
+    setTxToAccountId(
+      tx.toAccountId ??
+        accounts.find((a) => a.id !== tx.accountId)?.id ??
+        accounts[0]?.id ??
+        ''
+    );
+    setTxCategory(tx.category);
+    setTxNote(tx.note ?? '');
     setTxError('');
     setTxModalOpen(true);
   };
@@ -315,7 +343,7 @@ export function FinanceView({
       }
     }
 
-    onAddTransaction({
+    const payload: Omit<Transaction, 'id' | 'createdAt'> = {
       date: txDate,
       type: txType,
       amount,
@@ -324,7 +352,13 @@ export function FinanceView({
       toAccountId: txType === 'transfer' ? txToAccountId : undefined,
       category: txType === 'transfer' ? '帳戶互轉' : txCategory,
       note: txNote.trim(),
-    });
+    };
+
+    if (editingTx) {
+      onUpdateTransaction(editingTx.id, payload);
+    } else {
+      onAddTransaction(payload);
+    }
     setTxModalOpen(false);
   };
 
@@ -761,14 +795,24 @@ export function FinanceView({
                             : formatCurrency(tx.amount)}
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => onDeleteTransaction(tx.id)}
-                            aria-label={`刪除 ${tx.date} ${tx.category} 交易`}
-                            className="p-1.5 rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openEditTxModal(tx)}
+                              aria-label={`編輯 ${tx.date} ${tx.category} 交易`}
+                              className="p-1.5 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                            >
+                              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteTransaction(tx.id)}
+                              aria-label={`刪除 ${tx.date} ${tx.category} 交易`}
+                              className="p-1.5 rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -934,7 +978,7 @@ export function FinanceView({
         </div>
       )}
 
-      {/* Transaction Add Modal */}
+      {/* Transaction Add/Edit Modal */}
       {txModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
@@ -948,7 +992,7 @@ export function FinanceView({
                 id="tx-modal-title"
                 className="text-base font-semibold text-slate-900"
               >
-                新增交易 / 帳戶互轉
+                {editingTx ? '編輯交易紀錄' : '新增交易 / 帳戶互轉'}
               </h2>
               <button
                 type="button"
@@ -1116,14 +1160,19 @@ export function FinanceView({
                       onChange={(e) => setTxCategory(e.target.value)}
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                     >
-                      {(txType === 'income'
-                        ? INCOME_CATEGORIES
-                        : EXPENSE_CATEGORIES
-                      ).map((c) => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
+                      {(() => {
+                        const baseList =
+                          txType === 'income' ? INCOME_CATEGORIES : EXPENSE_CATEGORIES;
+                        const options =
+                          txCategory && !baseList.includes(txCategory)
+                            ? [txCategory, ...baseList]
+                            : baseList;
+                        return options.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ));
+                      })()}
                     </select>
                   </div>
                 </div>
@@ -1164,7 +1213,7 @@ export function FinanceView({
                   type="submit"
                   className="px-4 py-2 rounded-lg bg-slate-900 text-xs font-medium text-white"
                 >
-                  確認入帳
+                  {editingTx ? '儲存變更' : '確認入帳'}
                 </button>
               </div>
             </form>

@@ -1,5 +1,15 @@
-import { Check, Copy, Download, ExternalLink, Smartphone, X } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  RefreshCw,
+  Smartphone,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { storageService } from '../services/storageService';
 import type { TimeBlock } from '../types/lifeos';
 import { generateIcsCalendar, type IcsFilterMode } from '../utils/icsGenerator';
 
@@ -19,6 +29,44 @@ export function AppleCalendarModal({
   const [filterMode, setFilterMode] = useState<IcsFilterMode>('all');
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedIcs, setCopiedIcs] = useState(false);
+  const [feedToken, setFeedToken] = useState<string | null>(null);
+  const [loadingToken, setLoadingToken] = useState(false);
+  const [tokenError, setTokenError] = useState<string | null>(null);
+  const [confirmingRegenerate, setConfirmingRegenerate] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
+
+  const cloudEnabled = storageService.isCloudEnabled();
+  const canUseCloudFeed = Boolean(cloudEnabled && userId);
+
+  const loadOrCreateFeedToken = useCallback(async () => {
+    if (!canUseCloudFeed || !userId) {
+      setFeedToken(null);
+      setTokenError(null);
+      setLoadingToken(false);
+      return;
+    }
+    setLoadingToken(true);
+    setTokenError(null);
+    try {
+      const token = await storageService.getOrCreateCalendarFeedToken(userId);
+      setFeedToken(token);
+    } catch {
+      setFeedToken(null);
+      setTokenError('無法載入專屬訂閱金鑰，請確認已執行最新資料庫結構設定或稍後再試。');
+    } finally {
+      setLoadingToken(false);
+    }
+  }, [canUseCloudFeed, userId]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setConfirmingRegenerate(false);
+      return;
+    }
+    setCopiedUrl(false);
+    setConfirmingRegenerate(false);
+    void loadOrCreateFeedToken();
+  }, [isOpen, loadOrCreateFeedToken]);
 
   const icsContent = useMemo(
     () =>
@@ -40,15 +88,20 @@ export function AppleCalendarModal({
     typeof window !== 'undefined' && window.location.origin
       ? window.location.origin
       : 'https://your-lifeos-domain.vercel.app';
-  const uidParam = userId ? `&uid=${encodeURIComponent(userId)}` : '';
-  const httpsSubscriptionUrl = `${origin}/api/calendar.ics?filter=${filterMode}${uidParam}`;
-  const webcalSubscriptionUrl = httpsSubscriptionUrl.replace(/^https?:\/\//, 'webcal://');
+  const hasFeedUrl = Boolean(canUseCloudFeed && feedToken);
+  const httpsSubscriptionUrl = hasFeedUrl
+    ? `${origin}/api/calendar.ics?filter=${filterMode}&token=${encodeURIComponent(feedToken!)}`
+    : '';
+  const webcalSubscriptionUrl = hasFeedUrl
+    ? httpsSubscriptionUrl.replace(/^https?:\/\//, 'webcal://')
+    : '';
 
   const eventCount = timeBlocks.filter((b) =>
     filterMode === 'all' ? true : b.kind === filterMode
   ).length;
 
   const handleCopyText = async (text: string, type: 'url' | 'ics') => {
+    if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
       if (type === 'url') {
@@ -60,6 +113,22 @@ export function AppleCalendarModal({
       }
     } catch {
       // Clipboard fallback ignored cleanly
+    }
+  };
+
+  const handleRegenerateToken = async () => {
+    if (!canUseCloudFeed || !userId || regenerating) return;
+    setRegenerating(true);
+    setTokenError(null);
+    try {
+      const nextToken = await storageService.regenerateCalendarFeedToken(userId);
+      setFeedToken(nextToken);
+      setConfirmingRegenerate(false);
+      setCopiedUrl(false);
+    } catch {
+      setTokenError('重新產生訂閱連結失敗，請稍後再試。');
+    } finally {
+      setRegenerating(false);
     }
   };
 
@@ -148,49 +217,118 @@ export function AppleCalendarModal({
           <section className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3 dark:border-zinc-800 dark:bg-zinc-950">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                訂閱網址（Vercel Serverless API：/api/calendar.ics）
+                個人專屬訂閱網址（Vercel Serverless API：/api/calendar.ics）
               </h3>
-              <a
-                href={webcalSubscriptionUrl}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap"
-              >
-                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                透過 webcal:// 喚起本機日曆
-              </a>
+              {hasFeedUrl && (
+                <a
+                  href={webcalSubscriptionUrl}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                  透過 webcal:// 喚起本機日曆
+                </a>
+              )}
             </div>
 
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                readOnly
-                aria-label="Apple 日曆訂閱網址"
-                value={httpsSubscriptionUrl}
-                className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-              />
-              <button
-                type="button"
-                onClick={() => handleCopyText(httpsSubscriptionUrl, 'url')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 text-xs font-medium text-white hover:bg-slate-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200 whitespace-nowrap shrink-0"
-              >
-                {copiedUrl ? (
-                  <>
-                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                    已複製網址
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                    複製訂閱連結
-                  </>
+            {!canUseCloudFeed ? (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-200">
+                目前為本機展示模式或尚未登入雲端帳號。Apple 日曆訂閱網址需於登入後透過個人專屬金鑰驗證存取；您仍可直接使用下方「複製 .ics 內容」或「下載 .ics 檔案匯入」。
+              </div>
+            ) : loadingToken ? (
+              <div className="rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
+                正在讀取您的專屬訂閱金鑰...
+              </div>
+            ) : tokenError ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-200">
+                <span>{tokenError}</span>
+                <button
+                  type="button"
+                  onClick={() => void loadOrCreateFeedToken()}
+                  className="rounded-md bg-rose-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-rose-700 whitespace-nowrap"
+                >
+                  重新載入
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    aria-label="Apple 日曆訂閱網址"
+                    value={httpsSubscriptionUrl}
+                    className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleCopyText(httpsSubscriptionUrl, 'url')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 text-xs font-medium text-white hover:bg-slate-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200 whitespace-nowrap shrink-0"
+                  >
+                    {copiedUrl ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                        已複製網址
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        複製訂閱連結
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingRegenerate(true)}
+                    disabled={regenerating}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${regenerating ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    重新產生連結
+                  </button>
+                </div>
+
+                {confirmingRegenerate && (
+                  <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 space-y-2.5 dark:border-amber-800 dark:bg-amber-950/40">
+                    <div className="flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200">
+                      <AlertTriangle
+                        className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400"
+                        aria-hidden="true"
+                      />
+                      <p>
+                        重新產生後，<strong>舊的訂閱連結將立即失效</strong>（原本已訂閱的裝置將無法繼續同步，需改用新網址重新訂閱）。確定要更換嗎？
+                      </p>
+                    </div>
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingRegenerate(false)}
+                        disabled={regenerating}
+                        className="px-3 py-1.5 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRegenerateToken()}
+                        disabled={regenerating}
+                        className="px-3 py-1.5 rounded-md bg-amber-600 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50"
+                      >
+                        {regenerating ? '產生中...' : '確定重新產生'}
+                      </button>
+                    </div>
+                  </div>
                 )}
-              </button>
-            </div>
+              </>
+            )}
 
             <p className="text-xs text-slate-500 dark:text-zinc-400">
-              專案已內附 <span className="font-mono">api/calendar.js</span> 與{' '}
-              <span className="font-mono">vercel.json</span>，請於 Vercel 後台設定{' '}
+              此連結包含您個人的專屬訂閱 <span className="font-mono">token</span>，請勿公開分享；於 Vercel 設定{' '}
               <span className="font-mono">SUPABASE_URL</span> 與{' '}
-              <span className="font-mono">SUPABASE_SERVICE_ROLE_KEY</span> 環境變數，Apple 日曆即可自動讀取最新行程並背景更新。
+              <span className="font-mono">SUPABASE_SERVICE_ROLE_KEY</span>{' '}
+              後，Apple 日曆即可安全背景更新您的個人時間箱行程。
             </p>
           </section>
 

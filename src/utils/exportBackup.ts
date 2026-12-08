@@ -1,4 +1,17 @@
-import type { LifeOSData } from '../types/lifeos';
+import type {
+  Account,
+  AccountType,
+  DailyReflection,
+  InboxTask,
+  LifeOSData,
+  StockSide,
+  StockTrade,
+  TimeBlock,
+  TimeBlockCategory,
+  TimeBlockKind,
+  Transaction,
+  TransactionType,
+} from '../types/lifeos';
 import { slotToTime } from './timeSlots';
 
 function csvEscape(value: string | number | boolean | undefined | null): string {
@@ -31,6 +44,245 @@ export function buildJsonBackup(data: LifeOSData, exportedAt = new Date().toISOS
     null,
     2
   );
+}
+
+export interface ParsedJsonBackup {
+  version: string;
+  exportedAt?: string;
+  accounts: Account[];
+  transactions: Transaction[];
+  timeBlocks: TimeBlock[];
+  inboxTasks: InboxTask[];
+  stockTrades: StockTrade[];
+  stockPrices: Record<string, number>;
+  reflections: DailyReflection[];
+}
+
+const VALID_ACCOUNT_TYPES = new Set<AccountType>([
+  '現金',
+  '銀行活存',
+  '信用卡',
+  '投資證券',
+  '電子支付',
+]);
+const VALID_TX_TYPES = new Set<TransactionType>(['expense', 'income', 'transfer']);
+const VALID_STOCK_SIDES = new Set<StockSide>(['buy', 'sell', 'dividend']);
+const VALID_BLOCK_KINDS = new Set<TimeBlockKind>(['plan', 'log']);
+const VALID_PRIORITIES = new Set<InboxTask['priority']>(['高', '中', '低']);
+const VALID_MOODS = new Set<DailyReflection['mood']>(['極佳', '平穩', '疲憊', '焦慮']);
+const VALID_BLOCK_CATEGORIES = new Set<TimeBlockCategory>([
+  '深度工作',
+  '會議溝通',
+  '學習成長',
+  '健康運動',
+  '生活雜務',
+]);
+
+/**
+ * Parses and validates a JSON backup file produced by buildJsonBackup (or raw LifeOSData).
+ */
+export function parseJsonBackup(rawText: string): ParsedJsonBackup {
+  let root: unknown;
+  try {
+    root = JSON.parse(rawText);
+  } catch {
+    throw new Error('JSON 格式無效，請確認檔案為完整的 True North 備份檔。');
+  }
+
+  if (!root || typeof root !== 'object' || Array.isArray(root)) {
+    throw new Error('備份檔結構錯誤：根節點必須為 JSON 物件。');
+  }
+
+  const rootObj = root as Record<string, unknown>;
+  const payload =
+    rootObj.data && typeof rootObj.data === 'object' && !Array.isArray(rootObj.data)
+      ? (rootObj.data as Record<string, unknown>)
+      : rootObj;
+
+  const hasRecognizedKey = [
+    'accounts',
+    'transactions',
+    'schedules',
+    'timeBlocks',
+    'inboxTasks',
+    'stocks',
+    'stockTrades',
+    'stockPrices',
+    'reflections',
+  ].some((key) => key in payload);
+
+  if (!hasRecognizedKey) {
+    throw new Error('檔案中找不到可識別的 True North 備份資料欄位。');
+  }
+
+  const nowIso = new Date().toISOString();
+
+  const rawAccounts = Array.isArray(payload.accounts) ? payload.accounts : [];
+  const accounts: Account[] = rawAccounts
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item, idx) => {
+      const rawType = String(item.type ?? '銀行活存') as AccountType;
+      return {
+        id: String(item.id || `imp-acc-${idx}`),
+        name: String(item.name ?? '').trim() || `未命名帳戶 ${idx + 1}`,
+        type: VALID_ACCOUNT_TYPES.has(rawType) ? rawType : '銀行活存',
+        balance: Number(item.balance ?? 0) || 0,
+        currency: String(item.currency || 'TWD'),
+        note: String(item.note ?? ''),
+      };
+    });
+
+  const rawTransactions = Array.isArray(payload.transactions) ? payload.transactions : [];
+  const transactions: Transaction[] = rawTransactions
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item, idx) => {
+      const rawType = String(item.type ?? 'expense') as TransactionType;
+      const type: TransactionType = VALID_TX_TYPES.has(rawType) ? rawType : 'expense';
+      const amount = Math.abs(Number(item.amount ?? 0));
+      return {
+        id: String(item.id || `imp-tx-${idx}`),
+        date: String(item.date ?? '').slice(0, 10),
+        type,
+        amount: Number.isFinite(amount) ? amount : 0,
+        fee: Math.max(0, Number(item.fee ?? 0) || 0),
+        accountId: String(item.accountId ?? ''),
+        toAccountId: item.toAccountId ? String(item.toAccountId) : undefined,
+        category: String(item.category ?? '').trim() || '其他',
+        note: String(item.note ?? ''),
+        createdAt: String(item.createdAt || nowIso),
+      };
+    })
+    .filter((tx) => /^\d{4}-\d{2}-\d{2}$/.test(tx.date) && tx.amount > 0 && tx.accountId);
+
+  const rawSchedules = Array.isArray(payload.schedules)
+    ? payload.schedules
+    : Array.isArray(payload.timeBlocks)
+    ? payload.timeBlocks
+    : [];
+  const timeBlocks: TimeBlock[] = rawSchedules
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item, idx) => {
+      const rawKind = String(item.kind ?? 'plan') as TimeBlockKind;
+      const rawCat = String(item.category ?? '深度工作') as TimeBlockCategory;
+      const startSlot = Math.max(0, Math.min(47, Math.round(Number(item.startSlot ?? 18))));
+      const endSlot = Math.max(
+        startSlot + 1,
+        Math.min(48, Math.round(Number(item.endSlot ?? startSlot + 1)))
+      );
+      return {
+        id: String(item.id || `imp-tb-${idx}`),
+        date: String(item.date ?? '').slice(0, 10),
+        kind: VALID_BLOCK_KINDS.has(rawKind) ? rawKind : 'plan',
+        title: String(item.title ?? '').trim() || '未命名行程',
+        description: String(item.description ?? ''),
+        category: VALID_BLOCK_CATEGORIES.has(rawCat) ? rawCat : '深度工作',
+        startSlot,
+        endSlot,
+        sourceInboxId: item.sourceInboxId ? String(item.sourceInboxId) : undefined,
+        createdAt: String(item.createdAt || nowIso),
+      };
+    })
+    .filter((blk) => /^\d{4}-\d{2}-\d{2}$/.test(blk.date));
+
+  const rawInbox = Array.isArray(payload.inboxTasks) ? payload.inboxTasks : [];
+  const inboxTasks: InboxTask[] = rawInbox
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item, idx) => {
+      const rawPriority = String(item.priority ?? '中') as InboxTask['priority'];
+      const rawCat = String(item.category ?? '深度工作') as TimeBlockCategory;
+      return {
+        id: String(item.id || `imp-inbox-${idx}`),
+        title: String(item.title ?? '').trim() || '未命名任務',
+        category: VALID_BLOCK_CATEGORIES.has(rawCat) ? rawCat : '深度工作',
+        estimatedSlots: Math.max(1, Math.round(Number(item.estimatedSlots ?? 2) || 2)),
+        priority: VALID_PRIORITIES.has(rawPriority) ? rawPriority : '中',
+        scheduledDate: item.scheduledDate ? String(item.scheduledDate).slice(0, 10) : undefined,
+        completed: Boolean(item.completed),
+        createdAt: String(item.createdAt || nowIso),
+      };
+    });
+
+  const rawStocks = Array.isArray(payload.stocks)
+    ? payload.stocks
+    : Array.isArray(payload.stockTrades)
+    ? payload.stockTrades
+    : [];
+  const stockTrades: StockTrade[] = rawStocks
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item, idx) => {
+      const rawSide = String(item.side ?? 'buy') as StockSide;
+      const shares = Number(item.shares ?? 0);
+      const price = Number(item.price ?? 0);
+      return {
+        id: String(item.id || `imp-st-${idx}`),
+        symbol: String(item.symbol ?? '').trim().toUpperCase(),
+        name: String(item.name ?? '').trim() || String(item.symbol ?? '').trim().toUpperCase(),
+        date: String(item.date ?? '').slice(0, 10),
+        side: VALID_STOCK_SIDES.has(rawSide) ? rawSide : 'buy',
+        shares: Number.isFinite(shares) ? shares : 0,
+        price: Number.isFinite(price) ? price : 0,
+        fee: Math.max(0, Number(item.fee ?? 0) || 0),
+        tax: Math.max(0, Number(item.tax ?? 0) || 0),
+        note: String(item.note ?? ''),
+        createdAt: String(item.createdAt || nowIso),
+      };
+    })
+    .filter(
+      (st) =>
+        st.symbol &&
+        /^\d{4}-\d{2}-\d{2}$/.test(st.date) &&
+        st.shares > 0 &&
+        st.price > 0
+    );
+
+  const stockPrices: Record<string, number> = {};
+  if (
+    payload.stockPrices &&
+    typeof payload.stockPrices === 'object' &&
+    !Array.isArray(payload.stockPrices)
+  ) {
+    for (const [sym, val] of Object.entries(payload.stockPrices as Record<string, unknown>)) {
+      const num = Number(val);
+      const cleanSym = sym.trim().toUpperCase();
+      if (cleanSym && Number.isFinite(num) && num >= 0) {
+        stockPrices[cleanSym] = num;
+      }
+    }
+  }
+
+  const rawReflectionsList = Array.isArray(payload.reflections)
+    ? payload.reflections
+    : payload.reflections && typeof payload.reflections === 'object'
+    ? Object.values(payload.reflections as Record<string, unknown>)
+    : [];
+  const reflections: DailyReflection[] = rawReflectionsList
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => {
+      const rawMood = String(item.mood ?? '平穩') as DailyReflection['mood'];
+      const focusScore = Math.max(1, Math.min(5, Math.round(Number(item.focusScore ?? 4) || 4)));
+      return {
+        date: String(item.date ?? '').slice(0, 10),
+        mood: VALID_MOODS.has(rawMood) ? rawMood : '平穩',
+        focusScore,
+        highlights: String(item.highlights ?? ''),
+        timeReview: String(item.timeReview ?? ''),
+        tomorrowMit: String(item.tomorrowMit ?? ''),
+        updatedAt: String(item.updatedAt || nowIso),
+      };
+    })
+    .filter((ref) => /^\d{4}-\d{2}-\d{2}$/.test(ref.date));
+
+  return {
+    version: String(rootObj.version || '1.0'),
+    exportedAt: typeof rootObj.exportedAt === 'string' ? rootObj.exportedAt : undefined,
+    accounts,
+    transactions,
+    timeBlocks,
+    inboxTasks,
+    stockTrades,
+    stockPrices,
+    reflections,
+  };
 }
 
 /**
@@ -98,7 +350,7 @@ export function buildCsvBackup(data: LifeOSData): string {
     lines.push(
       [
         st.date,
-        st.side === 'buy' ? '買入' : '賣出',
+        st.side === 'buy' ? '買入' : st.side === 'sell' ? '賣出' : '現金股利',
         st.symbol,
         st.name,
         st.shares,
@@ -145,3 +397,4 @@ export function triggerDownloadFile(filename: string, content: string, mimeType:
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 }
+

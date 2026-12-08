@@ -3,11 +3,12 @@
  * ------------------------------------------------------------------------
  * 部署至 Vercel 後，使用 Server-side 環境變數：
  *   - SUPABASE_URL
- *   - SUPABASE_SERVICE_ROLE_KEY (略過 RLS 限制，僅於後端 Serverless 讀取)
- *   - CALENDAR_FEED_TOKEN (選填：若設定則須於網址加上 ?token=... 才允許讀取)
+ *   - SUPABASE_SERVICE_ROLE_KEY (略過 RLS 限制，僅於後端 Serverless 驗證 token 並讀取該使用者行程)
  *
- * 直接從 Supabase `schedules` 資料表讀取行程，
- * 並回傳 Content-Type: text/calendar; charset=utf-8 的標準 RFC 5545 (.ics) 純文字內容。
+ * 必須攜帶 ?token=<user_feed_token>：
+ *   1. 由 `calendar_feeds` 查詢對應的 `user_id`
+ *   2. 嚴格僅查詢該 `user_id` 的 `schedules` 資料表
+ *   3. 回傳 Content-Type: text/calendar; charset=utf-8 的標準 RFC 5545 (.ics)
  */
 
 /**
@@ -240,115 +241,119 @@ export function buildIcsFromSchedules(schedules, options = {}) {
 }
 
 /**
- * Vercel Serverless Function Handler (GET /api/calendar 或 /api/calendar.ics)
- * @param {any} req
- * @param {any} res
+ * 建立使用 Service Role Key 的 Supabase Admin Client（僅限 Serverless 使用）
+ * @param {string} url
+ * @param {string} serviceRoleKey
  */
-export default async function handler(req, res) {
-  if (req.method !== 'GET') {
-    res.setHeader('Allow', 'GET');
-    return res.status(405).json({ error: 'Method Not Allowed' });
-  }
+async function defaultCreateSupabaseClient(url, serviceRoleKey) {
+  const { createClient } = await import('@supabase/supabase-js');
+  return createClient(url, serviceRoleKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+  });
+}
 
-  // 若有設定 CALENDAR_FEED_TOKEN，則須附帶 ?token= 驗證，提升私有訂閱網址安全性
-  const requiredToken = process.env.CALENDAR_FEED_TOKEN;
-  if (requiredToken && req.query?.token !== requiredToken) {
-    return res.status(401).send('Unauthorized calendar feed token');
-  }
+/**
+ * 建立 /api/calendar.js Handler（支援測試時注入 mock Supabase client）
+ * @param {{ createSupabaseClient?: (url: string, key: string) => Promise<any> | any }} [deps]
+ */
+export function createCalendarHandler(deps = {}) {
+  const getSupabaseClient =
+    deps.createSupabaseClient || defaultCreateSupabaseClient;
 
-  const rawFilter = String(req.query?.filter || 'all').toLowerCase();
-  const filter =
-    rawFilter === 'plan' || rawFilter === 'log' ? rawFilter : 'all';
-  const userId = req.query?.uid ? String(req.query.uid) : null;
+  /**
+   * Vercel Serverless Function Handler (GET /api/calendar 或 /api/calendar.ics)
+   * @param {any} req
+   * @param {any} res
+   */
+  return async function handler(req, res) {
+    if (req.method !== 'GET') {
+      res.setHeader('Allow', 'GET');
+      return res.status(405).json({ error: 'Method Not Allowed' });
+    }
 
-  /** @type {Array<Record<string, any>>} */
-  let schedules = [];
+    const supabaseUrl =
+      typeof process.env.SUPABASE_URL === 'string'
+        ? process.env.SUPABASE_URL.trim()
+        : '';
+    const serviceRoleKey =
+      typeof process.env.SUPABASE_SERVICE_ROLE_KEY === 'string'
+        ? process.env.SUPABASE_SERVICE_ROLE_KEY.trim()
+        : '';
 
-  if (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY) {
+    if (!supabaseUrl || !serviceRoleKey) {
+      return res.status(503).send('Service Unavailable');
+    }
+
+    const rawToken = Array.isArray(req.query?.token)
+      ? req.query.token[0]
+      : req.query?.token;
+    const token = typeof rawToken === 'string' ? rawToken.trim() : '';
+    if (!token || token.length > 256) {
+      return res.status(401).send('Unauthorized calendar feed token');
+    }
+
+    const rawFilterParam = Array.isArray(req.query?.filter)
+      ? req.query.filter[0]
+      : req.query?.filter;
+    const rawFilter = String(rawFilterParam || 'all').toLowerCase();
+    const filter =
+      rawFilter === 'plan' || rawFilter === 'log' ? rawFilter : 'all';
+
     try {
-      const { createClient } = await import('@supabase/supabase-js');
-      // 使用 SERVICE_ROLE_KEY 並停用前端 Session 持久化，確保在 Serverless 環境略過 RLS 讀取
-      const supabase = createClient(
-        process.env.SUPABASE_URL,
-        process.env.SUPABASE_SERVICE_ROLE_KEY,
-        {
-          auth: {
-            persistSession: false,
-            autoRefreshToken: false,
-            detectSessionInUrl: false,
-          },
-        }
-      );
+      const supabase = await getSupabaseClient(supabaseUrl, serviceRoleKey);
+
+      const { data: feed, error: feedError } = await supabase
+        .from('calendar_feeds')
+        .select('user_id')
+        .eq('token', token)
+        .maybeSingle();
+
+      if (feedError) {
+        return res.status(500).send('Internal Server Error');
+      }
+
+      if (!feed || !feed.user_id) {
+        return res.status(401).send('Unauthorized calendar feed token');
+      }
 
       let query = supabase
         .from('schedules')
         .select(
           'id, user_id, date, title, description, category, start_slot, end_slot, start_time, end_time, status'
         )
+        .eq('user_id', feed.user_id)
         .order('date', { ascending: true })
         .order('start_slot', { ascending: true });
 
-      if (userId) {
-        query = query.eq('user_id', userId);
-      }
       if (filter === 'plan' || filter === 'log') {
         query = query.eq('status', filter);
       }
 
-      const { data, error } = await query;
-      if (error) {
-        return res.status(500).send(`Supabase query error: ${error.message}`);
+      const { data, error: schedulesError } = await query;
+      if (schedulesError) {
+        return res.status(500).send('Internal Server Error');
       }
-      schedules = data ?? [];
-    } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Failed to connect to Supabase';
-      return res.status(500).send(message);
+
+      const payload = buildIcsFromSchedules(data ?? [], { filter });
+
+      res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        'inline; filename="lifeos-calendar.ics"'
+      );
+      res.setHeader(
+        'Cache-Control',
+        'no-store, no-cache, max-age=0, must-revalidate'
+      );
+      return res.status(200).send(payload);
+    } catch {
+      return res.status(500).send('Internal Server Error');
     }
-  } else {
-    // 本機開發或尚未填入環境變數時的測試展示範例資料
-    const today = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Taipei',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date());
-
-    schedules = [
-      {
-        id: 'demo-plan-1',
-        date: today,
-        status: 'plan',
-        title: '核心系統架構設計與開發',
-        description: '由 LifeOS 時間箱同步至 Apple 日曆',
-        category: '深度工作',
-        start_slot: 18,
-        end_slot: 21,
-        start_time: '09:00',
-        end_time: '10:30',
-      },
-      {
-        id: 'demo-log-1',
-        date: today,
-        status: 'log',
-        title: '晨間咖啡與今日任務盤點',
-        description: '已完成時間紀錄',
-        category: '學習成長',
-        start_slot: 16,
-        end_slot: 17,
-        start_time: '08:00',
-        end_time: '08:30',
-      },
-    ].filter((b) => (filter === 'all' ? true : b.status === filter));
-  }
-
-  const payload = buildIcsFromSchedules(schedules, { filter });
-
-  res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
-  res.setHeader(
-    'Content-Disposition',
-    'inline; filename="lifeos-calendar.ics"'
-  );
-  res.setHeader('Cache-Control', 'no-cache, max-age=0, must-revalidate');
-  return res.status(200).send(payload);
+  };
 }
+
+export default createCalendarHandler();

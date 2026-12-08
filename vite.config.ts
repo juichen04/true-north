@@ -34,12 +34,11 @@ export default defineConfig(() => {
             try {
               const url = new URL(req.url || '/', 'http://localhost:3000');
               const filter = url.searchParams.get('filter') || 'all';
-              const uid = url.searchParams.get('uid') || undefined;
               const token = url.searchParams.get('token') || undefined;
               const {default: handler} = await import('./api/calendar.js');
               const fakeReq = {
                 method: req.method || 'GET',
-                query: {filter, uid, token},
+                query: {filter, token},
               };
               const fakeRes = {
                 setHeader(k: string, v: string) {

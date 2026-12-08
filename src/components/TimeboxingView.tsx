@@ -762,8 +762,8 @@ export function TimeboxingView({
       </header>
 
       {/* Daily Plan vs Log Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 border-b border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
-        <div className="px-6 py-3 border-r border-b lg:border-b-0 border-slate-200 dark:border-zinc-800">
+      <div className="grid grid-cols-2 border-b border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
+        <div className="px-6 py-3 border-r border-slate-200 dark:border-zinc-800">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             今日計畫時數（Plan）
           </div>
@@ -771,31 +771,12 @@ export function TimeboxingView({
             {dayStats.planHours.toFixed(1)} 小時
           </div>
         </div>
-        <div className="px-6 py-3 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-zinc-800">
+        <div className="px-6 py-3">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             今日實際紀錄（Log）
           </div>
           <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
             {dayStats.logHours.toFixed(1)} 小時
-          </div>
-        </div>
-        <div className="px-6 py-3 border-r border-slate-200 dark:border-zinc-800">
-          <div className="text-xs text-slate-500 dark:text-zinc-400">
-            計畫與實際落差
-          </div>
-          <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-slate-900 dark:text-zinc-100">
-            {dayStats.diffHours > 0
-              ? `+${dayStats.diffHours.toFixed(1)}`
-              : dayStats.diffHours.toFixed(1)}{' '}
-            小時
-          </div>
-        </div>
-        <div className="px-6 py-3">
-          <div className="text-xs text-slate-500 dark:text-zinc-400">
-            時間執行達成率
-          </div>
-          <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-slate-900 dark:text-zinc-100">
-            {dayStats.executionRate}%
           </div>
         </div>
       </div>
