@@ -12,6 +12,7 @@ import type { Transaction } from '../types/lifeos';
 import {
   formatCurrency,
   formatMonthLabel,
+  isBalanceSystemCategory,
   type ExpenseCategorySlice,
 } from '../utils/financeMath';
 
@@ -64,6 +65,7 @@ export function ExpenseDonutCard({
       .filter((tx) => {
         if (tx.type !== 'expense') return false;
         if (!tx.date.startsWith(monthFilter)) return false;
+        if (isBalanceSystemCategory(tx.category)) return false;
         const cat = (tx.category || '').trim() || '其他';
         return cat === detailCategory;
       })
@@ -162,7 +164,7 @@ export function ExpenseDonutCard({
             當月支出分類分析
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            {formatMonthLabel(monthFilter)} · 僅統計支出項目（已排除帳戶互轉與收入）· 點擊分類可檢視明細與備註
+            {formatMonthLabel(monthFilter)} · 僅統計支出項目（已排除帳戶互轉、收入與餘額調整）· 點擊分類可檢視明細與備註
           </p>
         </div>
 

@@ -1,5 +1,7 @@
 import type {
   Account,
+  CategoryKind,
+  FinanceCategory,
   StockHolding,
   StockTrade,
   Transaction,
@@ -8,6 +10,38 @@ import type {
 export const MIN_FINANCE_MONTH = '2025-06';
 export const BALANCE_ADJUSTMENT_CATEGORY = '餘額校正';
 export const INITIAL_BALANCE_CATEGORY = '初始餘額';
+export const STOCK_TRADE_CATEGORY = '投資交易';
+
+export const RESERVED_CATEGORIES = [
+  INITIAL_BALANCE_CATEGORY,
+  BALANCE_ADJUSTMENT_CATEGORY,
+  STOCK_TRADE_CATEGORY,
+] as const;
+
+export const DEFAULT_EXPENSE_CATEGORY_NAMES = [
+  '吃',
+  '喝',
+  '交通',
+  '購物',
+  '居住',
+  '娛樂',
+  '投資手續費',
+  '軟體訂閱',
+  '醫療健康',
+  '其他',
+] as const;
+
+export const DEFAULT_INCOME_CATEGORY_NAMES = [
+  '薪資收入',
+  '獎金紅利',
+  '股息配息',
+  '接案收入',
+  '退款回饋',
+  '其他收入',
+] as const;
+
+export const PROTECTED_FALLBACK_EXPENSE = '其他';
+export const PROTECTED_FALLBACK_INCOME = '其他收入';
 
 export const EXPENSE_CHART_COLORS = [
   '#2563EB', // Blue
@@ -26,6 +60,295 @@ export interface ExpenseCategorySlice {
   percentage: number;
   count: number;
   color: string;
+}
+
+export function getCategoryChartColor(categoryName: string): string {
+  const normalized = (categoryName || '').trim() || PROTECTED_FALLBACK_EXPENSE;
+  let hash = 2166136261;
+  for (let i = 0; i < normalized.length; i += 1) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const index = (hash >>> 0) % EXPENSE_CHART_COLORS.length;
+  return EXPENSE_CHART_COLORS[index];
+}
+
+export function getFallbackCategoryName(kind: CategoryKind): string {
+  return kind === 'income' ? PROTECTED_FALLBACK_INCOME : PROTECTED_FALLBACK_EXPENSE;
+}
+
+export function isReservedCategory(name: string): boolean {
+  const trimmed = name.trim();
+  return (RESERVED_CATEGORIES as readonly string[]).includes(trimmed);
+}
+
+export function isProtectedFallbackCategory(kind: CategoryKind, name: string): boolean {
+  const trimmed = name.trim();
+  return trimmed === getFallbackCategoryName(kind);
+}
+
+export function createDefaultCategories(
+  makeId: (kind: CategoryKind, index: number) => string = (kind, idx) =>
+    `cat-${kind}-${idx + 1}`,
+  nowIso = new Date().toISOString()
+): FinanceCategory[] {
+  const expenseItems: FinanceCategory[] = DEFAULT_EXPENSE_CATEGORY_NAMES.map(
+    (name, idx) => ({
+      id: makeId('expense', idx),
+      kind: 'expense',
+      name,
+      sortOrder: idx,
+      createdAt: nowIso,
+    })
+  );
+  const incomeItems: FinanceCategory[] = DEFAULT_INCOME_CATEGORY_NAMES.map(
+    (name, idx) => ({
+      id: makeId('income', idx),
+      kind: 'income',
+      name,
+      sortOrder: idx,
+      createdAt: nowIso,
+    })
+  );
+  return [...expenseItems, ...incomeItems];
+}
+
+export function ensureDefaultCategories(
+  categories: FinanceCategory[] | undefined | null,
+  makeId?: (kind: CategoryKind, index: number) => string,
+  nowIso?: string
+): FinanceCategory[] {
+  if (Array.isArray(categories) && categories.length > 0) {
+    return categories;
+  }
+  return createDefaultCategories(makeId, nowIso);
+}
+
+export function getSortedCategoriesByKind(
+  categories: FinanceCategory[],
+  kind: CategoryKind
+): FinanceCategory[] {
+  return categories
+    .filter((c) => c.kind === kind)
+    .slice()
+    .sort((a, b) => {
+      if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+      return a.createdAt.localeCompare(b.createdAt);
+    });
+}
+
+export function validateCategoryName(
+  kind: CategoryKind,
+  rawName: string,
+  existingCategories: FinanceCategory[],
+  excludeId?: string
+): { valid: true; name: string } | { valid: false; message: string } {
+  const trimmed = rawName.trim();
+  if (!trimmed) {
+    return { valid: false, message: '分類名稱不可為空白' };
+  }
+  if (trimmed.length > 12) {
+    return { valid: false, message: '分類名稱不可超過 12 個字元' };
+  }
+  if (isReservedCategory(trimmed)) {
+    return {
+      valid: false,
+      message: `「${trimmed}」為系統保留分類，不可新增或使用`,
+    };
+  }
+  const duplicated = existingCategories.some(
+    (cat) => cat.kind === kind && cat.id !== excludeId && cat.name === trimmed
+  );
+  if (duplicated) {
+    return {
+      valid: false,
+      message: `${kind === 'expense' ? '支出' : '收入'}分類中已存在「${trimmed}」`,
+    };
+  }
+  return { valid: true, name: trimmed };
+}
+
+export function addCategoryLocal(
+  categories: FinanceCategory[],
+  kind: CategoryKind,
+  rawName: string,
+  id: string,
+  createdAt = new Date().toISOString()
+): { categories: FinanceCategory[]; created: FinanceCategory } {
+  const check = validateCategoryName(kind, rawName, categories);
+  if (!check.valid) {
+    throw new Error(check.message);
+  }
+  const sameKind = getSortedCategoriesByKind(categories, kind);
+  const nextSortOrder =
+    sameKind.length > 0
+      ? Math.max(...sameKind.map((c) => c.sortOrder)) + 1
+      : 0;
+  const created: FinanceCategory = {
+    id,
+    kind,
+    name: check.name,
+    sortOrder: nextSortOrder,
+    createdAt,
+  };
+  return {
+    categories: [...categories, created],
+    created,
+  };
+}
+
+export function renameCategoryWithTransactionsLocal(
+  categories: FinanceCategory[],
+  transactions: Transaction[],
+  categoryId: string,
+  nextRawName: string
+): {
+  categories: FinanceCategory[];
+  transactions: Transaction[];
+  oldName: string;
+  newName: string;
+  affectedCount: number;
+} {
+  const target = categories.find((c) => c.id === categoryId);
+  if (!target) {
+    throw new Error('找不到指定的分類');
+  }
+  if (isReservedCategory(target.name)) {
+    throw new Error(`「${target.name}」為系統保留分類，不可改名`);
+  }
+  const check = validateCategoryName(
+    target.kind,
+    nextRawName,
+    categories,
+    target.id
+  );
+  if (!check.valid) {
+    throw new Error(check.message);
+  }
+
+  const oldName = target.name;
+  const newName = check.name;
+  if (oldName === newName) {
+    return {
+      categories,
+      transactions,
+      oldName,
+      newName,
+      affectedCount: 0,
+    };
+  }
+
+  let affectedCount = 0;
+  const nextTransactions = transactions.map((tx) => {
+    if (tx.type === target.kind && tx.category === oldName) {
+      affectedCount += 1;
+      return { ...tx, category: newName };
+    }
+    return tx;
+  });
+
+  const nextCategories = categories.map((c) =>
+    c.id === categoryId ? { ...c, name: newName } : c
+  );
+
+  return {
+    categories: nextCategories,
+    transactions: nextTransactions,
+    oldName,
+    newName,
+    affectedCount,
+  };
+}
+
+export function deleteCategoryWithModeLocal(
+  categories: FinanceCategory[],
+  transactions: Transaction[],
+  categoryId: string,
+  mode: 'keep' | 'reassign' = 'keep'
+): {
+  categories: FinanceCategory[];
+  transactions: Transaction[];
+  deletedCategory: FinanceCategory;
+  affectedCount: number;
+} {
+  const target = categories.find((c) => c.id === categoryId);
+  if (!target) {
+    throw new Error('找不到指定的分類');
+  }
+  if (isReservedCategory(target.name)) {
+    throw new Error(`「${target.name}」為系統保留分類，不可刪除`);
+  }
+  if (isProtectedFallbackCategory(target.kind, target.name)) {
+    throw new Error(`「${target.name}」為預設保留分類，不可刪除`);
+  }
+
+  const fallbackName = getFallbackCategoryName(target.kind);
+  let affectedCount = 0;
+  const nextTransactions =
+    mode === 'reassign'
+      ? transactions.map((tx) => {
+          if (tx.type === target.kind && tx.category === target.name) {
+            affectedCount += 1;
+            return { ...tx, category: fallbackName };
+          }
+          return tx;
+        })
+      : transactions.map((tx) => {
+          if (tx.type === target.kind && tx.category === target.name) {
+            affectedCount += 1;
+          }
+          return tx;
+        });
+
+  return {
+    categories: categories.filter((c) => c.id !== categoryId),
+    transactions: nextTransactions,
+    deletedCategory: target,
+    affectedCount,
+  };
+}
+
+export function reorderCategoryLocal(
+  categories: FinanceCategory[],
+  categoryId: string,
+  direction: 'up' | 'down'
+): {
+  categories: FinanceCategory[];
+  updatedSortOrders: Array<{ id: string; sortOrder: number }>;
+} {
+  const target = categories.find((c) => c.id === categoryId);
+  if (!target) {
+    return { categories, updatedSortOrders: [] };
+  }
+
+  const sameKind = getSortedCategoriesByKind(categories, target.kind);
+  const idx = sameKind.findIndex((c) => c.id === categoryId);
+  const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+  if (idx < 0 || swapIdx < 0 || swapIdx >= sameKind.length) {
+    return { categories, updatedSortOrders: [] };
+  }
+
+  const reordered = sameKind.slice();
+  const [moved] = reordered.splice(idx, 1);
+  reordered.splice(swapIdx, 0, moved);
+
+  const normalizedMap = new Map<string, number>();
+  const updatedSortOrders: Array<{ id: string; sortOrder: number }> = [];
+  reordered.forEach((item, order) => {
+    normalizedMap.set(item.id, order);
+    updatedSortOrders.push({ id: item.id, sortOrder: order });
+  });
+
+  const nextCategories = categories.map((cat) =>
+    normalizedMap.has(cat.id)
+      ? { ...cat, sortOrder: normalizedMap.get(cat.id)! }
+      : cat
+  );
+
+  return {
+    categories: nextCategories,
+    updatedSortOrders,
+  };
 }
 
 /**
@@ -203,8 +526,17 @@ export function createInitialBalancePayload(
   };
 }
 
+export function isBalanceSystemCategory(category?: string | null): boolean {
+  const trimmed = (category || '').trim();
+  return (
+    trimmed === INITIAL_BALANCE_CATEGORY ||
+    trimmed === BALANCE_ADJUSTMENT_CATEGORY
+  );
+}
+
 /**
- * Computes total net worth and monthly cashflow totals (including transfer fees and balance adjustments).
+ * Computes total net worth (sum of account balances, never credit limits) and monthly cashflow totals
+ * (including transfer fees, excluding opening balance and balance adjustment transactions).
  */
 export function computeFinanceSummary(
   accounts: Account[],
@@ -218,6 +550,7 @@ export function computeFinanceSummary(
 
   for (const tx of transactions) {
     if (!tx.date.startsWith(monthPrefix)) continue;
+    if (isBalanceSystemCategory(tx.category)) continue;
     if (tx.type === 'income') {
       monthlyIncome += tx.amount;
     } else if (tx.type === 'expense') {
@@ -237,7 +570,7 @@ export function computeFinanceSummary(
 
 /**
  * Aggregates expense-only transactions for the selected YYYY-MM month by category.
- * Automatically excludes 'income' and 'transfer' transactions.
+ * Automatically excludes 'income', 'transfer', '初始餘額', and '餘額校正' transactions.
  */
 export function computeExpenseBreakdown(
   transactions: Transaction[],
@@ -252,6 +585,7 @@ export function computeExpenseBreakdown(
   for (const tx of transactions) {
     if (tx.type !== 'expense') continue;
     if (!tx.date.startsWith(monthPrefix)) continue;
+    if (isBalanceSystemCategory(tx.category)) continue;
     if (!Number.isFinite(tx.amount) || tx.amount <= 0) continue;
 
     const category = (tx.category || '').trim() || '其他';
@@ -266,12 +600,12 @@ export function computeExpenseBreakdown(
     (a, b) => b[1].amount - a[1].amount
   );
 
-  const slices: ExpenseCategorySlice[] = sorted.map(([category, info], index) => ({
+  const slices: ExpenseCategorySlice[] = sorted.map(([category, info]) => ({
     category,
     amount: info.amount,
     count: info.count,
     percentage: totalExpense > 0 ? (info.amount / totalExpense) * 100 : 0,
-    color: EXPENSE_CHART_COLORS[index % EXPENSE_CHART_COLORS.length],
+    color: getCategoryChartColor(category),
   }));
 
   return { slices, totalExpense };

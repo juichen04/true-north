@@ -10,12 +10,13 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { getTaipeiToday } from '../services/storageService';
 import type { LifeOSData } from '../types/lifeos';
 import {
   buildCsvBackup,
   buildJsonBackup,
+  formatUserAccountLabel,
   parseJsonBackup,
   triggerDownloadFile,
   type ParsedJsonBackup,
@@ -50,6 +51,8 @@ export function CloudUtilityBar({
   onOpenAuthScreen,
 }: CloudUtilityBarProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [pendingBackup, setPendingBackup] = useState<{
     fileName: string;
     parsed: ParsedJsonBackup;
@@ -60,6 +63,27 @@ export function CloudUtilityBar({
   const [clearConfirmInput, setClearConfirmInput] = useState('');
 
   const isCloudLoggedIn = isCloudEnabled && Boolean(userEmail);
+  const displayUserLabel = userEmail ? formatUserAccountLabel(userEmail) : '';
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [menuOpen]);
 
   const hasExistingData =
     data.accounts.length > 0 ||
@@ -153,128 +177,183 @@ export function CloudUtilityBar({
 
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/15 bg-app-bg px-6 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900/60">
-        {/* Left: Account Context */}
-        <div className="flex items-center gap-2 text-slate-900 dark:text-zinc-400 min-w-0">
-          {isCloudLoggedIn ? (
-            <span className="truncate">
-              個人雲端帳號：<span className="font-medium text-slate-900 dark:text-zinc-100">{userEmail}</span>
-            </span>
-          ) : (
-            <span className="truncate">
-              本機儲存模式（設定 Supabase 環境變數即可啟用雲端登入與跨裝置同步）
-            </span>
-          )}
-
-          {isCloudLoggedIn && isEmptyCloudAccount && (
-            <button
-              type="button"
-              onClick={onSeedCloudDemo}
-              className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100 dark:border-blue-900/60 dark:bg-blue-950/50 dark:text-blue-300 whitespace-nowrap shrink-0"
-            >
-              <Sparkles className="h-3 w-3" aria-hidden="true" />
-              匯入初始範例資料
-            </button>
-          )}
-        </div>
-
-        {/* Right: Export / Import + Sync Status + Auth action */}
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={handleExportJson}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 whitespace-nowrap"
-          >
-            <FileJson className="h-3.5 w-3.5" aria-hidden="true" />
-            匯出 JSON 備份
-          </button>
-
-          <button
-            type="button"
-            onClick={handleExportCsv}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 whitespace-nowrap"
-          >
-            <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
-            匯出 CSV
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setImportError('');
-              fileInputRef.current?.click();
-            }}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 whitespace-nowrap"
-          >
-            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-            匯入 JSON 備份
-          </button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".json,application/json"
-            onChange={handleSelectJsonFile}
-            className="sr-only"
-            aria-label="選擇 JSON 備份檔案"
-          />
-
-          {/* Cloud Sync Status Indicator */}
+      <div
+        ref={menuRef}
+        className="fixed bottom-[72px] right-4 lg:bottom-5 lg:right-5 z-40"
+      >
+        {menuOpen && (
           <div
-            role="status"
-            aria-live="polite"
-            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium whitespace-nowrap ${
-              syncState === 'synced'
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300'
-                : syncState === 'syncing'
-                ? 'border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-900/60 dark:bg-blue-950/50 dark:text-blue-300'
-                : syncState === 'error'
-                ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300'
-                : 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300'
-            }`}
+            role="menu"
+            aria-label="帳號與備份選單"
+            className="absolute bottom-14 right-0 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xl dark:border-zinc-800 dark:bg-zinc-900 text-xs space-y-3"
           >
-            {syncState === 'syncing' ? (
-              <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            ) : syncState === 'error' ? (
-              <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <span
-                className="h-2 w-2 rounded-full bg-emerald-500"
-                aria-hidden="true"
-              />
-            )}
-            <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>
-              {syncState === 'syncing'
-                ? '雲端同步中...'
-                : syncState === 'error'
-                ? '同步失敗'
-                : syncState === 'local'
-                ? '本機已儲存（雲端就緒）'
-                : '雲端已同步'}
-            </span>
-          </div>
+            {/* Account Context */}
+            <div className="space-y-1.5 border-b border-slate-100 pb-2.5 dark:border-zinc-800">
+              <div className="text-slate-600 dark:text-zinc-400">
+                {isCloudLoggedIn ? (
+                  <div className="truncate">
+                    個人雲端帳號：
+                    <span className="font-semibold text-slate-900 dark:text-zinc-100">
+                      {displayUserLabel}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="leading-relaxed">
+                    本機儲存模式（設定 Supabase 環境變數即可啟用雲端登入與跨裝置同步）
+                  </div>
+                )}
+              </div>
 
-          {isCloudLoggedIn ? (
-            <button
-              type="button"
-              onClick={onSignOut}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 whitespace-nowrap"
-            >
-              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-              登出
-            </button>
-          ) : onOpenAuthScreen ? (
-            <button
-              type="button"
-              onClick={onOpenAuthScreen}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 whitespace-nowrap"
-            >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              雲端設定
-            </button>
-          ) : null}
-        </div>
+              {/* Cloud Sync Status Indicator */}
+              <div
+                role="status"
+                aria-live="polite"
+                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium whitespace-nowrap ${
+                  syncState === 'synced'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300'
+                    : syncState === 'syncing'
+                    ? 'border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-900/60 dark:bg-blue-950/50 dark:text-blue-300'
+                    : syncState === 'error'
+                    ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/50 dark:text-rose-300'
+                    : 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300'
+                }`}
+              >
+                {syncState === 'syncing' ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : syncState === 'error' ? (
+                  <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <span
+                    className="h-2 w-2 rounded-full bg-emerald-500"
+                    aria-hidden="true"
+                  />
+                )}
+                <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {syncState === 'syncing'
+                    ? '雲端同步中...'
+                    : syncState === 'error'
+                    ? '同步失敗'
+                    : syncState === 'local'
+                    ? '本機已儲存（雲端就緒）'
+                    : '雲端已同步'}
+                </span>
+              </div>
+            </div>
+
+            {/* Menu Options */}
+            <div className="flex flex-col gap-1.5">
+              {isCloudLoggedIn && isEmptyCloudAccount && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onSeedCloudDemo();
+                  }}
+                  className="w-full inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-medium text-blue-700 hover:bg-blue-100 dark:border-blue-900/60 dark:bg-blue-950/50 dark:text-blue-300"
+                >
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  匯入初始範例資料
+                </button>
+              )}
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  handleExportJson();
+                }}
+                className="w-full inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 font-medium text-slate-700 hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                <FileJson className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                匯出 JSON 備份
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  handleExportCsv();
+                }}
+                className="w-full inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 font-medium text-slate-700 hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                匯出 CSV
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setImportError('');
+                  fileInputRef.current?.click();
+                }}
+                className="w-full inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 font-medium text-slate-700 hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                <Upload className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                匯入 JSON 備份
+              </button>
+
+              {isCloudLoggedIn ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onSignOut();
+                  }}
+                  className="w-full inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 font-medium text-slate-700 hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                >
+                  <LogOut className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  登出
+                </button>
+              ) : onOpenAuthScreen ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenAuthScreen();
+                  }}
+                  className="w-full inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 font-medium text-slate-700 hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                >
+                  <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  雲端設定
+                </button>
+              ) : null}
+            </div>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => setMenuOpen((prev) => !prev)}
+          aria-expanded={menuOpen}
+          aria-haspopup="menu"
+          aria-label="開啟帳號與備份選單"
+          title="帳號與備份選單"
+          className="h-11 w-11 rounded-full overflow-hidden border border-black/20 bg-slate-900 shadow-lg hover:scale-105 active:scale-95 transition-transform focus-visible:outline-2 focus-visible:outline-btn flex items-center justify-center"
+        >
+          <img
+            src="/favicon.png"
+            alt="True North"
+            className="h-full w-full object-cover"
+          />
+        </button>
       </div>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".json,application/json"
+        onChange={handleSelectJsonFile}
+        className="sr-only"
+        aria-label="選擇 JSON 備份檔案"
+      />
 
       {importError && !pendingBackup && (
         <div

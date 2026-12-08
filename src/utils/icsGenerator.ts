@@ -84,7 +84,7 @@ export function formatUtcTimestamp(date: Date = new Date()): string {
 }
 
 /**
- * Compiles LifeOS TimeBlocks into a standards-compliant RFC 5545 iCalendar (.ics) string
+ * Compiles True North TimeBlocks into a standards-compliant RFC 5545 iCalendar (.ics) string
  * tailored for Apple Calendar (iOS / macOS) with Asia/Taipei VTIMEZONE definition.
  */
 export function generateIcsCalendar(
@@ -97,7 +97,7 @@ export function generateIcsCalendar(
 ): string {
   const {
     filter = 'all',
-    calendarName = 'LifeOS 時間箱行程',
+    calendarName = 'True North 時間箱行程',
     now = new Date(),
   } = options;
 
@@ -114,7 +114,7 @@ export function generateIcsCalendar(
   const rawLines: string[] = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
-    'PRODID:-//LifeOS//Timeboxing Calendar 1.0//ZH',
+    'PRODID:-//True North//Timeboxing Calendar 1.0//ZH',
     'CALSCALE:GREGORIAN',
     'METHOD:PUBLISH',
     `X-WR-CALNAME:${escapeIcsText(calendarName)}`,

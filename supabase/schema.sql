@@ -1,5 +1,5 @@
 -- ============================================================================
--- LifeOS 時間箱與生活管理系統 — Supabase PostgreSQL 完整建表、無痛升級與 RLS / GRANT SQL
+-- True North 時間箱與生活管理系統 — Supabase PostgreSQL 完整建表、無痛升級與 RLS / GRANT SQL
 -- 適用對象：全新建表 或 舊版資料庫升級（完全保留既有資料，不會清空或破壞任何紀錄）
 -- 請將整段 SQL 貼入 Supabase Dashboard -> SQL Editor 並點擊 Run 執行
 -- ============================================================================
@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS public.accounts (
   name TEXT NOT NULL,
   type TEXT NOT NULL CHECK (type IN ('現金', '銀行活存', '信用卡', '投資證券', '電子支付')),
   balance NUMERIC NOT NULL DEFAULT 0,
+  credit_limit NUMERIC(14, 2),
   currency TEXT NOT NULL DEFAULT 'TWD',
   note TEXT DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -116,6 +117,17 @@ CREATE TABLE IF NOT EXISTS public.calendar_feeds (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- 1.9 自訂收支分類 (categories)
+CREATE TABLE IF NOT EXISTS public.categories (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('expense', 'income')),
+  name TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (user_id, kind, name)
+);
+
 -- ============================================================================
 -- 2. 安全補齊舊版資料庫缺少的欄位 (保留所有既有資料)
 -- ============================================================================
@@ -125,6 +137,7 @@ ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.u
 ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS name TEXT;
 ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS type TEXT DEFAULT '銀行活存';
 ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS balance NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS credit_limit NUMERIC(14, 2);
 ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'TWD';
 ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS note TEXT DEFAULT '';
 ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
@@ -295,6 +308,13 @@ ALTER TABLE public.calendar_feeds ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT 
 ALTER TABLE public.calendar_feeds ADD COLUMN IF NOT EXISTS token TEXT NOT NULL DEFAULT encode(gen_random_bytes(24), 'hex');
 ALTER TABLE public.calendar_feeds ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
+-- categories 補齊欄位
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS kind TEXT;
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS name TEXT;
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
 -- ============================================================================
 -- 3. 建立常用查詢索引
 -- ============================================================================
@@ -306,6 +326,7 @@ CREATE INDEX IF NOT EXISTS idx_inbox_tasks_user ON public.inbox_tasks (user_id, 
 CREATE INDEX IF NOT EXISTS idx_stocks_user_date ON public.stocks (user_id, date DESC);
 CREATE INDEX IF NOT EXISTS idx_reflections_user_date ON public.reflections (user_id, date DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_feeds_token ON public.calendar_feeds (token);
+CREATE INDEX IF NOT EXISTS idx_categories_user_kind_sort ON public.categories (user_id, kind, sort_order, created_at);
 
 -- ============================================================================
 -- 4. GRANT 權限設定（避免登入後發生 403 permission denied for table）
@@ -320,7 +341,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.stocks,
   public.stock_prices,
   public.reflections,
-  public.calendar_feeds
+  public.calendar_feeds,
+  public.categories
 TO authenticated;
 
 GRANT ALL ON TABLE
@@ -331,7 +353,8 @@ GRANT ALL ON TABLE
   public.stocks,
   public.stock_prices,
   public.reflections,
-  public.calendar_feeds
+  public.calendar_feeds,
+  public.categories
 TO service_role;
 
 -- ============================================================================
@@ -345,6 +368,7 @@ ALTER TABLE public.stocks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stock_prices ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.reflections ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.calendar_feeds ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.categories ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "accounts_owner_all" ON public.accounts;
 CREATE POLICY "accounts_owner_all" ON public.accounts
@@ -410,6 +434,12 @@ CREATE POLICY "calendar_feeds_update_own" ON public.calendar_feeds
 CREATE POLICY "calendar_feeds_delete_own" ON public.calendar_feeds
   FOR DELETE TO authenticated
   USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "categories_owner_all" ON public.categories;
+CREATE POLICY "categories_owner_all" ON public.categories
+  FOR ALL TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
 
 -- ============================================================================
 -- 6. 新增交易自動寫入帳戶名稱快照 Trigger (BEFORE INSERT, SECURITY INVOKER)

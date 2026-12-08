@@ -16,6 +16,7 @@ import {
   generateIcsCalendar,
 } from './icsGenerator';
 import {
+  addCategoryLocal,
   addStockTradeWithLinkedLocal,
   applyTransactionsBatchToAccounts,
   applyTransactionToAccounts,
@@ -24,14 +25,23 @@ import {
   computeFinanceSummary,
   computeStockPortfolio,
   createBalanceAdjustmentPayload,
+  createDefaultCategories,
   createInitialBalancePayload,
   createLinkedStockTransactionPayload,
   deleteAccountWithModeLocal,
+  deleteCategoryWithModeLocal,
   deleteStockTradeWithLinkedLocal,
+  ensureDefaultCategories,
   formatCurrency,
+  getCategoryChartColor,
+  getSortedCategoriesByKind,
   INITIAL_BALANCE_CATEGORY,
   isDeletedAccountTransaction,
+  renameCategoryWithTransactionsLocal,
+  reorderCategoryLocal,
+  STOCK_TRADE_CATEGORY,
   updateStockTradeWithLinkedLocal,
+  validateCategoryName,
   validateStockTradesChronology,
 } from './financeMath';
 import type { Account, StockTrade, TimeBlock, Transaction } from '../types/lifeos';
@@ -276,7 +286,12 @@ test('computeStockPortfolio calculates moving weighted average cost, realized an
   assert.equal(Math.round(tsmc.realizedPnL), 14320);
 });
 
-import { buildCsvBackup, buildJsonBackup, parseJsonBackup } from './exportBackup';
+import {
+  buildCsvBackup,
+  buildJsonBackup,
+  formatUserAccountLabel,
+  parseJsonBackup,
+} from './exportBackup';
 import ExcelJS from 'exceljs';
 import type { LifeOSData } from '../types/lifeos';
 
@@ -379,7 +394,9 @@ test('api/calendar.js buildIcsFromSchedules supports start_slot/end_slot and sta
     { filter: 'all', now: new Date('2026-11-30T00:00:00Z') }
   );
 
-  assert.ok(ics.includes('X-WR-CALNAME:LifeOS 時間箱行程\r\n'));
+  assert.ok(ics.includes('X-WR-CALNAME:True North 時間箱行程\r\n'));
+  assert.ok(ics.includes('PRODID:-//True North//Timeboxing Calendar 1.0//ZH\r\n'));
+  assert.ok(ics.includes('UID:row-slot@lifeos.app\r\n'));
   assert.ok(ics.includes('DTSTART;TZID=Asia/Taipei:20261130T090000\r\n'));
   assert.ok(ics.includes('DTEND;TZID=Asia/Taipei:20261130T100000\r\n'));
   assert.ok(ics.includes('DTSTART;TZID=Asia/Taipei:20261130T230000\r\n'));
@@ -565,7 +582,9 @@ test('api/calendar.js handler enforces per-user token auth, isolates user schedu
     );
     const text = String(authorizedRes.body);
     assert.ok(text.includes('BEGIN:VCALENDAR\r\n'));
-    assert.ok(text.includes('X-WR-CALNAME:LifeOS 計畫時間箱\r\n'));
+    assert.ok(text.includes('X-WR-CALNAME:True North 計畫時間箱\r\n'));
+    assert.ok(text.includes('PRODID:-//True North//Timeboxing Calendar 1.0//ZH\r\n'));
+    assert.ok(text.includes('UID:a-plan@lifeos.app\r\n'));
     assert.ok(text.includes('User A 專屬計畫'));
     assert.ok(!text.includes('User A 專屬紀錄'));
     assert.ok(!text.includes('User B 機密行程'));
@@ -601,9 +620,14 @@ import {
 } from './financeMath';
 import {
   buildImportPreviewRows,
+  canMergeStatementTables,
+  formatDecimalCurrency,
   guessColumnMapping,
   guessExpenseCategory,
+  matrixToTableData,
+  mergeStatementTables,
   parseAmountValue,
+  parseMarkdownTables,
   parseSpreadsheetDate,
 } from './statementImport';
 
@@ -634,11 +658,21 @@ test('createBalanceAdjustmentPayload computes +125, -125, and null for unchanged
   assert.equal(none, null);
 });
 
-test('computeExpenseBreakdown and computeFinanceSummary include 餘額校正 adjustments in totals', () => {
+test('computeExpenseBreakdown and computeFinanceSummary exclude 餘額校正 and 初始餘額 adjustments from totals', () => {
   const accounts: Account[] = [
     { id: 'a1', name: '活存', type: '銀行活存', balance: 50000, currency: 'TWD' },
   ];
   const txs: Transaction[] = [
+    {
+      id: 'init-inc',
+      date: '2025-08-01',
+      type: 'income',
+      amount: 30000,
+      accountId: 'a1',
+      category: INITIAL_BALANCE_CATEGORY,
+      note: '開戶初始餘額',
+      createdAt: '',
+    },
     {
       id: 'e1',
       date: '2025-08-05',
@@ -709,16 +743,15 @@ test('computeExpenseBreakdown and computeFinanceSummary include 餘額校正 adj
   ];
 
   const breakdown = computeExpenseBreakdown(txs, '2025-08');
-  assert.equal(breakdown.totalExpense, 1125);
-  assert.equal(breakdown.slices.length, 3);
+  assert.equal(breakdown.totalExpense, 1000);
+  assert.equal(breakdown.slices.length, 2);
   assert.equal(breakdown.slices[0].category, '吃');
   assert.equal(breakdown.slices[1].category, '交通');
-  assert.equal(breakdown.slices[2].category, BALANCE_ADJUSTMENT_CATEGORY);
 
   const summary = computeFinanceSummary(accounts, txs, '2025-08');
-  assert.equal(summary.monthlyIncome, 50250);
-  assert.equal(summary.monthlyExpense, 1140);
-  assert.equal(summary.monthlyNet, 49110);
+  assert.equal(summary.monthlyIncome, 50000);
+  assert.equal(summary.monthlyExpense, 1015);
+  assert.equal(summary.monthlyNet, 48985);
 });
 
 test('historical month range helpers clamp to 2025-06 minimum', () => {
@@ -772,7 +805,8 @@ test('statementImport handles ROC/Excel dates, amounts, keyword category guessin
         退款金額: '150',
       },
     ],
-    mapping
+    mapping,
+    '2025-06-01'
   );
 
   assert.equal(preview.skippedBeforeMinDate, 1);
@@ -1915,4 +1949,423 @@ test('computePasteRange handles normal paste, end-of-day clamping, overlap rejec
     reason: null,
   });
 });
+
+test('credit card creditLimit is excluded from netWorth, initial balances are excluded from monthly income/expense, and backups preserve creditLimit', () => {
+  // 1. 建立信用卡帳戶：信用額度 100,000，已刷未繳 3,500（以負數 balance = -3,500 建帳）
+  const bankInitial = createInitialBalancePayload('bank-1', 20000, '2026-12-01');
+  const cardInitial = createInitialBalancePayload('cc-1', -3500, '2026-12-01');
+  assert.ok(bankInitial);
+  assert.ok(cardInitial);
+  assert.equal(bankInitial.category, INITIAL_BALANCE_CATEGORY);
+  assert.equal(cardInitial.category, INITIAL_BALANCE_CATEGORY);
+  assert.equal(cardInitial.type, 'expense');
+  assert.equal(cardInitial.amount, 3500);
+
+  let accounts: Account[] = [
+    { id: 'bank-1', name: '國泰活存', type: '銀行活存', balance: 0, currency: 'TWD' },
+    { id: 'cc-1', name: '玉山信用卡', type: '信用卡', balance: 0, creditLimit: 100000, currency: 'TWD' },
+  ];
+  const initialTxs: Transaction[] = [
+    { ...bankInitial, id: 'tx-init-bank', createdAt: '2026-12-01T00:00:00Z' },
+    { ...cardInitial, id: 'tx-init-cc', createdAt: '2026-12-01T00:00:01Z' },
+  ];
+  accounts = applyTransactionsBatchToAccounts(accounts, initialTxs, 1);
+
+  assert.equal(accounts.find((a) => a.id === 'bank-1')!.balance, 20000);
+  assert.equal(accounts.find((a) => a.id === 'cc-1')!.balance, -3500);
+  // 可用額度 = creditLimit + balance = 100000 + (-3500) = 96500
+  const cc = accounts.find((a) => a.id === 'cc-1')!;
+  assert.equal((cc.creditLimit ?? 0) + cc.balance, 96500);
+
+  // 再刷一筆一般消費 1,200
+  const spendTx: Transaction = {
+    id: 'tx-cc-spend',
+    date: '2026-12-05',
+    type: 'expense',
+    amount: 1200,
+    accountId: 'cc-1',
+    category: '吃',
+    note: '餐廳聚餐',
+    createdAt: '2026-12-05T12:00:00Z',
+  };
+  accounts = applyTransactionToAccounts(accounts, spendTx, 1);
+  assert.equal(accounts.find((a) => a.id === 'cc-1')!.balance, -4700);
+
+  const allTxs = [...initialTxs, spendTx];
+  const summary = computeFinanceSummary(accounts, allTxs, '2026-12');
+  // 2. 驗證信用額度 100,000 不進總淨資產（僅 20,000 - 4,700 = 15,300）
+  assert.equal(summary.netWorth, 15300);
+  // 3. 驗證「初始餘額」不進每月收入與支出（僅一般消費 1,200 計入支出）
+  assert.equal(summary.monthlyIncome, 0);
+  assert.equal(summary.monthlyExpense, 1200);
+  assert.equal(summary.monthlyNet, -1200);
+
+  const breakdown = computeExpenseBreakdown(allTxs, '2026-12');
+  assert.equal(breakdown.totalExpense, 1200);
+  assert.equal(breakdown.slices.length, 1);
+  assert.equal(breakdown.slices[0].category, '吃');
+
+  // 4. JSON / CSV 備份保留 creditLimit
+  const snapshot: LifeOSData = {
+    theme: 'light',
+    inboxTasks: [],
+    timeBlocks: [],
+    accounts,
+    transactions: allTxs,
+    stockTrades: [],
+    stockPrices: {},
+    reflections: {},
+  };
+  const parsed = parseJsonBackup(buildJsonBackup(snapshot, '2026-12-08T00:00:00Z'));
+  assert.equal(parsed.accounts.find((a) => a.id === 'cc-1')!.creditLimit, 100000);
+  const csv = buildCsvBackup(snapshot);
+  assert.ok(csv.includes('信用額度'));
+  assert.ok(csv.includes('100000'));
+
+  assert.equal(formatUserAccountLabel('alice@gmail.com'), 'alice');
+  assert.equal(formatUserAccountLabel('  bob@lifeos.local  '), 'bob');
+  assert.equal(formatUserAccountLabel('charlie'), 'charlie');
+});
+
+test('custom categories: default seeding excludes reserved names and validation enforces rules', () => {
+  const seeded = ensureDefaultCategories(undefined);
+  const expenseNames = getSortedCategoriesByKind(seeded, 'expense').map((c) => c.name);
+  const incomeNames = getSortedCategoriesByKind(seeded, 'income').map((c) => c.name);
+
+  assert.deepEqual(expenseNames, [
+    '吃',
+    '喝',
+    '交通',
+    '購物',
+    '居住',
+    '娛樂',
+    '投資手續費',
+    '軟體訂閱',
+    '醫療健康',
+    '其他',
+  ]);
+  assert.deepEqual(incomeNames, [
+    '薪資收入',
+    '獎金紅利',
+    '股息配息',
+    '接案收入',
+    '退款回饋',
+    '其他收入',
+  ]);
+  assert.ok(!expenseNames.includes(STOCK_TRADE_CATEGORY));
+  assert.ok(!incomeNames.includes(STOCK_TRADE_CATEGORY));
+  assert.ok(!expenseNames.includes(INITIAL_BALANCE_CATEGORY));
+  assert.ok(!expenseNames.includes(BALANCE_ADJUSTMENT_CATEGORY));
+
+  // Existing non-empty categories are preserved without re-seeding
+  const customOnly = [seeded[0]];
+  assert.equal(ensureDefaultCategories(customOnly), customOnly);
+
+  // Validation checks
+  assert.equal(validateCategoryName('expense', '   ', seeded).valid, false);
+  assert.equal(validateCategoryName('expense', '1234567890123', seeded).valid, false);
+  assert.equal(validateCategoryName('expense', '吃', seeded).valid, false);
+  assert.equal(validateCategoryName('expense', '初始餘額', seeded).valid, false);
+  assert.equal(validateCategoryName('expense', '餘額校正', seeded).valid, false);
+  assert.equal(validateCategoryName('income', '投資交易', seeded).valid, false);
+
+  // Same name allowed across different kinds ('expense' vs 'income')
+  const addedExp = addCategoryLocal(seeded, 'expense', '  寵物  ', 'cat-pet');
+  assert.equal(addedExp.created.name, '寵物');
+  const addedInc = addCategoryLocal(addedExp.categories, 'income', '寵物', 'cat-pet-inc');
+  assert.equal(addedInc.created.kind, 'income');
+  assert.equal(addedInc.created.name, '寵物');
+});
+
+test('custom categories: rename syncs matching transactions by kind and delete supports keep vs reassign modes while protecting fallback', () => {
+  const categories = createDefaultCategories();
+  const transactions: Transaction[] = [
+    {
+      id: 't1',
+      date: '2026-12-01',
+      type: 'expense',
+      amount: 120,
+      accountId: 'a1',
+      category: '喝',
+      createdAt: '2026-12-01T00:00:00Z',
+    },
+    {
+      id: 't2',
+      date: '2026-12-02',
+      type: 'expense',
+      amount: 85,
+      accountId: 'a1',
+      category: '喝',
+      createdAt: '2026-12-02T00:00:00Z',
+    },
+    {
+      id: 't3',
+      date: '2026-12-03',
+      type: 'income',
+      amount: 500,
+      accountId: 'a1',
+      category: '退款回饋',
+      createdAt: '2026-12-03T00:00:00Z',
+    },
+  ];
+
+  const drinkCat = categories.find((c) => c.kind === 'expense' && c.name === '喝')!;
+  const renamed = renameCategoryWithTransactionsLocal(
+    categories,
+    transactions,
+    drinkCat.id,
+    ' 飲品咖啡 '
+  );
+  assert.equal(renamed.affectedCount, 2);
+  assert.equal(
+    renamed.categories.find((c) => c.id === drinkCat.id)!.name,
+    '飲品咖啡'
+  );
+  assert.equal(renamed.transactions.find((t) => t.id === 't1')!.category, '飲品咖啡');
+  assert.equal(renamed.transactions.find((t) => t.id === 't2')!.category, '飲品咖啡');
+  assert.equal(renamed.transactions.find((t) => t.id === 't3')!.category, '退款回饋');
+
+  // Reorder moves '飲品咖啡' up to index 0
+  const reordered = reorderCategoryLocal(renamed.categories, drinkCat.id, 'up');
+  const sortedExpenseAfterMove = getSortedCategoriesByKind(reordered.categories, 'expense');
+  assert.equal(sortedExpenseAfterMove[0].id, drinkCat.id);
+  assert.equal(sortedExpenseAfterMove[0].sortOrder, 0);
+  assert.equal(sortedExpenseAfterMove[1].sortOrder, 1);
+
+  // Delete with 'keep' preserves old transaction category string
+  const deletedKeep = deleteCategoryWithModeLocal(
+    reordered.categories,
+    renamed.transactions,
+    drinkCat.id,
+    'keep'
+  );
+  assert.ok(!deletedKeep.categories.some((c) => c.id === drinkCat.id));
+  assert.equal(deletedKeep.transactions.find((t) => t.id === 't1')!.category, '飲品咖啡');
+
+  // Delete with 'reassign' moves old transactions to '其他' / '其他收入'
+  const refundCat = categories.find((c) => c.kind === 'income' && c.name === '退款回饋')!;
+  const deletedReassign = deleteCategoryWithModeLocal(
+    renamed.categories,
+    renamed.transactions,
+    refundCat.id,
+    'reassign'
+  );
+  assert.equal(deletedReassign.transactions.find((t) => t.id === 't3')!.category, '其他收入');
+
+  // Protected fallback categories ('其他', '其他收入') cannot be deleted
+  const otherExp = categories.find((c) => c.kind === 'expense' && c.name === '其他')!;
+  const otherInc = categories.find((c) => c.kind === 'income' && c.name === '其他收入')!;
+  assert.throws(() =>
+    deleteCategoryWithModeLocal(categories, transactions, otherExp.id, 'keep')
+  );
+  assert.throws(() =>
+    deleteCategoryWithModeLocal(categories, transactions, otherInc.id, 'keep')
+  );
+});
+
+test('guessExpenseCategory falls back to 其他 when category is absent, chart colors are deterministic by name, and JSON backup preserves categories', () => {
+  // Statement guess falls back when guessed category was deleted/renamed by user
+  assert.equal(guessExpenseCategory('STARBUCKS 咖啡', ['吃', '喝', '其他']), '喝');
+  assert.equal(guessExpenseCategory('STARBUCKS 咖啡', ['吃', '交通', '其他']), '其他');
+
+  const preview = buildImportPreviewRows(
+    [
+      {
+        日期: '2026-12-01',
+        摘要: '星巴克拿鐵',
+        支出: '150',
+        收入: '',
+      },
+    ],
+    {
+      dateCol: '日期',
+      noteCol: '摘要',
+      expenseCol: '支出',
+      incomeCol: '收入',
+    },
+    '2025-06-01',
+    {
+      expenseCategories: ['飲食', '其他'],
+      incomeCategories: ['薪資收入', '其他收入'],
+    }
+  );
+  assert.equal(preview.rows.length, 1);
+  assert.equal(preview.rows[0].category, '其他');
+
+  // Chart color for a given category stays identical regardless of slice ranking/order
+  const txsA: Transaction[] = [
+    { id: '1', date: '2026-12-01', type: 'expense', amount: 1000, accountId: 'a1', category: '美食', createdAt: '' },
+    { id: '2', date: '2026-12-02', type: 'expense', amount: 200, accountId: 'a1', category: '咖啡', createdAt: '' },
+  ];
+  const txsB: Transaction[] = [
+    { id: '1', date: '2026-12-01', type: 'expense', amount: 100, accountId: 'a1', category: '美食', createdAt: '' },
+    { id: '2', date: '2026-12-02', type: 'expense', amount: 5000, accountId: 'a1', category: '咖啡', createdAt: '' },
+  ];
+  const bdA = computeExpenseBreakdown(txsA, '2026-12');
+  const bdB = computeExpenseBreakdown(txsB, '2026-12');
+  assert.equal(
+    bdA.slices.find((s) => s.category === '咖啡')!.color,
+    bdB.slices.find((s) => s.category === '咖啡')!.color
+  );
+  assert.equal(
+    bdA.slices.find((s) => s.category === '美食')!.color,
+    getCategoryChartColor('美食')
+  );
+
+  // JSON backup preserves categories and ignores reserved names if malformed
+  const customCats = addCategoryLocal(createDefaultCategories(), 'expense', '毛孩支出', 'cat-pet').categories;
+  const snapshot: LifeOSData = {
+    theme: 'light',
+    inboxTasks: [],
+    timeBlocks: [],
+    accounts: [],
+    transactions: [],
+    categories: customCats,
+    stockTrades: [],
+    stockPrices: {},
+    reflections: {},
+  };
+  const parsed = parseJsonBackup(buildJsonBackup(snapshot, '2026-12-08T00:00:00Z'));
+  assert.equal(parsed.categories.length, customCats.length);
+  assert.ok(parsed.categories.some((c) => c.kind === 'expense' && c.name === '毛孩支出'));
+});
+
+test('parseMarkdownTables extracts tables, strips formatting, unescapes pipes, and ignores non-table text', () => {
+  const md = [
+    '# 6 月對帳單摘要',
+    '這段是一般說明文字，不應該被當成表格。',
+    '',
+    '| 日期 | 摘要 | 支出 | 收入 |',
+    '| :--- | --- | ---: | ---: |',
+    '| 6/15 | **星巴克** [門市](https://example.com) \\| 拿鐵 | `NT$ 165.50` | 0 |',
+    '| 06-18 | 退款 \\| 回饋金 | | 88.25 |',
+    '',
+    '中間文字段落 | 只有一個管線',
+    '',
+    '| 日期 | 摘要 | 支出 | 收入 |',
+    '| --- | --- | --- | --- |',
+    '| 2025年6月20日 (五) 14:30 | 全聯購物 | 450.75 | |',
+  ].join('\n');
+
+  const tables = parseMarkdownTables(md);
+  assert.equal(tables.length, 2);
+  assert.equal(canMergeStatementTables(tables), true);
+
+  const merged = mergeStatementTables(tables);
+  assert.deepEqual(merged.cols, ['日期', '摘要', '支出', '收入']);
+  assert.equal(merged.objects.length, 3);
+  assert.equal(merged.objects[0]['摘要'], '星巴克 門市 | 拿鐵');
+  assert.equal(merged.objects[0]['支出'], 'NT$ 165.50');
+  assert.equal(merged.objects[1]['摘要'], '退款 | 回饋金');
+  assert.equal(merged.objects[2]['日期'], '2025年6月20日 (五) 14:30');
+
+  assert.deepEqual(parseMarkdownTables('# 純文字檔案\n沒有任何表格'), []);
+});
+
+test('statementImport parses yearless/2-digit/Chinese/weekday dates and preserves 2-decimal amounts', () => {
+  assert.equal(parseSpreadsheetDate('6/15', 2026), '2026-06-15');
+  assert.equal(parseSpreadsheetDate('06-15', 2025), '2025-06-15');
+  assert.equal(parseSpreadsheetDate('6月5日', 2026), '2026-06-05');
+  assert.equal(parseSpreadsheetDate('25/06/15'), '2025-06-15');
+  assert.equal(parseSpreadsheetDate('2025年6月5日'), '2025-06-05');
+  assert.equal(parseSpreadsheetDate('2025/06/05 (四) 14:20'), '2025-06-05');
+  assert.equal(parseSpreadsheetDate('無法辨識日期'), null);
+
+  assert.equal(parseAmountValue('125.75'), 125.75);
+  assert.equal(parseAmountValue('NT$ 1,234.50'), 1234.5);
+  assert.equal(parseAmountValue('(88.25)'), -88.25);
+  assert.equal(formatDecimalCurrency(125.5), '$125.5');
+  assert.equal(formatDecimalCurrency(1234.75, true), '+$1,234.75');
+});
+
+test('statementImport handles default blank minDate, dual-column splitting, single-column polarity, duplicates, and reconciliation summary', () => {
+  const mapping = {
+    dateCol: '日期',
+    noteCol: '明細',
+    expenseCol: '支出',
+    incomeCol: '收入',
+  };
+
+  // No cutoff by default, dual-column > 0 splits into 2 rows, skips subtotal/invalid/zero, detects duplicate
+  const result = buildImportPreviewRows(
+    [
+      { 日期: '2024/12/20', 明細: '早年帳單明細', 支出: '100.50', 收入: '' },
+      { 日期: '6/15', 明細: '同列雙欄測試', 支出: '200.25', 收入: '50.75' },
+      { 日期: '6/16', 明細: '已知重複消費', 支出: '150', 收入: '' },
+      { 日期: '壞日期', 明細: '異常日期列', 支出: '99', 收入: '' },
+      { 日期: '6/17', 明細: '零金額列', 支出: '0', 收入: '' },
+      { 日期: '', 明細: '本期合計', 支出: '450.75', 收入: '50.75' },
+    ],
+    mapping,
+    '',
+    {
+      defaultYear: 2026,
+      existingTransactions: [
+        { date: '2026-06-16', type: 'expense', amount: 150, note: '已知重複消費' },
+      ],
+    }
+  );
+
+  assert.equal(result.rows.length, 4);
+  assert.equal(result.rows[0].date, '2024-12-20');
+  assert.equal(result.rows[0].amount, 100.5);
+  // Dual-column row split into expense + income
+  assert.equal(result.rows[1].type, 'expense');
+  assert.equal(result.rows[1].amount, 200.25);
+  assert.equal(result.rows[2].type, 'income');
+  assert.equal(result.rows[2].amount, 50.75);
+  // Duplicate defaults to unchecked
+  assert.equal(result.rows[3].possibleDuplicate, true);
+  assert.equal(result.rows[3].selected, false);
+
+  assert.equal(result.summary.totalSourceRows, 6);
+  assert.equal(result.summary.importableCount, 4);
+  assert.equal(result.summary.skippedCount, 3);
+  assert.equal(result.summary.duplicateCount, 1);
+  assert.equal(result.summary.skippedByReason.invalid_date.length, 1);
+  assert.equal(result.summary.skippedByReason.zero_or_empty.length, 1);
+  assert.equal(result.summary.skippedByReason.subtotal.length, 1);
+  assert.equal(result.summary.rawExpenseTotal, 1000.5);
+  assert.equal(result.summary.rawIncomeTotal, 101.5);
+  assert.equal(result.summary.selectedExpenseTotal, 300.75);
+  assert.equal(result.summary.selectedIncomeTotal, 50.75);
+
+  // Single-column polarity: positive as income (withdrawals negative => expense)
+  const singleColMapping = {
+    dateCol: '日期',
+    noteCol: '明細',
+    expenseCol: '金額',
+    incomeCol: '',
+  };
+  const singleInc = buildImportPreviewRows(
+    [
+      { 日期: '6/10', 明細: '薪資存入', 金額: '50000.50' },
+      { 日期: '6/11', 明細: 'ATM提款', 金額: '-1000.25' },
+    ],
+    singleColMapping,
+    '',
+    { defaultYear: 2026, singleAmountPositiveAs: 'income' }
+  );
+  assert.equal(singleInc.rows[0].type, 'income');
+  assert.equal(singleInc.rows[0].amount, 50000.5);
+  assert.equal(singleInc.rows[1].type, 'expense');
+  assert.equal(singleInc.rows[1].amount, 1000.25);
+
+  // Header row extraction from matrix with preamble
+  const { cols, objects, rowNumbers } = matrixToTableData(
+    [
+      ['銀行對帳單匯出'],
+      ['日期', '摘要', '支出'],
+      ['2026/06/01', '咖啡', '120'],
+    ],
+    1
+  );
+  assert.deepEqual(cols, ['日期', '摘要', '支出']);
+  assert.equal(objects.length, 1);
+  assert.deepEqual(rowNumbers, [3]);
+});
+
+
+
+
 

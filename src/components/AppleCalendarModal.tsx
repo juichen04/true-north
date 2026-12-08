@@ -74,10 +74,10 @@ export function AppleCalendarModal({
         filter: filterMode,
         calendarName:
           filterMode === 'plan'
-            ? 'LifeOS 計畫時間箱'
+            ? 'True North 計畫時間箱'
             : filterMode === 'log'
-            ? 'LifeOS 實際時間紀錄'
-            : 'LifeOS 時間箱行程',
+            ? 'True North 實際時間紀錄'
+            : 'True North 時間箱行程',
       }),
     [timeBlocks, filterMode]
   );
@@ -87,7 +87,7 @@ export function AppleCalendarModal({
   const origin =
     typeof window !== 'undefined' && window.location.origin
       ? window.location.origin
-      : 'https://your-lifeos-domain.vercel.app';
+      : 'https://your-true-north-domain.vercel.app';
   const hasFeedUrl = Boolean(canUseCloudFeed && feedToken);
   const httpsSubscriptionUrl = hasFeedUrl
     ? `${origin}/api/calendar.ics?filter=${filterMode}&token=${encodeURIComponent(feedToken!)}`
@@ -139,7 +139,7 @@ export function AppleCalendarModal({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `lifeos-${filterMode}.ics`;
+    a.download = `true-north-${filterMode}.ics`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);

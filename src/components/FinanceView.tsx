@@ -1,12 +1,15 @@
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeftRight,
+  ArrowUp,
   ChevronLeft,
   ChevronRight,
   FileSpreadsheet,
   Pencil,
   Plus,
   Search,
+  Tags,
   Trash2,
   X,
 } from 'lucide-react';
@@ -14,6 +17,8 @@ import { useMemo, useState, type FormEvent } from 'react';
 import type {
   Account,
   AccountType,
+  CategoryKind,
+  FinanceCategory,
   Transaction,
   TransactionType,
 } from '../types/lifeos';
@@ -24,9 +29,13 @@ import {
   computeExpenseBreakdown,
   computeFinanceSummary,
   createBalanceAdjustmentPayload,
+  ensureDefaultCategories,
   formatCurrency,
   formatMonthLabel,
+  getFallbackCategoryName,
+  getSortedCategoriesByKind,
   isDeletedAccountTransaction,
+  isProtectedFallbackCategory,
   MIN_FINANCE_MONTH,
 } from '../utils/financeMath';
 import { getTaipeiToday } from '../services/storageService';
@@ -41,33 +50,12 @@ const ACCOUNT_TYPES: AccountType[] = [
   '電子支付',
 ];
 
-const EXPENSE_CATEGORIES = [
-  '吃',
-  '喝',
-  '交通',
-  '購物',
-  '居住',
-  '娛樂',
-  '投資交易',
-  '投資手續費',
-  '軟體訂閱',
-  '醫療健康',
-  '其他',
-];
-
-const INCOME_CATEGORIES = [
-  '薪資收入',
-  '獎金紅利',
-  '股息配息',
-  '投資交易',
-  '接案收入',
-  '退款回饋',
-  '其他收入',
-];
+const ADD_CATEGORY_OPTION_VALUE = '__ADD_CATEGORY__';
 
 interface FinanceViewProps {
   accounts: Account[];
   transactions: Transaction[];
+  categories: FinanceCategory[];
   onSaveAccount: (account: Omit<Account, 'id'> & { id?: string }) => void;
   onDeleteAccount: (id: string, mode: 'purge' | 'keep') => void | Promise<void>;
   onAddTransaction: (tx: Omit<Transaction, 'id' | 'createdAt'>) => void;
@@ -81,11 +69,19 @@ interface FinanceViewProps {
   onBatchUpdateCategory: (ids: string[], newCategory: string) => void;
   onBatchDeleteTransactions: (ids: string[]) => void;
   onDeleteTransaction: (id: string) => void;
+  onAddCategory: (
+    kind: CategoryKind,
+    name: string
+  ) => Promise<FinanceCategory>;
+  onRenameCategory: (id: string, newName: string) => Promise<void>;
+  onDeleteCategory: (id: string, mode: 'keep' | 'reassign') => Promise<void>;
+  onReorderCategory: (id: string, direction: 'up' | 'down') => void;
 }
 
 export function FinanceView({
   accounts,
   transactions,
+  categories,
   onSaveAccount,
   onDeleteAccount,
   onAddTransaction,
@@ -94,6 +90,10 @@ export function FinanceView({
   onBatchUpdateCategory,
   onBatchDeleteTransactions,
   onDeleteTransaction,
+  onAddCategory,
+  onRenameCategory,
+  onDeleteCategory,
+  onReorderCategory,
 }: FinanceViewProps) {
   const today = getTaipeiToday();
   const currentMonth = today.slice(0, 7);
@@ -128,8 +128,34 @@ export function FinanceView({
   const [accName, setAccName] = useState('');
   const [accType, setAccType] = useState<AccountType>('銀行活存');
   const [accBalance, setAccBalance] = useState('0');
+  const [accCreditLimit, setAccCreditLimit] = useState('');
   const [accNote, setAccNote] = useState('');
   const [accError, setAccError] = useState('');
+
+  const normalizedCategories = useMemo(
+    () => ensureDefaultCategories(categories),
+    [categories]
+  );
+
+  const expenseCategoryItems = useMemo(
+    () => getSortedCategoriesByKind(normalizedCategories, 'expense'),
+    [normalizedCategories]
+  );
+
+  const incomeCategoryItems = useMemo(
+    () => getSortedCategoriesByKind(normalizedCategories, 'income'),
+    [normalizedCategories]
+  );
+
+  const expenseCategories = useMemo(
+    () => expenseCategoryItems.map((c) => c.name),
+    [expenseCategoryItems]
+  );
+
+  const incomeCategories = useMemo(
+    () => incomeCategoryItems.map((c) => c.name),
+    [incomeCategoryItems]
+  );
 
   // Transaction Modal
   const [txModalOpen, setTxModalOpen] = useState(false);
@@ -142,9 +168,30 @@ export function FinanceView({
   const [txToAccountId, setTxToAccountId] = useState(
     accounts[1]?.id ?? accounts[0]?.id ?? ''
   );
-  const [txCategory, setTxCategory] = useState(EXPENSE_CATEGORIES[0]);
+  const [txCategory, setTxCategory] = useState(
+    expenseCategories[0] ?? '其他'
+  );
   const [txNote, setTxNote] = useState('');
   const [txError, setTxError] = useState('');
+
+  // Inline Add Category inside Transaction Modal
+  const [inlineAddCatOpen, setInlineAddCatOpen] = useState(false);
+  const [inlineAddCatName, setInlineAddCatName] = useState('');
+  const [inlineAddCatError, setInlineAddCatError] = useState('');
+  const [inlineAddCatSaving, setInlineAddCatSaving] = useState(false);
+
+  // Category Manager Modal
+  const [catManagerOpen, setCatManagerOpen] = useState(false);
+  const [catManagerTab, setCatManagerTab] = useState<CategoryKind>('expense');
+  const [newCatName, setNewCatName] = useState('');
+  const [catManagerError, setCatManagerError] = useState('');
+  const [catManagerBusy, setCatManagerBusy] = useState(false);
+  const [renamingCatId, setRenamingCatId] = useState<string | null>(null);
+  const [renameCatValue, setRenameCatValue] = useState('');
+  const [renameCatError, setRenameCatError] = useState('');
+  const [deletingCatId, setDeletingCatId] = useState<string | null>(null);
+  const [deleteCatMode, setDeleteCatMode] = useState<'keep' | 'reassign'>('keep');
+  const [deleteCatError, setDeleteCatError] = useState('');
 
   // Delete Account Modal
   const [deletingAccount, setDeletingAccount] = useState<Account | null>(null);
@@ -169,15 +216,16 @@ export function FinanceView({
   // Preview adjustment transaction inside Account Modal when editing current balance
   const previewAdjustment = useMemo(() => {
     if (!editingAccount) return null;
-    const parsedBal = Number(accBalance);
-    if (Number.isNaN(parsedBal) || !Number.isFinite(parsedBal)) return null;
+    const parsedInput = Number(accBalance);
+    if (Number.isNaN(parsedInput) || !Number.isFinite(parsedInput)) return null;
+    const targetBalance = accType === '信用卡' ? -parsedInput || 0 : parsedInput;
     return createBalanceAdjustmentPayload(
       editingAccount.id,
       editingAccount.balance,
-      parsedBal,
+      targetBalance,
       today
     );
-  }, [accBalance, editingAccount, today]);
+  }, [accBalance, accType, editingAccount, today]);
 
   const accountNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -193,13 +241,35 @@ export function FinanceView({
     ).length;
   }, [deletingAccount, transactions]);
 
+  const txFilterCategoryOptions = useMemo(() => {
+    const set = new Set<string>();
+    if (typeFilter === 'expense') {
+      expenseCategories.forEach((c) => set.add(c));
+    } else if (typeFilter === 'income') {
+      incomeCategories.forEach((c) => set.add(c));
+    } else if (typeFilter === 'transfer') {
+      set.add('帳戶互轉');
+    } else {
+      expenseCategories.forEach((c) => set.add(c));
+      incomeCategories.forEach((c) => set.add(c));
+    }
+    for (const tx of transactions) {
+      if (!tx.category) continue;
+      if (typeFilter === 'all' || tx.type === typeFilter) {
+        set.add(tx.category);
+      }
+    }
+    if (categoryFilter) set.add(categoryFilter);
+    return Array.from(set);
+  }, [typeFilter, expenseCategories, incomeCategories, transactions, categoryFilter]);
+
   const filteredTransactions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return transactions
       .filter((tx) => {
         if (monthFilter && !tx.date.startsWith(monthFilter)) return false;
         if (typeFilter !== 'all' && tx.type !== typeFilter) return false;
-        if (categoryFilter && (tx.type !== 'expense' || tx.category !== categoryFilter)) {
+        if (categoryFilter && tx.category !== categoryFilter) {
           return false;
         }
         if (accountFilter === '__deleted__') {
@@ -259,6 +329,7 @@ export function FinanceView({
     setAccName('');
     setAccType('銀行活存');
     setAccBalance('0');
+    setAccCreditLimit('');
     setAccNote('');
     setAccError('');
     setAccountModalOpen(true);
@@ -268,7 +339,18 @@ export function FinanceView({
     setEditingAccount(acc);
     setAccName(acc.name);
     setAccType(acc.type);
-    setAccBalance(String(acc.balance));
+    setAccBalance(
+      acc.type === '信用卡'
+        ? acc.balance === 0
+          ? '0'
+          : String(-acc.balance)
+        : String(acc.balance)
+    );
+    setAccCreditLimit(
+      acc.creditLimit != null && Number.isFinite(acc.creditLimit)
+        ? String(acc.creditLimit)
+        : ''
+    );
     setAccNote(acc.note ?? '');
     setAccError('');
     setAccountModalOpen(true);
@@ -281,17 +363,38 @@ export function FinanceView({
       setAccError('請輸入帳戶名稱');
       return;
     }
-    const bal = Number(accBalance);
-    if (Number.isNaN(bal) || !Number.isFinite(bal)) {
-      setAccError('目前金額必須為有效數字');
+    const parsedInput = Number(accBalance);
+    if (Number.isNaN(parsedInput) || !Number.isFinite(parsedInput)) {
+      setAccError(
+        accType === '信用卡'
+          ? '目前已刷未繳金額必須為有效數字'
+          : '目前金額必須為有效數字'
+      );
       return;
     }
+    if (accType === '信用卡' && parsedInput < 0) {
+      setAccError('目前已刷未繳金額請輸入 0 或正數');
+      return;
+    }
+
+    let parsedCreditLimit: number | undefined;
+    if (accType === '信用卡' && accCreditLimit.trim() !== '') {
+      const limitNum = Number(accCreditLimit);
+      if (Number.isNaN(limitNum) || !Number.isFinite(limitNum) || limitNum < 0) {
+        setAccError('信用額度必須為大於或等於 0 的有效數字');
+        return;
+      }
+      parsedCreditLimit = limitNum;
+    }
+
+    const bal = accType === '信用卡' ? -parsedInput || 0 : parsedInput;
 
     onSaveAccount({
       id: editingAccount?.id,
       name: trimmed,
       type: accType,
       balance: bal,
+      ...(accType === '信用卡' ? { creditLimit: parsedCreditLimit } : {}),
       currency: 'TWD',
       note: accNote.trim(),
     });
@@ -308,13 +411,16 @@ export function FinanceView({
     setTxToAccountId(accounts[1]?.id ?? accounts[0]?.id ?? '');
     setTxCategory(
       presetType === 'income'
-        ? INCOME_CATEGORIES[0]
+        ? incomeCategories[0] ?? '其他收入'
         : presetType === 'transfer'
         ? '帳戶互轉'
-        : EXPENSE_CATEGORIES[0]
+        : expenseCategories[0] ?? '其他'
     );
     setTxNote('');
     setTxError('');
+    setInlineAddCatOpen(false);
+    setInlineAddCatName('');
+    setInlineAddCatError('');
     setTxModalOpen(true);
   };
 
@@ -374,6 +480,9 @@ export function FinanceView({
     setTxCategory(tx.category);
     setTxNote(tx.note ?? '');
     setTxError('');
+    setInlineAddCatOpen(false);
+    setInlineAddCatName('');
+    setInlineAddCatError('');
     setTxModalOpen(true);
   };
 
@@ -381,9 +490,94 @@ export function FinanceView({
     if (isEditingDeletedAccountTx) return;
     setTxType(nextType);
     setTxError('');
-    if (nextType === 'income') setTxCategory(INCOME_CATEGORIES[0]);
-    else if (nextType === 'expense') setTxCategory(EXPENSE_CATEGORIES[0]);
+    setInlineAddCatOpen(false);
+    setInlineAddCatName('');
+    setInlineAddCatError('');
+    if (nextType === 'income') setTxCategory(incomeCategories[0] ?? '其他收入');
+    else if (nextType === 'expense') setTxCategory(expenseCategories[0] ?? '其他');
     else setTxCategory('帳戶互轉');
+  };
+
+  const handleConfirmInlineAddCategory = async () => {
+    if (txType === 'transfer') return;
+    setInlineAddCatSaving(true);
+    setInlineAddCatError('');
+    try {
+      const created = await onAddCategory(txType, inlineAddCatName);
+      setTxCategory(created.name);
+      setInlineAddCatOpen(false);
+      setInlineAddCatName('');
+    } catch (err) {
+      setInlineAddCatError(
+        err instanceof Error ? err.message : '新增分類失敗'
+      );
+    } finally {
+      setInlineAddCatSaving(false);
+    }
+  };
+
+  const openCategoryManagerModal = () => {
+    setCatManagerTab('expense');
+    setNewCatName('');
+    setCatManagerError('');
+    setRenamingCatId(null);
+    setRenameCatValue('');
+    setRenameCatError('');
+    setDeletingCatId(null);
+    setDeleteCatMode('keep');
+    setDeleteCatError('');
+    setCatManagerOpen(true);
+  };
+
+  const countTransactionsForCategory = (kind: CategoryKind, name: string) =>
+    transactions.filter((tx) => tx.type === kind && tx.category === name).length;
+
+  const handleManagerAddCategory = async (e: FormEvent) => {
+    e.preventDefault();
+    setCatManagerBusy(true);
+    setCatManagerError('');
+    try {
+      await onAddCategory(catManagerTab, newCatName);
+      setNewCatName('');
+    } catch (err) {
+      setCatManagerError(
+        err instanceof Error ? err.message : '新增分類失敗'
+      );
+    } finally {
+      setCatManagerBusy(false);
+    }
+  };
+
+  const handleConfirmRenameCategory = async (categoryId: string) => {
+    setCatManagerBusy(true);
+    setRenameCatError('');
+    try {
+      await onRenameCategory(categoryId, renameCatValue);
+      setRenamingCatId(null);
+      setRenameCatValue('');
+    } catch (err) {
+      setRenameCatError(
+        err instanceof Error ? err.message : '重新命名失敗'
+      );
+    } finally {
+      setCatManagerBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteCategory = async (categoryId: string) => {
+    setCatManagerBusy(true);
+    setDeleteCatError('');
+    try {
+      await onDeleteCategory(categoryId, deleteCatMode);
+      setDeletingCatId(null);
+      setDeleteCatMode('keep');
+    } catch (err) {
+      setDeleteCatError(
+        err instanceof Error ? err.message : '刪除分類失敗'
+      );
+    } finally {
+      setCatManagerBusy(false);
+    }
   };
 
   const handleTxSubmit = (e: FormEvent) => {
@@ -544,6 +738,15 @@ export function FinanceView({
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            onClick={openCategoryManagerModal}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            <Tags className="h-4 w-4" aria-hidden="true" />
+            管理分類
+          </button>
+
+          <button
+            type="button"
             onClick={() => setImportModalOpen(true)}
             disabled={accounts.length === 0}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0"
@@ -612,7 +815,7 @@ export function FinanceView({
           totalExpense={expenseBreakdown.totalExpense}
           transactions={transactions}
           accountNameMap={accountNameMap}
-          expenseCategories={EXPENSE_CATEGORIES}
+          expenseCategories={expenseCategories}
           selectedCategory={categoryFilter}
           onSelectCategory={(cat) => {
             setCategoryFilter(cat);
@@ -705,20 +908,48 @@ export function FinanceView({
                     </div>
                   </div>
 
-                  <div className="mt-4">
-                    <div
-                      className={`text-xl font-semibold font-mono tabular-nums ${
-                        acc.balance >= 0 ? 'text-slate-900' : 'text-rose-600'
-                      }`}
-                    >
-                      {formatCurrency(acc.balance)}
-                    </div>
-                    {acc.note && (
-                      <div className="mt-1 text-xs text-slate-400 truncate">
-                        {acc.note}
+                  {acc.type === '信用卡' ? (
+                    <div className="mt-4 space-y-1.5">
+                      <div>
+                        <div className="text-xs text-slate-500">已刷未繳金額</div>
+                        <div
+                          className={`text-xl font-semibold font-mono tabular-nums ${
+                            acc.balance < 0 ? 'text-rose-600' : 'text-slate-900'
+                          }`}
+                        >
+                          {formatCurrency(acc.balance === 0 ? 0 : -acc.balance)}
+                        </div>
                       </div>
-                    )}
-                  </div>
+                      {acc.creditLimit != null && Number.isFinite(acc.creditLimit) && (
+                        <div className="flex items-center justify-between text-xs text-slate-600">
+                          <span>可用額度</span>
+                          <span className="font-mono tabular-nums font-medium text-slate-900">
+                            {formatCurrency(acc.creditLimit + acc.balance)}
+                          </span>
+                        </div>
+                      )}
+                      {acc.note && (
+                        <div className="pt-0.5 text-xs text-slate-400 truncate">
+                          {acc.note}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="mt-4">
+                      <div
+                        className={`text-xl font-semibold font-mono tabular-nums ${
+                          acc.balance >= 0 ? 'text-slate-900' : 'text-rose-600'
+                        }`}
+                      >
+                        {formatCurrency(acc.balance)}
+                      </div>
+                      {acc.note && (
+                        <div className="mt-1 text-xs text-slate-400 truncate">
+                          {acc.note}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -752,7 +983,7 @@ export function FinanceView({
                     type="button"
                     onClick={() => {
                       setTypeFilter(t.id);
-                      if (t.id !== 'expense') setCategoryFilter(null);
+                      if (t.id !== 'all') setCategoryFilter(null);
                     }}
                     className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                       typeFilter === t.id
@@ -764,6 +995,24 @@ export function FinanceView({
                   </button>
                 ))}
               </div>
+
+              <select
+                aria-label="依分類篩選"
+                value={categoryFilter ?? 'all'}
+                onChange={(e) =>
+                  setCategoryFilter(
+                    e.target.value === 'all' ? null : e.target.value
+                  )
+                }
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+              >
+                <option value="all">所有分類</option>
+                {txFilterCategoryOptions.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
 
               <select
                 aria-label="依帳戶篩選"
@@ -1021,27 +1270,69 @@ export function FinanceView({
                 </select>
               </div>
 
-              <div>
-                <label
-                  htmlFor="acc-balance"
-                  className="block text-xs font-medium text-slate-700 mb-1"
-                >
-                  目前金額（TWD）
-                </label>
-                <input
-                  id="acc-balance"
-                  type="number"
-                  step="1"
-                  value={accBalance}
-                  onChange={(e) => setAccBalance(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
-                />
-                {accType === '信用卡' && (
-                  <p className="mt-1 text-xs text-slate-500">
-                    提示：信用卡帳戶可設定負數金額（代表目前尚未繳清的卡費餘額）。
-                  </p>
-                )}
-              </div>
+              {accType === '信用卡' ? (
+                <>
+                  <div>
+                    <label
+                      htmlFor="acc-credit-limit"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      信用額度（TWD，選填）
+                    </label>
+                    <input
+                      id="acc-credit-limit"
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={accCreditLimit}
+                      onChange={(e) => setAccCreditLimit(e.target.value)}
+                      placeholder="例如：100000"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
+                    />
+                    <p className="mt-1 text-xs text-slate-500">
+                      僅供顯示可用額度參考，不計入總淨資產或收入。
+                    </p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="acc-balance"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      目前已刷未繳金額（TWD）
+                    </label>
+                    <input
+                      id="acc-balance"
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={accBalance}
+                      onChange={(e) => setAccBalance(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
+                    />
+                    <p className="mt-1 text-xs text-slate-500">
+                      預設為 0；請輸入正數，系統將自動以負債餘額儲存（扣減總淨資產）。
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <div>
+                  <label
+                    htmlFor="acc-balance"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    目前金額（TWD）
+                  </label>
+                  <input
+                    id="acc-balance"
+                    type="number"
+                    step="1"
+                    value={accBalance}
+                    onChange={(e) => setAccBalance(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
+                  />
+                </div>
+              )}
 
               {editingAccount && previewAdjustment && (
                 <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-600 space-y-1">
@@ -1494,23 +1785,89 @@ export function FinanceView({
                     <select
                       id="tx-cat"
                       value={txCategory}
-                      onChange={(e) => setTxCategory(e.target.value)}
+                      onChange={(e) => {
+                        if (e.target.value === ADD_CATEGORY_OPTION_VALUE) {
+                          setInlineAddCatOpen(true);
+                          setInlineAddCatName('');
+                          setInlineAddCatError('');
+                          return;
+                        }
+                        setTxCategory(e.target.value);
+                      }}
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                     >
                       {(() => {
                         const baseList =
-                          txType === 'income' ? INCOME_CATEGORIES : EXPENSE_CATEGORIES;
+                          txType === 'income'
+                            ? incomeCategories
+                            : expenseCategories;
                         const options =
                           txCategory && !baseList.includes(txCategory)
                             ? [txCategory, ...baseList]
                             : baseList;
-                        return options.map((c) => (
-                          <option key={c} value={c}>
-                            {c}
-                          </option>
-                        ));
+                        return (
+                          <>
+                            {options.map((c) => (
+                              <option key={c} value={c}>
+                                {c}
+                              </option>
+                            ))}
+                            <option value={ADD_CATEGORY_OPTION_VALUE}>
+                              ＋ 新增分類…
+                            </option>
+                          </>
+                        );
                       })()}
                     </select>
+
+                    {inlineAddCatOpen && (
+                      <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 space-y-2">
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            aria-label="新分類名稱"
+                            value={inlineAddCatName}
+                            onChange={(e) => setInlineAddCatName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleConfirmInlineAddCategory();
+                              }
+                            }}
+                            placeholder="輸入分類名稱（1-12字）"
+                            maxLength={12}
+                            disabled={inlineAddCatSaving}
+                            className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                            autoFocus
+                          />
+                          <button
+                            type="button"
+                            disabled={inlineAddCatSaving}
+                            onClick={() => void handleConfirmInlineAddCategory()}
+                            className="px-2.5 py-1.5 rounded-lg bg-btn text-xs font-medium text-white hover:bg-btn-hover disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {inlineAddCatSaving ? '新增中' : '確認'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={inlineAddCatSaving}
+                            onClick={() => {
+                              setInlineAddCatOpen(false);
+                              setInlineAddCatName('');
+                              setInlineAddCatError('');
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                          >
+                            取消
+                          </button>
+                        </div>
+                        {inlineAddCatError && (
+                          <p role="alert" className="text-xs font-medium text-rose-600">
+                            {inlineAddCatError}
+                          </p>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -1558,11 +1915,316 @@ export function FinanceView({
         </div>
       )}
 
-      {/* Statement CSV / Excel Import Wizard */}
+      {/* Manage Categories Modal */}
+      {catManagerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cat-manager-title"
+        >
+          <div className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+              <div>
+                <h2
+                  id="cat-manager-title"
+                  className="text-base font-semibold text-slate-900"
+                >
+                  管理收支分類
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  自訂支出與收入分類名稱與排序；改名時將同步更新既有交易紀錄
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCatManagerOpen(false)}
+                aria-label="關閉管理分類視窗"
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="p-6 pb-3 space-y-4 border-b border-slate-200">
+              <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-slate-100 p-1">
+                {(
+                  [
+                    { id: 'expense', label: `支出分類（${expenseCategoryItems.length}）` },
+                    { id: 'income', label: `收入分類（${incomeCategoryItems.length}）` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      setCatManagerTab(tab.id);
+                      setCatManagerError('');
+                      setRenamingCatId(null);
+                      setDeletingCatId(null);
+                      setRenameCatError('');
+                      setDeleteCatError('');
+                    }}
+                    className={`py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                      catManagerTab === tab.id
+                        ? 'bg-btn text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <form onSubmit={handleManagerAddCategory} className="space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    aria-label="新增分類名稱"
+                    value={newCatName}
+                    onChange={(e) => setNewCatName(e.target.value)}
+                    placeholder={`輸入新${catManagerTab === 'expense' ? '支出' : '收入'}分類名稱（1–12 字）`}
+                    maxLength={12}
+                    disabled={catManagerBusy}
+                    className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                  />
+                  <button
+                    type="submit"
+                    disabled={catManagerBusy}
+                    className="inline-flex items-center gap-1 rounded-lg bg-btn px-4 py-2 text-xs font-medium text-white hover:bg-btn-hover disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    新增
+                  </button>
+                </div>
+                {catManagerError && (
+                  <p role="alert" className="text-xs font-medium text-rose-600">
+                    {catManagerError}
+                  </p>
+                )}
+              </form>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6 space-y-2">
+              {(catManagerTab === 'expense'
+                ? expenseCategoryItems
+                : incomeCategoryItems
+              ).map((cat, idx, list) => {
+                const isProtected = isProtectedFallbackCategory(cat.kind, cat.name);
+                const txCount = countTransactionsForCategory(cat.kind, cat.name);
+                const isRenaming = renamingCatId === cat.id;
+                const isDeleting = deletingCatId === cat.id;
+
+                return (
+                  <div
+                    key={cat.id}
+                    className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-xs font-mono tabular-nums text-slate-400 w-5 text-right shrink-0">
+                          {idx + 1}.
+                        </span>
+                        <span className="text-sm font-medium text-slate-900 truncate">
+                          {cat.name}
+                        </span>
+                        <span className="text-xs font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                          · {txCount} 筆
+                        </span>
+                        {isProtected && (
+                          <span className="text-[11px] text-slate-400 whitespace-nowrap">
+                            （預設保留）
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={idx === 0 || catManagerBusy}
+                          onClick={() => onReorderCategory(cat.id, 'up')}
+                          aria-label={`上移分類：${cat.name}`}
+                          className="p-1.5 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === list.length - 1 || catManagerBusy}
+                          onClick={() => onReorderCategory(cat.id, 'down')}
+                          aria-label={`下移分類：${cat.name}`}
+                          className="p-1.5 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={catManagerBusy}
+                          onClick={() => {
+                            setDeletingCatId(null);
+                            setDeleteCatError('');
+                            setRenamingCatId(isRenaming ? null : cat.id);
+                            setRenameCatValue(cat.name);
+                            setRenameCatError('');
+                          }}
+                          aria-label={`重新命名分類：${cat.name}`}
+                          className="p-1.5 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30"
+                        >
+                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isProtected || catManagerBusy}
+                          title={isProtected ? '預設保留分類不可刪除' : '刪除分類'}
+                          onClick={() => {
+                            setRenamingCatId(null);
+                            setRenameCatError('');
+                            setDeletingCatId(isDeleting ? null : cat.id);
+                            setDeleteCatMode('keep');
+                            setDeleteCatError('');
+                          }}
+                          aria-label={`刪除分類：${cat.name}`}
+                          className="p-1.5 rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-slate-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isRenaming && (
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                        <p className="text-xs text-slate-600">
+                          {txCount > 0
+                            ? `此分類目前有 ${txCount} 筆既有交易，改名後將一併更新為新名稱。`
+                            : '此分類目前尚無既有交易。'}
+                        </p>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            aria-label="輸入新分類名稱"
+                            value={renameCatValue}
+                            onChange={(e) => setRenameCatValue(e.target.value)}
+                            maxLength={12}
+                            disabled={catManagerBusy}
+                            className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                            autoFocus
+                          />
+                          <button
+                            type="button"
+                            disabled={catManagerBusy}
+                            onClick={() => void handleConfirmRenameCategory(cat.id)}
+                            className="px-3 py-1.5 rounded-lg bg-btn text-xs font-medium text-white hover:bg-btn-hover disabled:opacity-50 whitespace-nowrap"
+                          >
+                            確認改名
+                          </button>
+                          <button
+                            type="button"
+                            disabled={catManagerBusy}
+                            onClick={() => {
+                              setRenamingCatId(null);
+                              setRenameCatError('');
+                            }}
+                            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                          >
+                            取消
+                          </button>
+                        </div>
+                        {renameCatError && (
+                          <p role="alert" className="text-xs font-medium text-rose-600">
+                            {renameCatError}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {isDeleting && (
+                      <div className="rounded-lg border border-rose-200 bg-rose-50/60 p-3 space-y-2.5">
+                        <div className="text-xs font-medium text-slate-900">
+                          確認刪除「{cat.name}」？（目前共 {txCount} 筆交易使用此分類）
+                        </div>
+
+                        <div className="space-y-1.5 text-xs text-slate-700">
+                          <label className="flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="radio"
+                              name={`delete-cat-mode-${cat.id}`}
+                              value="keep"
+                              checked={deleteCatMode === 'keep'}
+                              onChange={() => setDeleteCatMode('keep')}
+                            />
+                            <span>舊交易保留原分類名稱（「{cat.name}」）</span>
+                          </label>
+                          <label className="flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="radio"
+                              name={`delete-cat-mode-${cat.id}`}
+                              value="reassign"
+                              checked={deleteCatMode === 'reassign'}
+                              onChange={() => setDeleteCatMode('reassign')}
+                            />
+                            <span>
+                              舊交易改歸到「{getFallbackCategoryName(cat.kind)}」
+                            </span>
+                          </label>
+                        </div>
+
+                        {deleteCatError && (
+                          <p role="alert" className="text-xs font-medium text-rose-600">
+                            {deleteCatError}
+                          </p>
+                        )}
+
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={catManagerBusy}
+                            onClick={() => {
+                              setDeletingCatId(null);
+                              setDeleteCatError('');
+                            }}
+                            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            disabled={catManagerBusy}
+                            onClick={() => void handleConfirmDeleteCategory(cat.id)}
+                            className="px-3 py-1.5 rounded-lg bg-rose-600 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                          >
+                            {catManagerBusy ? '刪除中...' : '確認刪除'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-6 py-3">
+              <span className="text-[11px] text-slate-500">
+                系統保留分類（初始餘額、餘額校正、投資交易）不列入此清單。
+              </span>
+              <button
+                type="button"
+                onClick={() => setCatManagerOpen(false)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+              >
+                完成
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Statement CSV / Excel / Markdown Import Wizard */}
       <StatementImportModal
         isOpen={importModalOpen}
         accounts={accounts}
-        expenseCategories={EXPENSE_CATEGORIES}
+        transactions={transactions}
+        expenseCategories={expenseCategories}
+        incomeCategories={incomeCategories}
         onClose={() => setImportModalOpen(false)}
         onBatchImport={handleBatchImport}
       />

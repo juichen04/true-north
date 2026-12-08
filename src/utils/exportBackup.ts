@@ -1,7 +1,9 @@
 import type {
   Account,
   AccountType,
+  CategoryKind,
   DailyReflection,
+  FinanceCategory,
   InboxTask,
   LifeOSData,
   StockSide,
@@ -12,6 +14,7 @@ import type {
   Transaction,
   TransactionType,
 } from '../types/lifeos';
+import { isReservedCategory } from './financeMath';
 import { slotToTime } from './timeSlots';
 
 function csvEscape(value: string | number | boolean | undefined | null): string {
@@ -50,6 +53,7 @@ export function buildJsonBackup(data: LifeOSData, exportedAt = new Date().toISOS
       data: {
         accounts: data.accounts,
         transactions: enrichedTransactions,
+        categories: data.categories ?? [],
         schedules: data.timeBlocks,
         inboxTasks: data.inboxTasks,
         stocks: data.stockTrades,
@@ -67,6 +71,7 @@ export interface ParsedJsonBackup {
   exportedAt?: string;
   accounts: Account[];
   transactions: Transaction[];
+  categories: FinanceCategory[];
   timeBlocks: TimeBlock[];
   inboxTasks: InboxTask[];
   stockTrades: StockTrade[];
@@ -118,6 +123,7 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
   const hasRecognizedKey = [
     'accounts',
     'transactions',
+    'categories',
     'schedules',
     'timeBlocks',
     'inboxTasks',
@@ -138,11 +144,22 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
     .map((item, idx) => {
       const rawType = String(item.type ?? '銀行活存') as AccountType;
+      const type = VALID_ACCOUNT_TYPES.has(rawType) ? rawType : '銀行活存';
+      const parsedCreditLimit =
+        item.creditLimit != null && item.creditLimit !== ''
+          ? Number(item.creditLimit)
+          : undefined;
       return {
         id: String(item.id || `imp-acc-${idx}`),
         name: String(item.name ?? '').trim() || `未命名帳戶 ${idx + 1}`,
-        type: VALID_ACCOUNT_TYPES.has(rawType) ? rawType : '銀行活存',
+        type,
         balance: Number(item.balance ?? 0) || 0,
+        ...(type === '信用卡' &&
+        parsedCreditLimit !== undefined &&
+        Number.isFinite(parsedCreditLimit) &&
+        parsedCreditLimit >= 0
+          ? { creditLimit: parsedCreditLimit }
+          : {}),
         currency: String(item.currency || 'TWD'),
         note: String(item.note ?? ''),
       };
@@ -309,11 +326,36 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
     })
     .filter((ref) => /^\d{4}-\d{2}-\d{2}$/.test(ref.date));
 
+  const rawCategories = Array.isArray(payload.categories) ? payload.categories : [];
+  const seenCategoryKeys = new Set<string>();
+  const categories: FinanceCategory[] = [];
+  rawCategories.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const rec = item as Record<string, unknown>;
+    const rawKind = String(rec.kind ?? '');
+    if (rawKind !== 'expense' && rawKind !== 'income') return;
+    const kind: CategoryKind = rawKind;
+    const name = String(rec.name ?? '').trim();
+    if (!name || name.length > 12 || isReservedCategory(name)) return;
+    const dedupKey = `${kind}:${name}`;
+    if (seenCategoryKeys.has(dedupKey)) return;
+    seenCategoryKeys.add(dedupKey);
+    const sortOrderRaw = Number(rec.sortOrder ?? rec.sort_order ?? idx);
+    categories.push({
+      id: String(rec.id || `imp-cat-${idx}`),
+      kind,
+      name,
+      sortOrder: Number.isFinite(sortOrderRaw) ? Math.round(sortOrderRaw) : idx,
+      createdAt: String(rec.createdAt ?? rec.created_at ?? nowIso),
+    });
+  });
+
   return {
     version: String(rootObj.version || '1.0'),
     exportedAt: typeof rootObj.exportedAt === 'string' ? rootObj.exportedAt : undefined,
     accounts,
     transactions,
+    categories,
     timeBlocks,
     inboxTasks,
     stockTrades,
@@ -366,10 +408,18 @@ export function buildCsvBackup(data: LifeOSData): string {
 
   lines.push('');
   lines.push('[資金帳戶 Accounts]');
-  lines.push('帳戶ID,名稱,類型,目前餘額,幣別,備註');
+  lines.push('帳戶ID,名稱,類型,目前餘額,信用額度,幣別,備註');
   for (const acc of data.accounts) {
     lines.push(
-      [acc.id, acc.name, acc.type, acc.balance, acc.currency, acc.note ?? '']
+      [
+        acc.id,
+        acc.name,
+        acc.type,
+        acc.balance,
+        acc.creditLimit ?? '',
+        acc.currency,
+        acc.note ?? '',
+      ]
         .map(csvEscape)
         .join(',')
     );
@@ -448,4 +498,14 @@ export function triggerDownloadFile(filename: string, content: string, mimeType:
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 }
+
+export function formatUserAccountLabel(email: string): string {
+  const trimmed = email.trim();
+  const atIndex = trimmed.indexOf('@');
+  if (atIndex > 0) {
+    return trimmed.slice(0, atIndex);
+  }
+  return trimmed;
+}
+
 

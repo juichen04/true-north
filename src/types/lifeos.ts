@@ -46,11 +46,22 @@ export interface Account {
   name: string;
   type: AccountType;
   balance: number;
+  creditLimit?: number;
   currency: string;
   note?: string;
 }
 
 export type TransactionType = 'expense' | 'income' | 'transfer';
+
+export type CategoryKind = 'expense' | 'income';
+
+export interface FinanceCategory {
+  id: string;
+  kind: CategoryKind;
+  name: string;
+  sortOrder: number;
+  createdAt: string;
+}
 
 export interface Transaction {
   id: string;
@@ -113,6 +124,7 @@ export interface LifeOSData {
   timeBlocks: TimeBlock[];
   accounts: Account[];
   transactions: Transaction[];
+  categories?: FinanceCategory[];
   stockTrades: StockTrade[];
   stockPrices: Record<string, number>;
   reflections: Record<string, DailyReflection>;

@@ -39,7 +39,7 @@ export function Sidebar({
       <aside className="hidden lg:flex lg:w-60 lg:shrink-0 lg:flex-col border-r border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
         <div className="flex h-16 items-center px-6 border-b border-slate-200 dark:border-zinc-800">
           <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-zinc-50 whitespace-nowrap">
-            LifeOS
+            True North
           </span>
         </div>
 

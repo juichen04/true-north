@@ -163,15 +163,15 @@ export function buildIcsFromSchedules(schedules, options = {}) {
   const dtstamp = formatUtcTimestamp(options.now ?? new Date());
   const calendarName =
     filter === 'plan'
-      ? 'LifeOS 計畫時間箱'
+      ? 'True North 計畫時間箱'
       : filter === 'log'
-      ? 'LifeOS 實際時間紀錄'
-      : 'LifeOS 時間箱行程';
+      ? 'True North 實際時間紀錄'
+      : 'True North 時間箱行程';
 
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
-    'PRODID:-//LifeOS//Timeboxing Calendar 1.0//ZH',
+    'PRODID:-//True North//Timeboxing Calendar 1.0//ZH',
     'CALSCALE:GREGORIAN',
     'METHOD:PUBLISH',
     `X-WR-CALNAME:${escapeIcsText(calendarName)}`,
@@ -229,7 +229,7 @@ export function buildIcsFromSchedules(schedules, options = {}) {
       `DTEND;TZID=Asia/Taipei:${dtEnd}`,
       `SUMMARY:${escapeIcsText(`${prefix} ${title}`)}`,
       `DESCRIPTION:${escapeIcsText(desc)}`,
-      `CATEGORIES:${escapeIcsText(block.category || 'LifeOS')}`,
+      `CATEGORIES:${escapeIcsText(block.category || 'True North')}`,
       `STATUS:${kind === 'log' ? 'CONFIRMED' : 'TENTATIVE'}`,
       'TRANSP:OPAQUE',
       'END:VEVENT'
@@ -343,7 +343,7 @@ export function createCalendarHandler(deps = {}) {
       res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
       res.setHeader(
         'Content-Disposition',
-        'inline; filename="lifeos-calendar.ics"'
+        'inline; filename="true-north-calendar.ics"'
       );
       res.setHeader(
         'Cache-Control',

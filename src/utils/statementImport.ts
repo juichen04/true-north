@@ -1,6 +1,19 @@
-import type { TransactionType } from '../types/lifeos';
+import type { Transaction, TransactionType } from '../types/lifeos';
 
-export const MIN_IMPORT_DATE = '2025-06-01';
+export type SingleAmountPolarity = 'expense' | 'income';
+
+export type SkipReason =
+  | 'invalid_date'
+  | 'before_min_date'
+  | 'zero_or_empty'
+  | 'subtotal';
+
+export const SKIP_REASON_LABELS: Record<SkipReason, string> = {
+  invalid_date: '日期無法辨識',
+  before_min_date: '早於截止日',
+  zero_or_empty: '金額為 0 或空白',
+  subtotal: '小計或合計列',
+};
 
 export interface ColumnMapping {
   dateCol: string;
@@ -11,7 +24,10 @@ export interface ColumnMapping {
 
 export interface ParsedPreviewRow {
   rowId: string;
+  sourceRowNumber: number;
+  sourceRowLabel?: string;
   selected: boolean;
+  possibleDuplicate: boolean;
   date: string;
   type: Extract<TransactionType, 'expense' | 'income'>;
   amount: number;
@@ -19,20 +35,86 @@ export interface ParsedPreviewRow {
   note: string;
 }
 
+export interface SkippedRowDetail {
+  rowNumber: number;
+  rowLabel: string;
+  reason: SkipReason;
+  rawRow: Record<string, unknown>;
+  expenseAmount: number;
+  incomeAmount: number;
+}
+
+export interface ReconciliationSummary {
+  totalSourceRows: number;
+  importableCount: number;
+  skippedCount: number;
+  duplicateCount: number;
+  rawExpenseTotal: number;
+  rawIncomeTotal: number;
+  selectedExpenseTotal: number;
+  selectedIncomeTotal: number;
+  skippedByReason: Record<SkipReason, SkippedRowDetail[]>;
+  skippedExpenseByReason: Record<SkipReason, number>;
+  skippedIncomeByReason: Record<SkipReason, number>;
+}
+
 export interface BuildPreviewResult {
   rows: ParsedPreviewRow[];
   skippedBeforeMinDate: number;
   skippedInvalid: number;
+  skippedDetails: SkippedRowDetail[];
+  summary: ReconciliationSummary;
+}
+
+export interface StatementTableSource {
+  id: string;
+  name: string;
+  matrix: unknown[][];
+  detectedHeaderRowIndex: number;
+}
+
+export interface ImportPreviewOptions {
+  expenseCategories?: string[];
+  incomeCategories?: string[];
+  defaultYear?: number;
+  singleAmountPositiveAs?: SingleAmountPolarity;
+  rowLabels?: string[];
+  existingTransactions?: Array<
+    Pick<Transaction, 'date' | 'type' | 'amount' | 'note'>
+  >;
+}
+
+export function roundCurrency2(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const sign = value < 0 ? -1 : 1;
+  return (Math.round(Math.abs(value) * 100 + 1e-9) / 100) * sign;
+}
+
+export function formatDecimalCurrency(value: number, showSign = false): string {
+  const rounded = roundCurrency2(value);
+  const absFormatted = Math.abs(rounded).toLocaleString('zh-TW', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  });
+  if (rounded < 0) return `-$${absFormatted}`;
+  if (showSign && rounded > 0) return `+$${absFormatted}`;
+  return `$${absFormatted}`;
 }
 
 /**
  * Parses common bank/credit-card statement dates into YYYY-MM-DD:
- * - ISO / slash: 2025-06-15, 2025/6/5, 2025/06/15 14:20:00
+ * - ISO / slash / dot: 2025-06-15, 2025/6/5, 2025.06.15, with optional weekday or time
+ * - Chinese: 2025年6月5日, 114年6月15日, 2025年6月5日 (四) 14:20
  * - Compact: 20250615
- * - Taiwan ROC year: 114/06/15 or 114-06-15 (adds 1911)
+ * - Two-digit Western year: 25/06/15, 25-6-5 (00..99 => 2000 + year)
+ * - Taiwan ROC year: 114/06/15 or 114-06-15 (100..199 => year + 1911)
+ * - Yearless month/day: 6/15, 06-15, 6月15日 (uses defaultYear)
  * - Excel serial number (e.g. 45809 => 2025-06-01)
  */
-export function parseSpreadsheetDate(raw: unknown): string | null {
+export function parseSpreadsheetDate(
+  raw: unknown,
+  defaultYear: number = new Date().getFullYear()
+): string | null {
   if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
     const y = raw.getFullYear();
     const m = String(raw.getMonth() + 1).padStart(2, '0');
@@ -58,12 +140,12 @@ export function parseSpreadsheetDate(raw: unknown): string | null {
   if (/^\d{5}$/.test(text)) {
     const serial = Number(text);
     if (serial > 20000 && serial < 90000) {
-      return parseSpreadsheetDate(serial);
+      return parseSpreadsheetDate(serial, defaultYear);
     }
   }
 
-  // YYYYMMDD
-  const compact = text.match(/^(\d{4})(\d{2})(\d{2})$/);
+  // YYYYMMDD (optionally followed by time / weekday)
+  const compact = text.match(/^(\d{4})(\d{2})(\d{2})(?=$|[\sT(（,])/);
   if (compact) {
     return validateCalendarDate(
       Number(compact[1]),
@@ -72,16 +154,36 @@ export function parseSpreadsheetDate(raw: unknown): string | null {
     );
   }
 
-  // YYYY-MM-DD or YYYY/MM/DD or ROC YYY/MM/DD (with optional time)
-  const sep = text.match(/^(\d{2,4})[\/\-年.](\d{1,2})[\/\-月.](\d{1,2})/);
-  if (sep) {
-    let year = Number(sep[1]);
-    const month = Number(sep[2]);
-    const day = Number(sep[3]);
-    if (year < 200) {
-      year += 1911; // 民國年轉西元年
+  // 3-part date: YYYY/MM/DD, YYYY年M月D日, 114/06/15, 25/06/15
+  const fullSep = text.match(
+    /^(\d{2,4})\s*[\/\-年.]\s*(\d{1,2})\s*[\/\-月.]\s*(\d{1,2})\s*(?:日)?(?=$|[\sT(（,星期週])/
+  );
+  if (fullSep) {
+    const yearStr = fullSep[1];
+    let year = Number(yearStr);
+    const month = Number(fullSep[2]);
+    const day = Number(fullSep[3]);
+    if (yearStr.length <= 2) {
+      year += 2000; // 兩位數西元年（如 25/06/15 => 2025）
+    } else if (year >= 100 && year < 200) {
+      year += 1911; // 三位數民國年（如 114/06/15 => 2025）
     }
     return validateCalendarDate(year, month, day);
+  }
+
+  // 2-part yearless date: 6/15, 06-15, 6月15日, 06.15 (with optional weekday or time)
+  const safeDefaultYear =
+    Number.isFinite(defaultYear) && defaultYear >= 1990 && defaultYear <= 2100
+      ? Math.round(defaultYear)
+      : new Date().getFullYear();
+
+  const monthDaySep = text.match(
+    /^(\d{1,2})\s*[\/\-月.]\s*(\d{1,2})\s*(?:日)?(?=$|[\sT(（,星期週])/
+  );
+  if (monthDaySep) {
+    const month = Number(monthDaySep[1]);
+    const day = Number(monthDaySep[2]);
+    return validateCalendarDate(safeDefaultYear, month, day);
   }
 
   return null;
@@ -101,11 +203,11 @@ function validateCalendarDate(y: number, m: number, d: number): string | null {
 }
 
 /**
- * Parses numeric amount strings such as "NT$ 1,250", "-320", "(450)", "1,200.00".
+ * Parses numeric amount strings such as "NT$ 1,250.50", "-320.25", "(450)", "1,200.00".
  */
 export function parseAmountValue(raw: unknown): number {
   if (typeof raw === 'number') {
-    return Number.isFinite(raw) ? raw : 0;
+    return Number.isFinite(raw) ? roundCurrency2(raw) : 0;
   }
   if (typeof raw !== 'string') return 0;
   let cleaned = raw.trim();
@@ -120,7 +222,215 @@ export function parseAmountValue(raw: unknown): number {
   cleaned = cleaned.replace(/NT\$|NTD|TWD|\$|,|元|\s+/gi, '');
   const val = Number(cleaned);
   if (!Number.isFinite(val)) return 0;
-  return negative ? -Math.abs(val) : val;
+  return roundCurrency2(negative ? -Math.abs(val) : val);
+}
+
+/**
+ * Strips Markdown formatting (**bold**, `code`, [link](url)) and unescapes \|.
+ */
+export function cleanMarkdownCell(raw: string): string {
+  let text = raw;
+  // Iteratively unwrap markdown links/images [text](url) => text
+  let prev = '';
+  while (prev !== text) {
+    prev = text;
+    text = text.replace(
+      /!?\[([^\]]*)\]\((?:[^()\n]+|\([^()\n]*\))*\)/g,
+      '$1'
+    );
+  }
+  // Unwrap inline code `...`
+  text = text.replace(/`([^`]*)`/g, '$1');
+  // Unwrap bold **...** and __...__
+  text = text.replace(/\*\*([^*]+)\*\*/g, '$1');
+  text = text.replace(/__([^_]+)__/g, '$1');
+  // Restore escaped pipes
+  text = text.replace(/\\\|/g, '|');
+  return text.trim();
+}
+
+const ESCAPED_PIPE_SENTINEL = '\u0000PIPE\u0000';
+
+function splitMarkdownRow(line: string): string[] | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+
+  const masked = trimmed.replace(/\\\|/g, ESCAPED_PIPE_SENTINEL);
+  if (!masked.includes('|')) return null;
+
+  const parts = masked.split('|');
+  if (masked.startsWith('|')) parts.shift();
+  if (masked.endsWith('|')) parts.pop();
+
+  if (parts.length < 2) return null;
+  return parts.map((cell) =>
+    cell.replace(new RegExp(ESCAPED_PIPE_SENTINEL, 'g'), '\\|')
+  );
+}
+
+function isMarkdownSeparatorRow(cells: string[]): boolean {
+  if (cells.length < 2) return false;
+  return cells.every((cell) => /^:?-{1,}:?$/.test(cell.trim()));
+}
+
+/**
+ * Extracts all Markdown tables (header + |---|---| separator + body rows) from text.
+ * Ignores text outside tables.
+ */
+export function parseMarkdownTables(markdownText: string): StatementTableSource[] {
+  const lines = (markdownText || '').split(/\r?\n/);
+  const tables: StatementTableSource[] = [];
+
+  let i = 0;
+  while (i < lines.length - 1) {
+    const headerCells = splitMarkdownRow(lines[i]);
+    const sepCells = splitMarkdownRow(lines[i + 1]);
+
+    if (
+      headerCells &&
+      sepCells &&
+      headerCells.length === sepCells.length &&
+      isMarkdownSeparatorRow(sepCells)
+    ) {
+      const colCount = headerCells.length;
+      const matrix: unknown[][] = [headerCells.map(cleanMarkdownCell)];
+      let j = i + 2;
+
+      while (j < lines.length) {
+        const bodyCells = splitMarkdownRow(lines[j]);
+        if (!bodyCells) break;
+        const normalizedRow = Array.from({ length: colCount }, (_, idx) =>
+          cleanMarkdownCell(bodyCells[idx] ?? '')
+        );
+        if (normalizedRow.some((c) => c !== '')) {
+          matrix.push(normalizedRow);
+        }
+        j += 1;
+      }
+
+      const tableIndex = tables.length + 1;
+      tables.push({
+        id: `md-table-${tableIndex}`,
+        name: `表格 ${tableIndex}`,
+        matrix,
+        detectedHeaderRowIndex: 0,
+      });
+      i = j;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return tables;
+}
+
+export function detectHeaderRowIndex(matrix: unknown[][]): number {
+  const idx = matrix.findIndex(
+    (row) =>
+      Array.isArray(row) &&
+      row.filter((cell) => String(cell ?? '').trim() !== '').length >= 2
+  );
+  return idx >= 0 ? idx : 0;
+}
+
+export function extractHeadersFromRow(rawHeaderRow: unknown[]): string[] {
+  const cols: string[] = [];
+  const seen = new Map<string, number>();
+
+  rawHeaderRow.forEach((cell, idx) => {
+    const base = String(cell ?? '').trim() || `欄位_${idx + 1}`;
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    cols.push(count === 0 ? base : `${base}_${count + 1}`);
+  });
+  return cols;
+}
+
+export function matrixToTableData(
+  matrix: unknown[][],
+  headerRowIndex: number
+): {
+  cols: string[];
+  objects: Array<Record<string, unknown>>;
+  rowNumbers: number[];
+} {
+  const safeIdx = Math.max(0, Math.min(matrix.length - 1, headerRowIndex));
+  const rawHeaderRow = matrix[safeIdx] ?? [];
+  const cols = extractHeadersFromRow(rawHeaderRow);
+  const objects: Array<Record<string, unknown>> = [];
+  const rowNumbers: number[] = [];
+
+  for (let r = safeIdx + 1; r < matrix.length; r += 1) {
+    const row = matrix[r];
+    if (!Array.isArray(row)) continue;
+    const hasAnyValue = row.some((c) => String(c ?? '').trim() !== '');
+    if (!hasAnyValue) continue;
+    const obj: Record<string, unknown> = {};
+    cols.forEach((col, cIdx) => {
+      obj[col] = row[cIdx] ?? '';
+    });
+    objects.push(obj);
+    rowNumbers.push(r + 1);
+  }
+
+  return { cols, objects, rowNumbers };
+}
+
+export function canMergeStatementTables(
+  tables: StatementTableSource[]
+): boolean {
+  if (tables.length <= 1) return false;
+  const first = tables[0];
+  const firstCols = extractHeadersFromRow(
+    first.matrix[first.detectedHeaderRowIndex] ?? []
+  );
+  if (firstCols.length < 2) return false;
+  const signature = firstCols.join('\u0000');
+
+  return tables.every((t) => {
+    const cols = extractHeadersFromRow(
+      t.matrix[t.detectedHeaderRowIndex] ?? []
+    );
+    return cols.length >= 2 && cols.join('\u0000') === signature;
+  });
+}
+
+export function mergeStatementTables(tables: StatementTableSource[]): {
+  cols: string[];
+  objects: Array<Record<string, unknown>>;
+  rowLabels: string[];
+  previewMatrix: unknown[][];
+} {
+  const first = tables[0];
+  const headerRow = first.matrix[first.detectedHeaderRowIndex] ?? [];
+  const cols = extractHeadersFromRow(headerRow);
+  const objects: Array<Record<string, unknown>> = [];
+  const rowLabels: string[] = [];
+  const previewMatrix: unknown[][] = [headerRow];
+
+  for (const tbl of tables) {
+    const { objects: tblObjs, rowNumbers } = matrixToTableData(
+      tbl.matrix,
+      tbl.detectedHeaderRowIndex
+    );
+    tblObjs.forEach((obj, idx) => {
+      objects.push(obj);
+      rowLabels.push(`${tbl.name} 第 ${rowNumbers[idx]} 列`);
+    });
+    for (
+      let r = tbl.detectedHeaderRowIndex + 1;
+      r < tbl.matrix.length && previewMatrix.length < 6;
+      r += 1
+    ) {
+      const row = tbl.matrix[r];
+      if (Array.isArray(row) && row.some((c) => String(c ?? '').trim() !== '')) {
+        previewMatrix.push(row);
+      }
+    }
+  }
+
+  return { cols, objects, rowLabels, previewMatrix };
 }
 
 const EXPENSE_KEYWORD_RULES: Array<{ category: string; keywords: string[] }> = [
@@ -368,14 +678,23 @@ const EXPENSE_KEYWORD_RULES: Array<{ category: string; keywords: string[] }> = [
 
 /**
  * Automatically guesses expense category based on Taiwanese credit card / bank statement text.
+ * Falls back to '其他' when the guessed category is not in `allowedCategories` (if provided).
  */
-export function guessExpenseCategory(description: string): string {
+export function guessExpenseCategory(
+  description: string,
+  allowedCategories?: string[]
+): string {
   const normalized = (description || '').toLowerCase();
   if (!normalized) return '其他';
+
+  const allowedSet = allowedCategories ? new Set(allowedCategories) : null;
 
   for (const rule of EXPENSE_KEYWORD_RULES) {
     for (const kw of rule.keywords) {
       if (normalized.includes(kw.toLowerCase())) {
+        if (allowedSet && !allowedSet.has(rule.category)) {
+          return '其他';
+        }
         return rule.category;
       }
     }
@@ -384,7 +703,7 @@ export function guessExpenseCategory(description: string): string {
 }
 
 /**
- * Guesses best default header mapping for uploaded CSV / Excel statements.
+ * Guesses best default header mapping for uploaded CSV / Excel / Markdown statements.
  */
 export function guessColumnMapping(headers: string[]): ColumnMapping {
   const findFirst = (patterns: RegExp[]): string => {
@@ -415,89 +734,306 @@ export function guessColumnMapping(headers: string[]): ColumnMapping {
   };
 }
 
+const SUBTOTAL_EXACT_RE =
+  /^(小計|合計|總計|總金額|本期合計|本期應繳|應繳總額|應繳總金額|帳單合計|本日小計|本月合計|累計|subtotal|total|grand\s*total)$/i;
+const SUBTOTAL_CONTAINS_RE =
+  /(?:小計|合計|總計|應繳總額|帳單合計|subtotal|grand\s*total)/i;
+
+function isSubtotalRow(
+  raw: Record<string, unknown>,
+  mapping: ColumnMapping,
+  parsedDate: string | null
+): boolean {
+  const dateText = mapping.dateCol
+    ? String(raw[mapping.dateCol] ?? '').trim()
+    : '';
+  const noteText = mapping.noteCol
+    ? String(raw[mapping.noteCol] ?? '').trim()
+    : '';
+
+  if (SUBTOTAL_EXACT_RE.test(noteText) || SUBTOTAL_EXACT_RE.test(dateText)) {
+    return true;
+  }
+
+  if (!parsedDate) {
+    if (SUBTOTAL_CONTAINS_RE.test(dateText) || SUBTOTAL_CONTAINS_RE.test(noteText)) {
+      return true;
+    }
+    for (const val of Object.values(raw)) {
+      const text = String(val ?? '').trim();
+      if (SUBTOTAL_EXACT_RE.test(text)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function buildDuplicateKey(
+  date: string,
+  type: Extract<TransactionType, 'expense' | 'income'>,
+  amount: number,
+  note: string
+): string {
+  return `${date}\u0000${type}\u0000${roundCurrency2(amount).toFixed(2)}\u0000${note.trim()}`;
+}
+
 /**
- * Builds structured transaction preview rows from parsed spreadsheet objects,
- * enforcing the `minDate` ('2025-06-01') cutoff and auto-guessing categories.
+ * Builds structured transaction preview rows from parsed spreadsheet/markdown objects,
+ * optional cutoff `minDate`, dual-column splitting, single-column polarity, duplicate detection,
+ * and full reconciliation summary.
  */
 export function buildImportPreviewRows(
   rawRows: Array<Record<string, unknown>>,
   mapping: ColumnMapping,
-  minDate = MIN_IMPORT_DATE
+  minDate = '',
+  options?: ImportPreviewOptions
 ): BuildPreviewResult {
   const rows: ParsedPreviewRow[] = [];
-  let skippedBeforeMinDate = 0;
-  let skippedInvalid = 0;
+  const skippedDetails: SkippedRowDetail[] = [];
+  const skippedByReason: Record<SkipReason, SkippedRowDetail[]> = {
+    invalid_date: [],
+    before_min_date: [],
+    zero_or_empty: [],
+    subtotal: [],
+  };
+  const skippedExpenseByReason: Record<SkipReason, number> = {
+    invalid_date: 0,
+    before_min_date: 0,
+    zero_or_empty: 0,
+    subtotal: 0,
+  };
+  const skippedIncomeByReason: Record<SkipReason, number> = {
+    invalid_date: 0,
+    before_min_date: 0,
+    zero_or_empty: 0,
+    subtotal: 0,
+  };
+
+  const defaultYear = options?.defaultYear ?? new Date().getFullYear();
+  const hasExpenseCol = Boolean(mapping.expenseCol);
+  const hasIncomeCol = Boolean(mapping.incomeCol);
+  const isSingleCol = hasExpenseCol !== hasIncomeCol;
+  const singlePositiveAs: SingleAmountPolarity =
+    options?.singleAmountPositiveAs ??
+    (hasExpenseCol ? 'expense' : 'income');
+
+  const existingDupKeys = new Set<string>();
+  for (const tx of options?.existingTransactions ?? []) {
+    if (tx.type !== 'expense' && tx.type !== 'income') continue;
+    existingDupKeys.add(
+      buildDuplicateKey(tx.date, tx.type, tx.amount, tx.note ?? '')
+    );
+  }
+
+  let rawExpenseTotal = 0;
+  let rawIncomeTotal = 0;
 
   rawRows.forEach((raw, idx) => {
-    const date = mapping.dateCol ? parseSpreadsheetDate(raw[mapping.dateCol]) : null;
+    const rowNumber = idx + 1;
+    const rowLabel = options?.rowLabels?.[idx] ?? `第 ${rowNumber} 列`;
+
+    const expenseVal = hasExpenseCol
+      ? parseAmountValue(raw[mapping.expenseCol])
+      : 0;
+    const incomeVal = hasIncomeCol
+      ? parseAmountValue(raw[mapping.incomeCol])
+      : 0;
+
+    // Determine the raw row's contribution to file-level expense/income totals
+    let rowRawExpense = 0;
+    let rowRawIncome = 0;
+
+    if (hasExpenseCol && hasIncomeCol) {
+      if (expenseVal > 0) rowRawExpense = roundCurrency2(rowRawExpense + expenseVal);
+      else if (expenseVal < 0) rowRawIncome = roundCurrency2(rowRawIncome + Math.abs(expenseVal));
+
+      if (incomeVal > 0) rowRawIncome = roundCurrency2(rowRawIncome + incomeVal);
+      else if (incomeVal < 0) rowRawExpense = roundCurrency2(rowRawExpense + Math.abs(incomeVal));
+    } else if (isSingleCol) {
+      const singleVal = hasExpenseCol ? expenseVal : incomeVal;
+      if (singleVal > 0) {
+        if (singlePositiveAs === 'expense') rowRawExpense = roundCurrency2(singleVal);
+        else rowRawIncome = roundCurrency2(singleVal);
+      } else if (singleVal < 0) {
+        if (singlePositiveAs === 'expense') rowRawIncome = roundCurrency2(Math.abs(singleVal));
+        else rowRawExpense = roundCurrency2(Math.abs(singleVal));
+      }
+    }
+
+    rawExpenseTotal = roundCurrency2(rawExpenseTotal + rowRawExpense);
+    rawIncomeTotal = roundCurrency2(rawIncomeTotal + rowRawIncome);
+
+    const recordSkip = (reason: SkipReason) => {
+      const detail: SkippedRowDetail = {
+        rowNumber,
+        rowLabel,
+        reason,
+        rawRow: raw,
+        expenseAmount: rowRawExpense,
+        incomeAmount: rowRawIncome,
+      };
+      skippedDetails.push(detail);
+      skippedByReason[reason].push(detail);
+      skippedExpenseByReason[reason] = roundCurrency2(
+        skippedExpenseByReason[reason] + rowRawExpense
+      );
+      skippedIncomeByReason[reason] = roundCurrency2(
+        skippedIncomeByReason[reason] + rowRawIncome
+      );
+    };
+
+    const date = mapping.dateCol
+      ? parseSpreadsheetDate(raw[mapping.dateCol], defaultYear)
+      : null;
+
+    if (isSubtotalRow(raw, mapping, date)) {
+      recordSkip('subtotal');
+      return;
+    }
+
     if (!date) {
-      skippedInvalid += 1;
+      recordSkip('invalid_date');
       return;
     }
 
-    if (date < minDate) {
-      skippedBeforeMinDate += 1;
+    if (minDate && date < minDate) {
+      recordSkip('before_min_date');
       return;
     }
 
-    const rawNote = mapping.noteCol ? String(raw[mapping.noteCol] ?? '').trim() : '';
-    const expenseVal = mapping.expenseCol ? parseAmountValue(raw[mapping.expenseCol]) : 0;
-    const incomeVal = mapping.incomeCol ? parseAmountValue(raw[mapping.incomeCol]) : 0;
+    const rawNote = mapping.noteCol
+      ? String(raw[mapping.noteCol] ?? '').trim()
+      : '';
 
-    let type: Extract<TransactionType, 'expense' | 'income'> | null = null;
-    let amount = 0;
+    const entries: Array<{
+      type: Extract<TransactionType, 'expense' | 'income'>;
+      amount: number;
+      suffix: string;
+    }> = [];
 
-    if (mapping.expenseCol && mapping.incomeCol) {
+    if (hasExpenseCol && hasIncomeCol) {
       if (expenseVal > 0) {
-        type = 'expense';
-        amount = expenseVal;
-      } else if (incomeVal > 0) {
-        type = 'income';
-        amount = incomeVal;
+        entries.push({
+          type: 'expense',
+          amount: roundCurrency2(expenseVal),
+          suffix: 'exp',
+        });
       } else if (expenseVal < 0) {
-        type = 'income';
-        amount = Math.abs(expenseVal);
+        entries.push({
+          type: 'income',
+          amount: roundCurrency2(Math.abs(expenseVal)),
+          suffix: 'exp-neg',
+        });
       }
-    } else if (mapping.expenseCol) {
-      if (expenseVal > 0) {
-        type = 'expense';
-        amount = expenseVal;
-      } else if (expenseVal < 0) {
-        type = 'income';
-        amount = Math.abs(expenseVal);
-      }
-    } else if (mapping.incomeCol) {
+
       if (incomeVal > 0) {
-        type = 'income';
-        amount = incomeVal;
+        entries.push({
+          type: 'income',
+          amount: roundCurrency2(incomeVal),
+          suffix: 'inc',
+        });
       } else if (incomeVal < 0) {
-        type = 'expense';
-        amount = Math.abs(incomeVal);
+        entries.push({
+          type: 'expense',
+          amount: roundCurrency2(Math.abs(incomeVal)),
+          suffix: 'inc-neg',
+        });
+      }
+    } else if (isSingleCol) {
+      const singleVal = hasExpenseCol ? expenseVal : incomeVal;
+      if (singleVal > 0) {
+        entries.push({
+          type: singlePositiveAs,
+          amount: roundCurrency2(singleVal),
+          suffix: singlePositiveAs,
+        });
+      } else if (singleVal < 0) {
+        const negType: Extract<TransactionType, 'expense' | 'income'> =
+          singlePositiveAs === 'expense' ? 'income' : 'expense';
+        entries.push({
+          type: negType,
+          amount: roundCurrency2(Math.abs(singleVal)),
+          suffix: `${negType}-neg`,
+        });
       }
     }
 
-    if (!type || amount <= 0) {
-      skippedInvalid += 1;
+    if (entries.length === 0) {
+      recordSkip('zero_or_empty');
       return;
     }
 
-    const category =
-      type === 'expense'
-        ? guessExpenseCategory(rawNote)
-        : rawNote.includes('退') || rawNote.includes('回饋')
-        ? '退款回饋'
-        : '其他收入';
+    for (const entry of entries) {
+      if (entry.amount <= 0) continue;
+      const guessedIncome =
+        rawNote.includes('退') || rawNote.includes('回饋')
+          ? '退款回饋'
+          : '其他收入';
+      const category =
+        entry.type === 'expense'
+          ? guessExpenseCategory(rawNote, options?.expenseCategories)
+          : options?.incomeCategories &&
+            !options.incomeCategories.includes(guessedIncome)
+          ? '其他收入'
+          : guessedIncome;
 
-    rows.push({
-      rowId: `import-row-${idx}`,
-      selected: true,
-      date,
-      type,
-      amount: Math.round(amount),
-      category,
-      note: rawNote || (type === 'expense' ? '帳單匯入支出' : '帳單匯入入帳'),
-    });
+      const note =
+        rawNote || (entry.type === 'expense' ? '帳單匯入支出' : '帳單匯入入帳');
+      const possibleDuplicate = existingDupKeys.has(
+        buildDuplicateKey(date, entry.type, entry.amount, note)
+      );
+
+      rows.push({
+        rowId: `import-row-${idx}-${entry.suffix}`,
+        sourceRowNumber: rowNumber,
+        sourceRowLabel: rowLabel,
+        selected: !possibleDuplicate,
+        possibleDuplicate,
+        date,
+        type: entry.type,
+        amount: entry.amount,
+        category,
+        note,
+      });
+    }
   });
 
-  return { rows, skippedBeforeMinDate, skippedInvalid };
+  let selectedExpenseTotal = 0;
+  let selectedIncomeTotal = 0;
+  let duplicateCount = 0;
+  for (const r of rows) {
+    if (r.possibleDuplicate) duplicateCount += 1;
+    if (r.selected) {
+      if (r.type === 'expense') {
+        selectedExpenseTotal = roundCurrency2(selectedExpenseTotal + r.amount);
+      } else {
+        selectedIncomeTotal = roundCurrency2(selectedIncomeTotal + r.amount);
+      }
+    }
+  }
+
+  return {
+    rows,
+    skippedBeforeMinDate: skippedByReason.before_min_date.length,
+    skippedInvalid:
+      skippedByReason.invalid_date.length +
+      skippedByReason.zero_or_empty.length +
+      skippedByReason.subtotal.length,
+    skippedDetails,
+    summary: {
+      totalSourceRows: rawRows.length,
+      importableCount: rows.length,
+      skippedCount: skippedDetails.length,
+      duplicateCount,
+      rawExpenseTotal,
+      rawIncomeTotal,
+      selectedExpenseTotal,
+      selectedIncomeTotal,
+      skippedByReason,
+      skippedExpenseByReason,
+      skippedIncomeByReason,
+    },
+  };
 }

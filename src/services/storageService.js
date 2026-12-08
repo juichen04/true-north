@@ -1,5 +1,10 @@
 import { createClient } from '@supabase/supabase-js';
-import { createInitialBalancePayload } from '../utils/financeMath';
+import {
+  createDefaultCategories,
+  createInitialBalancePayload,
+  ensureDefaultCategories,
+  getFallbackCategoryName,
+} from '../utils/financeMath';
 import { slotToTime } from '../utils/timeSlots';
 
 const STORAGE_KEY = 'lifeos_v1_data';
@@ -267,6 +272,7 @@ export function createSeedData() {
         createdAt: new Date().toISOString(),
       },
     ],
+    categories: createDefaultCategories(makeUuid),
     stockTrades: [
       {
         id: 'st-1',
@@ -363,6 +369,12 @@ export function loadLocalData() {
           name: acc.name,
           type: acc.type,
           balance: Number(acc.balance ?? acc.currentBalance ?? acc.initialBalance ?? 0),
+          ...(acc.type === '信用卡' &&
+          acc.creditLimit != null &&
+          acc.creditLimit !== '' &&
+          Number.isFinite(Number(acc.creditLimit))
+            ? { creditLimit: Number(acc.creditLimit) }
+            : {}),
           currency: acc.currency || 'TWD',
           note: acc.note ?? '',
         }))
@@ -371,6 +383,7 @@ export function loadLocalData() {
       ...seed,
       ...parsed,
       accounts: migratedAccounts,
+      categories: ensureDefaultCategories(parsed.categories, makeUuid),
       theme: loadTheme(),
       reflections: parsed.reflections ?? seed.reflections,
       stockPrices: parsed.stockPrices ?? seed.stockPrices,
@@ -385,7 +398,7 @@ export function saveLocalData(data) {
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
   } catch (err) {
-    console.error('儲存 LifeOS 本地資料失敗:', err);
+    console.error('儲存 True North 本地資料失敗:', err);
   }
 }
 
@@ -420,6 +433,16 @@ function mapTransactionRow(row) {
     stockTradeId: row.stock_trade_id ?? undefined,
     category: row.category,
     note: row.note ?? '',
+    createdAt: row.created_at,
+  };
+}
+
+function mapCategoryRow(row) {
+  return {
+    id: row.id,
+    kind: row.kind,
+    name: row.name,
+    sortOrder: Number(row.sort_order ?? 0),
     createdAt: row.created_at,
   };
 }
@@ -482,6 +505,7 @@ export const storageService = {
     const [
       accountsRes,
       txRes,
+      categoriesRes,
       schedulesRes,
       inboxRes,
       stocksRes,
@@ -490,6 +514,12 @@ export const storageService = {
     ] = await Promise.all([
       supabase.from('accounts').select('*').order('created_at', { ascending: true }),
       supabase.from('transactions').select('*').order('date', { ascending: false }),
+      supabase
+        .from('categories')
+        .select('*')
+        .order('kind', { ascending: true })
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: true }),
       supabase.from('schedules').select('*').order('date', { ascending: true }).order('start_slot', { ascending: true }),
       supabase.from('inbox_tasks').select('*').order('created_at', { ascending: false }),
       supabase.from('stocks').select('*').order('date', { ascending: false }),
@@ -500,12 +530,18 @@ export const storageService = {
     const firstError =
       accountsRes.error ||
       txRes.error ||
+      categoriesRes.error ||
       schedulesRes.error ||
       inboxRes.error ||
       stocksRes.error ||
       pricesRes.error ||
       reflectionsRes.error;
     if (firstError) throw firstError;
+
+    const categories =
+      (categoriesRes.data ?? []).length > 0
+        ? (categoriesRes.data ?? []).map(mapCategoryRow)
+        : await this.ensureCloudDefaultCategories(userId);
 
     const stockPrices = {};
     for (const row of pricesRes.data ?? []) {
@@ -541,10 +577,14 @@ export const storageService = {
         name: row.name,
         type: row.type,
         balance: Number(row.balance ?? row.current_balance ?? 0),
+        ...(row.credit_limit != null && Number.isFinite(Number(row.credit_limit))
+          ? { creditLimit: Number(row.credit_limit) }
+          : {}),
         currency: row.currency || 'TWD',
         note: row.note ?? '',
       })),
       transactions: (txRes.data ?? []).map(mapTransactionRow),
+      categories,
       timeBlocks: (schedulesRes.data ?? []).map((row) => ({
         id: row.id,
         date: row.date,
@@ -583,6 +623,141 @@ export const storageService = {
       stockPrices,
       reflections,
     };
+  },
+
+  // --- Categories ---
+  /**
+   * @param {string} userId
+   * @returns {Promise<import('../types/lifeos').FinanceCategory[]>}
+   */
+  async ensureCloudDefaultCategories(userId) {
+    if (!supabase || !userId) return createDefaultCategories(makeUuid);
+    const defaults = createDefaultCategories(makeUuid);
+    const rows = defaults.map((c) => ({
+      id: c.id,
+      user_id: userId,
+      kind: c.kind,
+      name: c.name,
+      sort_order: c.sortOrder,
+    }));
+    const { data, error } = await supabase
+      .from('categories')
+      .upsert(rows, { onConflict: 'user_id,kind,name', ignoreDuplicates: true })
+      .select();
+    if (error) throw error;
+    if (Array.isArray(data) && data.length > 0) {
+      return data.map(mapCategoryRow);
+    }
+    const { data: fetched, error: fetchErr } = await supabase
+      .from('categories')
+      .select('*')
+      .eq('user_id', userId)
+      .order('kind', { ascending: true })
+      .order('sort_order', { ascending: true })
+      .order('created_at', { ascending: true });
+    if (fetchErr) throw fetchErr;
+    return (fetched ?? []).map(mapCategoryRow);
+  },
+
+  /**
+   * @param {'expense' | 'income'} kind
+   * @param {string} name
+   * @param {number} sortOrder
+   * @param {string | null} [userId]
+   * @returns {Promise<import('../types/lifeos').FinanceCategory>}
+   */
+  async createCategory(kind, name, sortOrder, userId = null) {
+    const id = makeUuid();
+    const nowIso = new Date().toISOString();
+    if (!supabase || !userId) {
+      return { id, kind, name, sortOrder, createdAt: nowIso };
+    }
+    const { data, error } = await supabase
+      .from('categories')
+      .insert({
+        id,
+        user_id: userId,
+        kind,
+        name,
+        sort_order: sortOrder,
+      })
+      .select()
+      .single();
+    if (error) throw error;
+    return mapCategoryRow(data);
+  },
+
+  /**
+   * @param {string} id
+   * @param {'expense' | 'income'} kind
+   * @param {string} oldName
+   * @param {string} newName
+   * @param {string | null} [userId]
+   */
+  async renameCategory(id, kind, oldName, newName, userId = null) {
+    if (!supabase || !userId) return;
+    const { error: catErr } = await supabase
+      .from('categories')
+      .update({ name: newName })
+      .eq('id', id)
+      .eq('user_id', userId);
+    if (catErr) throw catErr;
+
+    if (oldName !== newName) {
+      const { error: txErr } = await supabase
+        .from('transactions')
+        .update({ category: newName })
+        .eq('user_id', userId)
+        .eq('type', kind)
+        .eq('category', oldName);
+      if (txErr) throw txErr;
+    }
+  },
+
+  /**
+   * @param {string} id
+   * @param {'expense' | 'income'} kind
+   * @param {string} oldName
+   * @param {'keep' | 'reassign'} mode
+   * @param {string | null} [userId]
+   */
+  async deleteCategory(id, kind, oldName, mode = 'keep', userId = null) {
+    if (!supabase || !userId) return;
+    if (mode === 'reassign') {
+      const fallbackName = getFallbackCategoryName(kind);
+      const { error: txErr } = await supabase
+        .from('transactions')
+        .update({ category: fallbackName })
+        .eq('user_id', userId)
+        .eq('type', kind)
+        .eq('category', oldName);
+      if (txErr) throw txErr;
+    }
+    const { error: delErr } = await supabase
+      .from('categories')
+      .delete()
+      .eq('id', id)
+      .eq('user_id', userId);
+    if (delErr) throw delErr;
+  },
+
+  /**
+   * @param {Array<{ id: string; sortOrder: number }>} updates
+   * @param {string | null} [userId]
+   */
+  async reorderCategories(updates, userId = null) {
+    if (!supabase || !userId || !updates.length) return;
+    const results = await Promise.all(
+      updates.map((u) =>
+        supabase
+          .from('categories')
+          .update({ sort_order: u.sortOrder })
+          .eq('id', u.id)
+          .eq('user_id', userId)
+      )
+    );
+    const failed = results.find((r) => r.error);
+    if (failed?.error) throw failed.error;
   },
 
   // --- Schedules (30-min Timeboxing) ---
@@ -717,6 +892,13 @@ export const storageService = {
     const isEditing = Boolean(account.id);
     const id = account.id || makeUuid();
     const fallbackBalance = isEditing ? Number(account.balance ?? 0) : 0;
+    const creditLimit =
+      account.type === '信用卡' &&
+      account.creditLimit != null &&
+      account.creditLimit !== '' &&
+      Number.isFinite(Number(account.creditLimit))
+        ? Number(account.creditLimit)
+        : undefined;
 
     if (!supabase || !userId) {
       return {
@@ -724,6 +906,7 @@ export const storageService = {
         name: account.name,
         type: account.type,
         balance: fallbackBalance,
+        ...(creditLimit !== undefined ? { creditLimit } : {}),
         currency: account.currency || 'TWD',
         note: account.note ?? '',
       };
@@ -735,6 +918,7 @@ export const storageService = {
         .update({
           name: account.name,
           type: account.type,
+          credit_limit: creditLimit ?? null,
           currency: account.currency || 'TWD',
           note: account.note || '',
         })
@@ -749,6 +933,9 @@ export const storageService = {
         name: data.name,
         type: data.type,
         balance: Number(data.balance ?? data.current_balance ?? fallbackBalance),
+        ...(data.credit_limit != null && Number.isFinite(Number(data.credit_limit))
+          ? { creditLimit: Number(data.credit_limit) }
+          : {}),
         currency: data.currency || 'TWD',
         note: data.note ?? '',
       };
@@ -759,6 +946,7 @@ export const storageService = {
       user_id: userId,
       name: account.name,
       type: account.type,
+      credit_limit: creditLimit ?? null,
       currency: account.currency || 'TWD',
       note: account.note || '',
     };
@@ -797,6 +985,9 @@ export const storageService = {
       name: data.name,
       type: data.type,
       balance: Number(data.balance ?? data.current_balance ?? 0),
+      ...(data.credit_limit != null && Number.isFinite(Number(data.credit_limit))
+        ? { creditLimit: Number(data.credit_limit) }
+        : {}),
       currency: data.currency || 'TWD',
       note: data.note ?? '',
     };
@@ -829,6 +1020,9 @@ export const storageService = {
       name: row.name,
       type: row.type,
       balance: Number(row.balance ?? row.current_balance ?? 0),
+      ...(row.credit_limit != null && Number.isFinite(Number(row.credit_limit))
+        ? { creditLimit: Number(row.credit_limit) }
+        : {}),
       currency: row.currency || 'TWD',
       note: row.note ?? '',
     }));
@@ -1283,6 +1477,7 @@ export const storageService = {
     if (!supabase || !userId) return;
     const orderedTables = [
       'transactions',
+      'categories',
       'schedules',
       'inbox_tasks',
       'stocks',
@@ -1298,7 +1493,7 @@ export const storageService = {
 
   /**
    * 匯入 JSON 備份：可選擇先依外鍵順序清除現有資料，再逐表寫入
-   * （accounts -> stocks -> transactions -> inbox_tasks -> schedules -> stock_prices -> reflections）
+   * （accounts -> stocks -> transactions -> categories -> inbox_tasks -> schedules -> stock_prices -> reflections）
    * 並重新從雲端載入資料以取得 trigger 計算後的最新餘額。
    * @param {string | null} userId
    * @param {import('../utils/exportBackup').ParsedJsonBackup} backup
@@ -1315,6 +1510,7 @@ export const storageService = {
         theme: loadTheme(),
         accounts: backup.accounts ?? [],
         transactions: backup.transactions ?? [],
+        categories: ensureDefaultCategories(backup.categories, makeUuid),
         timeBlocks: backup.timeBlocks ?? [],
         inboxTasks: backup.inboxTasks ?? [],
         stockTrades: backup.stockTrades ?? [],
@@ -1379,6 +1575,12 @@ export const storageService = {
         name: acc.name,
         type: acc.type,
         [balanceCol]: 0,
+        credit_limit:
+          acc.type === '信用卡' &&
+          acc.creditLimit != null &&
+          Number.isFinite(Number(acc.creditLimit))
+            ? Number(acc.creditLimit)
+            : null,
         currency: acc.currency || 'TWD',
         note: acc.note || '',
       });
@@ -1522,6 +1724,19 @@ export const storageService = {
     }));
     if (reflectionRows.length > 0) {
       await upsertInChunks('reflections', reflectionRows, 'user_id,date');
+    }
+
+    // 8. categories
+    const categoryRows = (backup.categories ?? []).map((cat, idx) => ({
+      id: makeUuid(),
+      user_id: userId,
+      kind: cat.kind,
+      name: cat.name,
+      sort_order: Number.isFinite(Number(cat.sortOrder)) ? cat.sortOrder : idx,
+      created_at: cat.createdAt || nowIso,
+    }));
+    if (categoryRows.length > 0) {
+      await upsertInChunks('categories', categoryRows, 'user_id,kind,name');
     }
 
     return this.loadAll(userId);

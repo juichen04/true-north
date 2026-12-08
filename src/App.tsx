@@ -23,8 +23,10 @@ import {
 } from './services/storageService';
 import type {
   Account,
+  CategoryKind,
   CopiedTimeBlock,
   DailyReflection,
+  FinanceCategory,
   InboxTask,
   LifeOSData,
   ModuleTab,
@@ -42,9 +44,15 @@ import {
   createInitialBalancePayload,
   createLinkedStockTransactionPayload,
   deleteAccountWithModeLocal,
+  deleteCategoryWithModeLocal,
   deleteStockTradeWithLinkedLocal,
+  ensureDefaultCategories,
+  getSortedCategoriesByKind,
   isDeletedAccountTransaction,
+  renameCategoryWithTransactionsLocal,
+  reorderCategoryLocal,
   updateStockTradeWithLinkedLocal,
+  validateCategoryName,
 } from './utils/financeMath';
 import type { ParsedJsonBackup } from './utils/exportBackup';
 
@@ -667,6 +675,169 @@ export default function App() {
     });
   };
 
+  // --- Category Handlers ---
+  const handleAddCategory = async (
+    kind: CategoryKind,
+    rawName: string
+  ): Promise<FinanceCategory> => {
+    const currentCategories = ensureDefaultCategories(data.categories);
+    const check = validateCategoryName(kind, rawName, currentCategories);
+    if (!check.valid) {
+      throw new Error(check.message);
+    }
+
+    const sameKind = getSortedCategoriesByKind(currentCategories, kind);
+    const nextSortOrder =
+      sameKind.length > 0
+        ? Math.max(...sameKind.map((c) => c.sortOrder)) + 1
+        : 0;
+
+    const useCloud = isCloudEnabled && Boolean(sessionUser);
+    setSyncState(useCloud ? 'syncing' : 'local');
+    setSyncError(null);
+
+    try {
+      const saved = await storageService.createCategory(
+        kind,
+        check.name,
+        nextSortOrder,
+        sessionUser?.id ?? null
+      );
+      setData((prev) => ({
+        ...prev,
+        categories: [...ensureDefaultCategories(prev.categories), saved],
+      }));
+      setSyncState(useCloud ? 'synced' : 'local');
+      return saved;
+    } catch (err) {
+      setSyncState('error');
+      const msg = err instanceof Error ? err.message : '新增分類失敗';
+      setSyncError(msg);
+      throw err;
+    }
+  };
+
+  const handleRenameCategory = async (
+    categoryId: string,
+    nextRawName: string
+  ): Promise<void> => {
+    const currentCategories = ensureDefaultCategories(data.categories);
+    const preview = renameCategoryWithTransactionsLocal(
+      currentCategories,
+      data.transactions,
+      categoryId,
+      nextRawName
+    );
+    if (preview.oldName === preview.newName) return;
+
+    const target = currentCategories.find((c) => c.id === categoryId);
+    if (!target) return;
+
+    const useCloud = isCloudEnabled && Boolean(sessionUser);
+    setSyncState(useCloud ? 'syncing' : 'local');
+    setSyncError(null);
+
+    try {
+      await storageService.renameCategory(
+        categoryId,
+        target.kind,
+        preview.oldName,
+        preview.newName,
+        sessionUser?.id ?? null
+      );
+      setData((prev) => {
+        const result = renameCategoryWithTransactionsLocal(
+          ensureDefaultCategories(prev.categories),
+          prev.transactions,
+          categoryId,
+          nextRawName
+        );
+        return {
+          ...prev,
+          categories: result.categories,
+          transactions: result.transactions,
+        };
+      });
+      setSyncState(useCloud ? 'synced' : 'local');
+    } catch (err) {
+      setSyncState('error');
+      const msg = err instanceof Error ? err.message : '重新命名分類失敗';
+      setSyncError(msg);
+      throw err;
+    }
+  };
+
+  const handleDeleteCategory = async (
+    categoryId: string,
+    mode: 'keep' | 'reassign'
+  ): Promise<void> => {
+    const currentCategories = ensureDefaultCategories(data.categories);
+    const preview = deleteCategoryWithModeLocal(
+      currentCategories,
+      data.transactions,
+      categoryId,
+      mode
+    );
+
+    const useCloud = isCloudEnabled && Boolean(sessionUser);
+    setSyncState(useCloud ? 'syncing' : 'local');
+    setSyncError(null);
+
+    try {
+      await storageService.deleteCategory(
+        categoryId,
+        preview.deletedCategory.kind,
+        preview.deletedCategory.name,
+        mode,
+        sessionUser?.id ?? null
+      );
+      setData((prev) => {
+        const result = deleteCategoryWithModeLocal(
+          ensureDefaultCategories(prev.categories),
+          prev.transactions,
+          categoryId,
+          mode
+        );
+        return {
+          ...prev,
+          categories: result.categories,
+          transactions: result.transactions,
+        };
+      });
+      setSyncState(useCloud ? 'synced' : 'local');
+    } catch (err) {
+      setSyncState('error');
+      const msg = err instanceof Error ? err.message : '刪除分類失敗';
+      setSyncError(msg);
+      throw err;
+    }
+  };
+
+  const handleReorderCategory = (
+    categoryId: string,
+    direction: 'up' | 'down'
+  ) => {
+    const currentCategories = ensureDefaultCategories(data.categories);
+    const { categories: nextCategories, updatedSortOrders } = reorderCategoryLocal(
+      currentCategories,
+      categoryId,
+      direction
+    );
+    if (updatedSortOrders.length === 0) return;
+
+    setData((prev) => ({
+      ...prev,
+      categories: nextCategories,
+    }));
+
+    runCloudWrite(async () => {
+      await storageService.reorderCategories(
+        updatedSortOrders,
+        sessionUser?.id ?? null
+      );
+    });
+  };
+
   // --- Stock Handlers ---
   const handleAddStockTrade = (
     trade: Omit<StockTrade, 'id' | 'createdAt'>,
@@ -974,6 +1145,7 @@ export default function App() {
               <FinanceView
                 accounts={data.accounts}
                 transactions={data.transactions}
+                categories={data.categories ?? []}
                 onSaveAccount={handleSaveAccount}
                 onDeleteAccount={handleDeleteAccount}
                 onAddTransaction={handleAddTransaction}
@@ -982,6 +1154,10 @@ export default function App() {
                 onBatchUpdateCategory={handleBatchUpdateTransactionsCategory}
                 onBatchDeleteTransactions={handleBatchDeleteTransactions}
                 onDeleteTransaction={handleDeleteTransaction}
+                onAddCategory={handleAddCategory}
+                onRenameCategory={handleRenameCategory}
+                onDeleteCategory={handleDeleteCategory}
+                onReorderCategory={handleReorderCategory}
               />
             )}
 
