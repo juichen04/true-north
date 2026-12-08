@@ -172,7 +172,7 @@ export function TimeBlockModal({
                     : 'text-slate-600 hover:text-slate-900 dark:text-zinc-300 dark:hover:text-zinc-100'
                 }`}
               >
-                計畫中（Plan）
+                計畫中
               </button>
               <button
                 type="button"
@@ -186,7 +186,7 @@ export function TimeBlockModal({
                     : 'text-slate-600 hover:text-slate-900 dark:text-zinc-300 dark:hover:text-zinc-100'
                 }`}
               >
-                已完成紀錄（Log）
+                已完成紀錄
               </button>
             </div>
           </div>

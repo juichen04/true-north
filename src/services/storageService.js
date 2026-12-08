@@ -318,6 +318,7 @@ export function createSeedData() {
       '2330': 1065,
       '0050': 194.2,
     },
+    stockSettings: [],
     reflections: {
       [today]: {
         date: today,
@@ -379,6 +380,14 @@ export function loadLocalData() {
           note: acc.note ?? '',
         }))
       : seed.accounts;
+    const migratedStockSettings = Array.isArray(parsed.stockSettings)
+      ? parsed.stockSettings
+          .filter((item) => item && typeof item === 'object' && item.symbol)
+          .map((item) => ({
+            symbol: String(item.symbol).trim().toUpperCase(),
+            isLongTerm: Boolean(item.isLongTerm),
+          }))
+      : [];
     return {
       ...seed,
       ...parsed,
@@ -387,6 +396,7 @@ export function loadLocalData() {
       theme: loadTheme(),
       reflections: parsed.reflections ?? seed.reflections,
       stockPrices: parsed.stockPrices ?? seed.stockPrices,
+      stockSettings: migratedStockSettings,
     };
   } catch {
     return createSeedData();
@@ -510,6 +520,7 @@ export const storageService = {
       inboxRes,
       stocksRes,
       pricesRes,
+      settingsRes,
       reflectionsRes,
     ] = await Promise.all([
       supabase.from('accounts').select('*').order('created_at', { ascending: true }),
@@ -524,6 +535,7 @@ export const storageService = {
       supabase.from('inbox_tasks').select('*').order('created_at', { ascending: false }),
       supabase.from('stocks').select('*').order('date', { ascending: false }),
       supabase.from('stock_prices').select('*'),
+      supabase.from('stock_settings').select('*'),
       supabase.from('reflections').select('*').order('date', { ascending: false }),
     ]);
 
@@ -535,6 +547,7 @@ export const storageService = {
       inboxRes.error ||
       stocksRes.error ||
       pricesRes.error ||
+      settingsRes.error ||
       reflectionsRes.error;
     if (firstError) throw firstError;
 
@@ -547,6 +560,11 @@ export const storageService = {
     for (const row of pricesRes.data ?? []) {
       stockPrices[row.symbol] = Number(row.current_price);
     }
+
+    const stockSettings = (settingsRes.data ?? []).map((row) => ({
+      symbol: String(row.symbol).trim().toUpperCase(),
+      isLongTerm: Boolean(row.is_long_term),
+    }));
 
     const reflections = {};
     for (const row of reflectionsRes.data ?? []) {
@@ -621,6 +639,7 @@ export const storageService = {
         createdAt: row.created_at,
       })),
       stockPrices,
+      stockSettings,
       reflections,
     };
   },
@@ -1359,6 +1378,72 @@ export const storageService = {
     if (error) throw error;
   },
 
+  /**
+   * 讀取股票設定（長期持股標記）
+   * @param {string | null} [userId]
+   * @returns {Promise<import('../types/lifeos').StockSetting[]>}
+   */
+  async fetchStockSettings(userId = null) {
+    if (!supabase || !userId) {
+      return loadLocalData().stockSettings ?? [];
+    }
+    const { data, error } = await supabase.from('stock_settings').select('*');
+    if (error) throw error;
+    return (data ?? []).map((row) => ({
+      symbol: String(row.symbol).trim().toUpperCase(),
+      isLongTerm: Boolean(row.is_long_term),
+    }));
+  },
+
+  /**
+   * 寫入或更新單一股票設定（以 symbol 為單位 upsert）
+   * @param {string} symbol
+   * @param {boolean} isLongTerm
+   * @param {string | null} [userId]
+   * @returns {Promise<import('../types/lifeos').StockSetting>}
+   */
+  async upsertStockSetting(symbol, isLongTerm, userId = null) {
+    const cleanSymbol = String(symbol ?? '').trim().toUpperCase();
+    const flag = Boolean(isLongTerm);
+    if (!cleanSymbol) {
+      throw new Error('股票代號不可為空白');
+    }
+    if (!supabase || !userId) {
+      const current = loadLocalData();
+      const list = Array.isArray(current.stockSettings) ? current.stockSettings : [];
+      const exists = list.some(
+        (s) => String(s.symbol).trim().toUpperCase() === cleanSymbol
+      );
+      const nextSettings = exists
+        ? list.map((s) =>
+            String(s.symbol).trim().toUpperCase() === cleanSymbol
+              ? { symbol: cleanSymbol, isLongTerm: flag }
+              : s
+          )
+        : [...list, { symbol: cleanSymbol, isLongTerm: flag }];
+      saveLocalData({ ...current, stockSettings: nextSettings });
+      return { symbol: cleanSymbol, isLongTerm: flag };
+    }
+    const { data, error } = await supabase
+      .from('stock_settings')
+      .upsert(
+        {
+          user_id: userId,
+          symbol: cleanSymbol,
+          is_long_term: flag,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id,symbol' }
+      )
+      .select()
+      .single();
+    if (error) throw error;
+    return {
+      symbol: String(data.symbol).trim().toUpperCase(),
+      isLongTerm: Boolean(data.is_long_term),
+    };
+  },
+
   // --- Reflections ---
   /**
    * @param {import('../types/lifeos').DailyReflection} reflection
@@ -1482,6 +1567,7 @@ export const storageService = {
       'inbox_tasks',
       'stocks',
       'stock_prices',
+      'stock_settings',
       'reflections',
       'accounts',
     ];
@@ -1493,7 +1579,7 @@ export const storageService = {
 
   /**
    * 匯入 JSON 備份：可選擇先依外鍵順序清除現有資料，再逐表寫入
-   * （accounts -> stocks -> transactions -> categories -> inbox_tasks -> schedules -> stock_prices -> reflections）
+   * （accounts -> stocks -> transactions -> categories -> inbox_tasks -> schedules -> stock_prices -> stock_settings -> reflections）
    * 並重新從雲端載入資料以取得 trigger 計算後的最新餘額。
    * @param {string | null} userId
    * @param {import('../utils/exportBackup').ParsedJsonBackup} backup
@@ -1515,6 +1601,7 @@ export const storageService = {
         inboxTasks: backup.inboxTasks ?? [],
         stockTrades: backup.stockTrades ?? [],
         stockPrices: backup.stockPrices ?? {},
+        stockSettings: backup.stockSettings ?? [],
         reflections: reflectionsMap,
       };
       saveLocalData(nextData);
@@ -1737,6 +1824,17 @@ export const storageService = {
     }));
     if (categoryRows.length > 0) {
       await upsertInChunks('categories', categoryRows, 'user_id,kind,name');
+    }
+
+    // 9. stock_settings
+    const stockSettingRows = (backup.stockSettings ?? []).map((setting) => ({
+      user_id: userId,
+      symbol: String(setting.symbol).trim().toUpperCase(),
+      is_long_term: Boolean(setting.isLongTerm),
+      updated_at: nowIso,
+    }));
+    if (stockSettingRows.length > 0) {
+      await upsertInChunks('stock_settings', stockSettingRows, 'user_id,symbol');
     }
 
     return this.loadAll(userId);

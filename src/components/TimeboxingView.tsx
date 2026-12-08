@@ -792,15 +792,6 @@ export function TimeboxingView({
     showNotice(`已將「${block.title}」轉入實際紀錄軸`);
   };
 
-  const scrollToSlot = (slot: number) => {
-    if (scrollContainerRef.current) {
-      scrollContainerRef.current.scrollTo({
-        top: Math.max(0, slot * SLOT_HEIGHT),
-        behavior: 'smooth',
-      });
-    }
-  };
-
   const computeSlotFromTrackClientY = (
     trackEl: HTMLDivElement,
     clientY: number
@@ -1127,7 +1118,7 @@ export function TimeboxingView({
       <div className="grid grid-cols-2 border-b border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
         <div className="px-6 py-3 border-r border-slate-200 dark:border-zinc-800">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
-            今日計畫時數（Plan）
+            今日計畫時數
           </div>
           <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-blue-700 dark:text-blue-400">
             {dayStats.planHours.toFixed(1)} 小時
@@ -1135,7 +1126,7 @@ export function TimeboxingView({
         </div>
         <div className="px-6 py-3">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
-            今日實際紀錄（Log）
+            今日實際紀錄
           </div>
           <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
             {dayStats.logHours.toFixed(1)} 小時
@@ -1162,7 +1153,7 @@ export function TimeboxingView({
           <div className="p-4 border-b border-slate-200 dark:border-zinc-800">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                待辦事項池（Inbox）
+                待辦事項池
               </h2>
               <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-zinc-400">
                 {inboxTasks.filter((t) => !t.completed).length} 項待辦
@@ -1436,70 +1427,36 @@ export function TimeboxingView({
           aria-label="30分鐘時間軸"
           className="lg:col-span-8 xl:col-span-9 flex flex-col min-h-0 bg-app-bg dark:bg-zinc-950 min-w-0"
         >
-          {/* Timeline Controls Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3 dark:border-zinc-800 dark:bg-zinc-950">
-            <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 dark:text-zinc-300">
-              <span className="font-semibold text-slate-900 dark:text-zinc-100">
-                00:00 – 23:30（48 格 × 30 分鐘）
-              </span>
-              <span className="text-slate-300 dark:text-zinc-700" aria-hidden="true">
-                |
-              </span>
-              <span className="text-blue-700 dark:text-blue-300 font-medium">
-                左側：計畫中（Plan）
-              </span>
-              <span className="text-emerald-700 dark:text-emerald-300 font-medium">
-                右側：已完成紀錄（Log）
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {copiedBlock && (
-                <div
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium max-w-[260px] ${
-                    copiedBlock.kind === 'plan'
-                      ? 'border-blue-300 bg-blue-50 text-blue-800'
-                      : 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                  }`}
+          {copiedBlock && (
+            <div className="flex items-center justify-end border-b border-slate-200 bg-white px-5 py-2.5 dark:border-zinc-800 dark:bg-zinc-950">
+              <div
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium max-w-[260px] ${
+                  copiedBlock.kind === 'plan'
+                    ? 'border-blue-300 bg-blue-50 text-blue-800'
+                    : 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                }`}
+              >
+                <span className="truncate">
+                  已複製：{copiedBlock.title}（
+                  {copiedBlock.kind === 'plan' ? '計畫' : '紀錄'} ·{' '}
+                  {formatSlotDuration(copiedBlock.durationSlots)}）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCopyTimeBlock(null);
+                    pastePreviewRef.current = null;
+                    setPastePreview(null);
+                  }}
+                  aria-label="清除已複製的時間區塊"
+                  title="清除剪貼內容"
+                  className="p-0.5 rounded hover:bg-black/10 shrink-0"
                 >
-                  <span className="truncate">
-                    已複製：{copiedBlock.title}（
-                    {copiedBlock.kind === 'plan' ? '計畫' : '紀錄'} ·{' '}
-                    {formatSlotDuration(copiedBlock.durationSlots)}）
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onCopyTimeBlock(null);
-                      pastePreviewRef.current = null;
-                      setPastePreview(null);
-                    }}
-                    aria-label="清除已複製的時間區塊"
-                    title="清除剪貼內容 (Esc)"
-                    className="p-0.5 rounded hover:bg-black/10 shrink-0"
-                  >
-                    <X className="h-3 w-3" aria-hidden="true" />
-                  </button>
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={() => scrollToSlot(15)}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900 whitespace-nowrap"
-              >
-                跳至 07:30
-              </button>
-              <button
-                type="button"
-                onClick={() => openCreateModal('plan', 18)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap"
-              >
-                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                手動新增行程
-              </button>
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Column Sticky Header */}
           <div className="grid grid-cols-[72px_1fr_1fr] border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600 dark:border-zinc-800 dark:bg-zinc-900/80 dark:text-zinc-300">
@@ -1507,10 +1464,10 @@ export function TimeboxingView({
               時間
             </div>
             <div className="px-4 py-2 border-r border-slate-200 dark:border-zinc-800 text-blue-700 dark:text-blue-300">
-              計畫中（Plan）
+              計畫中
             </div>
             <div className="px-4 py-2 text-emerald-700 dark:text-emerald-300">
-              已完成紀錄（Log）
+              已完成紀錄
             </div>
           </div>
 

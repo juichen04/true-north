@@ -128,6 +128,15 @@ CREATE TABLE IF NOT EXISTS public.categories (
   UNIQUE (user_id, kind, name)
 );
 
+-- 1.10 股票長期持股設定 (stock_settings)
+CREATE TABLE IF NOT EXISTS public.stock_settings (
+  user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
+  symbol TEXT NOT NULL,
+  is_long_term BOOLEAN NOT NULL DEFAULT false,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, symbol)
+);
+
 -- ============================================================================
 -- 2. 安全補齊舊版資料庫缺少的欄位 (保留所有既有資料)
 -- ============================================================================
@@ -315,6 +324,12 @@ ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS name TEXT;
 ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
+-- stock_settings 補齊欄位
+ALTER TABLE public.stock_settings ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
+ALTER TABLE public.stock_settings ADD COLUMN IF NOT EXISTS symbol TEXT;
+ALTER TABLE public.stock_settings ADD COLUMN IF NOT EXISTS is_long_term BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE public.stock_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
 -- ============================================================================
 -- 3. 建立常用查詢索引
 -- ============================================================================
@@ -340,6 +355,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.inbox_tasks,
   public.stocks,
   public.stock_prices,
+  public.stock_settings,
   public.reflections,
   public.calendar_feeds,
   public.categories
@@ -352,6 +368,7 @@ GRANT ALL ON TABLE
   public.inbox_tasks,
   public.stocks,
   public.stock_prices,
+  public.stock_settings,
   public.reflections,
   public.calendar_feeds,
   public.categories
@@ -366,6 +383,7 @@ ALTER TABLE public.schedules ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.inbox_tasks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stocks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stock_prices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.stock_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.reflections ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.calendar_feeds ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.categories ENABLE ROW LEVEL SECURITY;
@@ -440,6 +458,28 @@ CREATE POLICY "categories_owner_all" ON public.categories
   FOR ALL TO authenticated
   USING (auth.uid() = user_id)
   WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "stock_settings_select_own" ON public.stock_settings;
+DROP POLICY IF EXISTS "stock_settings_insert_own" ON public.stock_settings;
+DROP POLICY IF EXISTS "stock_settings_update_own" ON public.stock_settings;
+DROP POLICY IF EXISTS "stock_settings_delete_own" ON public.stock_settings;
+
+CREATE POLICY "stock_settings_select_own" ON public.stock_settings
+  FOR SELECT TO authenticated
+  USING (auth.uid() = user_id);
+
+CREATE POLICY "stock_settings_insert_own" ON public.stock_settings
+  FOR INSERT TO authenticated
+  WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "stock_settings_update_own" ON public.stock_settings
+  FOR UPDATE TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "stock_settings_delete_own" ON public.stock_settings
+  FOR DELETE TO authenticated
+  USING (auth.uid() = user_id);
 
 -- ============================================================================
 -- 6. 新增交易自動寫入帳戶名稱快照 Trigger (BEFORE INSERT, SECURITY INVOKER)

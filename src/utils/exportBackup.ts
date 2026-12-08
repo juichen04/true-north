@@ -6,6 +6,7 @@ import type {
   FinanceCategory,
   InboxTask,
   LifeOSData,
+  StockSetting,
   StockSide,
   StockTrade,
   TimeBlock,
@@ -58,6 +59,7 @@ export function buildJsonBackup(data: LifeOSData, exportedAt = new Date().toISOS
         inboxTasks: data.inboxTasks,
         stocks: data.stockTrades,
         stockPrices: data.stockPrices,
+        stockSettings: data.stockSettings ?? [],
         reflections: Object.values(data.reflections),
       },
     },
@@ -76,6 +78,7 @@ export interface ParsedJsonBackup {
   inboxTasks: InboxTask[];
   stockTrades: StockTrade[];
   stockPrices: Record<string, number>;
+  stockSettings: StockSetting[];
   reflections: DailyReflection[];
 }
 
@@ -130,6 +133,7 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
     'stocks',
     'stockTrades',
     'stockPrices',
+    'stockSettings',
     'reflections',
   ].some((key) => key in payload);
 
@@ -350,6 +354,22 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
     });
   });
 
+  const rawStockSettings = Array.isArray(payload.stockSettings)
+    ? payload.stockSettings
+    : [];
+  const stockSettingsMap = new Map<string, StockSetting>();
+  for (const item of rawStockSettings) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const cleanSym = String(rec.symbol ?? '').trim().toUpperCase();
+    if (!cleanSym) continue;
+    stockSettingsMap.set(cleanSym, {
+      symbol: cleanSym,
+      isLongTerm: Boolean(rec.isLongTerm ?? rec.is_long_term),
+    });
+  }
+  const stockSettings = Array.from(stockSettingsMap.values());
+
   return {
     version: String(rootObj.version || '1.0'),
     exportedAt: typeof rootObj.exportedAt === 'string' ? rootObj.exportedAt : undefined,
@@ -360,6 +380,7 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
     inboxTasks,
     stockTrades,
     stockPrices,
+    stockSettings,
     reflections,
   };
 }

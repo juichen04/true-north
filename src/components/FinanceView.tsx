@@ -697,7 +697,7 @@ export function FinanceView({
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0"
           >
             <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />
-            匯入帳單 (CSV / Excel)
+            匯入帳單
           </button>
 
           <button
@@ -1134,7 +1134,7 @@ export function FinanceView({
                       htmlFor="acc-credit-limit"
                       className="block text-xs font-medium text-slate-700 mb-1"
                     >
-                      信用額度（TWD，選填）
+                      信用額度（選填）
                     </label>
                     <input
                       id="acc-credit-limit"
@@ -1156,7 +1156,7 @@ export function FinanceView({
                       htmlFor="acc-balance"
                       className="block text-xs font-medium text-slate-700 mb-1"
                     >
-                      目前已刷未繳金額（TWD）
+                      目前已刷未繳金額
                     </label>
                     <input
                       id="acc-balance"
@@ -1178,7 +1178,7 @@ export function FinanceView({
                     htmlFor="acc-balance"
                     className="block text-xs font-medium text-slate-700 mb-1"
                   >
-                    目前金額（TWD）
+                    目前金額
                   </label>
                   <input
                     id="acc-balance"
@@ -1509,7 +1509,7 @@ export function FinanceView({
                     htmlFor="tx-amount"
                     className="block text-xs font-medium text-slate-700 mb-1"
                   >
-                    金額（TWD）
+                    金額
                   </label>
                   <input
                     id="tx-amount"
@@ -1532,7 +1532,7 @@ export function FinanceView({
                       htmlFor="tx-from"
                       className="block text-xs font-medium text-slate-700 mb-1"
                     >
-                      轉出帳戶（A）
+                      轉出帳戶
                     </label>
                     <select
                       id="tx-from"
@@ -1560,7 +1560,7 @@ export function FinanceView({
                       htmlFor="tx-to"
                       className="block text-xs font-medium text-slate-700 mb-1"
                     >
-                      轉入帳戶（B）
+                      轉入帳戶
                     </label>
                     <select
                       id="tx-to"

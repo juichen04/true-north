@@ -29,10 +29,13 @@ import {
   formatDayTradeIntCurrency,
   round2,
 } from '../utils/dayTradeMath';
-import { formatMonthLabel } from '../utils/financeMath';
+import { formatCurrency, formatMonthLabel } from '../utils/financeMath';
 
 interface DayTradeViewProps {
   trades: StockTrade[];
+  unrealizedPnL?: number;
+  unrealizedReturnPct?: number;
+  longTermCount?: number;
 }
 
 type DonutTab = 'profit' | 'loss';
@@ -77,7 +80,12 @@ interface DayTradeDonutSlice {
   color: string;
 }
 
-export function DayTradeView({ trades }: DayTradeViewProps) {
+export function DayTradeView({
+  trades,
+  unrealizedPnL = 0,
+  unrealizedReturnPct = 0,
+  longTermCount = 0,
+}: DayTradeViewProps) {
   const today = getTaipeiToday();
   const currentMonth = today.slice(0, 7);
 
@@ -259,8 +267,8 @@ export function DayTradeView({ trades }: DayTradeViewProps) {
         </div>
       </div>
 
-      {/* Three Summary Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      {/* Summary Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             今日當沖損益（{today}）
@@ -301,6 +309,30 @@ export function DayTradeView({ trades }: DayTradeViewProps) {
               {monthResult.summary.winDays} 勝 {monthResult.summary.lossDays} 敗
             </span>
           </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="text-xs text-slate-500 dark:text-zinc-400">
+            未實現損益（含手續費成本）
+          </div>
+          <div
+            className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${
+              unrealizedPnL >= 0
+                ? 'text-rose-600 dark:text-rose-400'
+                : 'text-emerald-600 dark:text-emerald-400'
+            }`}
+          >
+            {formatCurrency(unrealizedPnL, true)}{' '}
+            <span className="text-xs font-medium">
+              ({unrealizedReturnPct >= 0 ? '+' : ''}
+              {unrealizedReturnPct.toFixed(2)}%)
+            </span>
+          </div>
+          {longTermCount > 0 && (
+            <div className="mt-1 text-xs text-slate-400 dark:text-zinc-500">
+              不含 {longTermCount} 檔長期持股
+            </div>
+          )}
         </div>
       </div>
 

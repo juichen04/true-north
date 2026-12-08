@@ -586,7 +586,7 @@ export function StatementImportModal({
                 id="import-wizard-title"
                 className="text-base font-semibold text-slate-900"
               >
-                對帳單匯入精靈（CSV / Excel / Markdown）
+                對帳單匯入精靈
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
                 支援信用卡帳單、銀行對帳單與 Markdown 表格 · 提供完整金額核對與重複檢查

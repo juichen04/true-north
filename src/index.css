@@ -2,7 +2,8 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: "Noto Serif TC", "Songti TC", "PMingLiU", serif;
+  --font-sans: "Times New Roman", "Tinos", "Noto Serif TC", "Songti TC", "PMingLiU", serif;
+  --font-mono: "Times New Roman", "Tinos", "Noto Serif TC", "Songti TC", "PMingLiU", serif;
   --color-app-bg: #aaa596;
   --color-btn: #762e2e;
   --color-btn-hover: #5f2424;

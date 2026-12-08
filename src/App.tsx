@@ -1024,6 +1024,37 @@ export default function App() {
     });
   };
 
+  const handleToggleStockLongTerm = (symbol: string, isLongTerm: boolean) => {
+    const cleanSymbol = symbol.trim().toUpperCase();
+    if (!cleanSymbol) return;
+
+    setData((prev) => {
+      const currentSettings = prev.stockSettings ?? [];
+      const exists = currentSettings.some(
+        (s) => s.symbol.trim().toUpperCase() === cleanSymbol
+      );
+      const nextSettings = exists
+        ? currentSettings.map((s) =>
+            s.symbol.trim().toUpperCase() === cleanSymbol
+              ? { symbol: cleanSymbol, isLongTerm }
+              : s
+          )
+        : [...currentSettings, { symbol: cleanSymbol, isLongTerm }];
+      return {
+        ...prev,
+        stockSettings: nextSettings,
+      };
+    });
+
+    runCloudWrite(async () => {
+      await storageService.upsertStockSetting(
+        cleanSymbol,
+        isLongTerm,
+        sessionUser?.id ?? null
+      );
+    });
+  };
+
   // --- Reflection Handler ---
   const handleSaveReflection = (reflection: DailyReflection) => {
     setData((prev) => ({
@@ -1165,12 +1196,14 @@ export default function App() {
               <StocksView
                 trades={data.stockTrades}
                 stockPrices={data.stockPrices}
+                stockSettings={data.stockSettings ?? []}
                 accounts={data.accounts}
                 transactions={data.transactions}
                 onAddTrade={handleAddStockTrade}
                 onUpdateTrade={handleUpdateStockTrade}
                 onDeleteTrade={handleDeleteStockTrade}
                 onUpdatePrice={handleUpdateStockPrice}
+                onToggleLongTerm={handleToggleStockLongTerm}
               />
             )}
 

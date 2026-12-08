@@ -2628,6 +2628,182 @@ test('computeDayTradePnL handles single/multiple trades, partial match fee prora
   assert.equal(formatDayTradeIntCurrency(0.2), '$0');
 });
 
+import { loadLocalData, storageService } from '../services/storageService';
+
+test('computeStockPortfolio handles long-term holdings at cost, excludes them from unrealized P&L and return denominator, and avoids NaN when all are long-term', () => {
+  const trades: StockTrade[] = [
+    {
+      id: 'lt-1',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-10-01',
+      side: 'buy',
+      shares: 100,
+      price: 1000,
+      fee: 100, // totalCost = 100100
+      tax: 0,
+      createdAt: '2026-10-01T09:00:00Z',
+    },
+    {
+      id: 'lt-div',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-10-15',
+      side: 'dividend',
+      shares: 100,
+      price: 4, // net dividend = 400
+      fee: 0,
+      tax: 0,
+      createdAt: '2026-10-15T09:00:00Z',
+    },
+    {
+      id: 'st-1',
+      symbol: '2317',
+      name: '鴻海',
+      date: '2026-10-05',
+      side: 'buy',
+      shares: 200,
+      price: 200,
+      fee: 50, // totalCost = 40050
+      tax: 0,
+      createdAt: '2026-10-05T09:00:00Z',
+    },
+  ];
+  const prices = { '2330': 1200, '2317': 250 }; // 2317 MV = 50000 => unrealized +9950
+
+  // 1. None marked long-term => matches baseline calculation identically
+  const baseline = computeStockPortfolio(trades, prices);
+  const emptySetResult = computeStockPortfolio(trades, prices, new Set());
+  assert.deepEqual(emptySetResult, baseline);
+  assert.equal(baseline.longTermCount, 0);
+  assert.equal(baseline.totalInvested, 140150);
+  assert.equal(baseline.totalMarketValue, 120000 + 50000);
+  assert.equal(baseline.totalUnrealizedPnL, 19900 + 9950);
+  assert.equal(baseline.totalRealizedPnL, 400);
+  assert.equal(baseline.totalReturn, 29850 + 400);
+
+  // 2. Mark 2330 as long-term => MV at cost (100100), excluded from unrealized P&L & denominator
+  const oneLongTerm = computeStockPortfolio(trades, prices, new Set(['2330']));
+  assert.equal(oneLongTerm.longTermCount, 1);
+  assert.equal(oneLongTerm.totalInvested, 140150);
+  assert.equal(oneLongTerm.totalMarketValue, 100100 + 50000);
+  assert.equal(oneLongTerm.totalUnrealizedPnL, 9950);
+  assert.equal(oneLongTerm.unrealizedInvested, 40050);
+  assert.ok(Math.abs(oneLongTerm.totalUnrealizedReturnPct - (9950 / 40050) * 100) < 1e-9);
+  assert.equal(oneLongTerm.totalRealizedPnL, 400);
+  assert.equal(oneLongTerm.totalReturn, 9950 + 400);
+
+  const tsmcHolding = oneLongTerm.holdings.find((h) => h.symbol === '2330')!;
+  assert.equal(tsmcHolding.isLongTerm, true);
+  assert.equal(tsmcHolding.marketValue, 100100);
+  assert.equal(tsmcHolding.unrealizedPnL, 0);
+  assert.equal(tsmcHolding.unrealizedReturnPct, 0);
+  // Existing custom price is still preserved on holding / prices map
+  assert.equal(tsmcHolding.currentPrice, 1200);
+
+  const honhaiHolding = oneLongTerm.holdings.find((h) => h.symbol === '2317')!;
+  assert.equal(honhaiHolding.isLongTerm, false);
+  assert.equal(honhaiHolding.marketValue, 50000);
+  assert.equal(honhaiHolding.unrealizedPnL, 9950);
+
+  // 3. All holdings marked long-term => unrealizedPnL=0, returnPct=0, no NaN
+  const allLongTerm = computeStockPortfolio(trades, prices, new Set(['2330', '2317']));
+  assert.equal(allLongTerm.longTermCount, 2);
+  assert.equal(allLongTerm.totalInvested, 140150);
+  assert.equal(allLongTerm.totalMarketValue, 140150);
+  assert.equal(allLongTerm.totalUnrealizedPnL, 0);
+  assert.equal(allLongTerm.unrealizedInvested, 0);
+  assert.equal(allLongTerm.totalUnrealizedReturnPct, 0);
+  assert.equal(Number.isNaN(allLongTerm.totalUnrealizedReturnPct), false);
+  assert.equal(allLongTerm.totalRealizedPnL, 400);
+  assert.equal(allLongTerm.totalReturn, 400);
+});
+
+test('stockSettings supports legacy data without stockSettings field, local upsert, and JSON backup round-trip', async () => {
+  // 1. Legacy JSON backup missing stockSettings parses cleanly with []
+  const legacyBackupJson = JSON.stringify({
+    version: '1.0',
+    data: {
+      accounts: [],
+      transactions: [],
+      schedules: [],
+      inboxTasks: [],
+      stocks: [],
+      stockPrices: { '2330': 1050 },
+      reflections: [],
+    },
+  });
+  const parsedLegacy = parseJsonBackup(legacyBackupJson);
+  assert.deepEqual(parsedLegacy.stockSettings, []);
+
+  // 2. Backup round-trip preserves stockSettings
+  const sampleWithSettings: LifeOSData = {
+    theme: 'light',
+    inboxTasks: [],
+    timeBlocks: [],
+    accounts: [],
+    transactions: [],
+    stockTrades: [],
+    stockPrices: { '2330': 1065, '0050': 194.2 },
+    stockSettings: [
+      { symbol: '0050', isLongTerm: true },
+      { symbol: '2330', isLongTerm: false },
+    ],
+    reflections: {},
+  };
+  const roundTrip = parseJsonBackup(buildJsonBackup(sampleWithSettings));
+  assert.deepEqual(roundTrip.stockSettings, [
+    { symbol: '0050', isLongTerm: true },
+    { symbol: '2330', isLongTerm: false },
+  ]);
+
+  // 3. Legacy localStorage payload missing stockSettings loads safely as [] and supports upsertStockSetting
+  const store = new Map<string, string>();
+  const legacyLocalPayload = {
+    theme: 'light',
+    inboxTasks: [],
+    timeBlocks: [],
+    accounts: [],
+    transactions: [],
+    stockTrades: [],
+    stockPrices: { '2330': 1000 },
+    reflections: {},
+  };
+  store.set('lifeos_v1_data', JSON.stringify(legacyLocalPayload));
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v));
+      },
+    },
+  };
+
+  try {
+    const loadedLegacy = loadLocalData();
+    assert.deepEqual(loadedLegacy.stockSettings, []);
+
+    await storageService.upsertStockSetting('0050', true, null);
+    await storageService.upsertStockSetting('2330', false, null);
+    await storageService.upsertStockSetting('0050', false, null);
+
+    const fetched = await storageService.fetchStockSettings(null);
+    assert.deepEqual(fetched, [
+      { symbol: '0050', isLongTerm: false },
+      { symbol: '2330', isLongTerm: false },
+    ]);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+});
+
+
 
 
 

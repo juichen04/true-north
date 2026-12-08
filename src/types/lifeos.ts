@@ -95,6 +95,11 @@ export interface StockTrade {
   createdAt: string;
 }
 
+export interface StockSetting {
+  symbol: string;
+  isLongTerm: boolean;
+}
+
 export interface StockHolding {
   symbol: string;
   name: string;
@@ -106,6 +111,7 @@ export interface StockHolding {
   marketValue: number;
   unrealizedPnL: number;
   unrealizedReturnPct: number;
+  isLongTerm: boolean;
 }
 
 export interface DailyReflection {
@@ -127,5 +133,6 @@ export interface LifeOSData {
   categories?: FinanceCategory[];
   stockTrades: StockTrade[];
   stockPrices: Record<string, number>;
+  stockSettings?: StockSetting[];
   reflections: Record<string, DailyReflection>;
 }

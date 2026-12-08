@@ -161,7 +161,7 @@ export function AppleCalendarModal({
               id="apple-cal-modal-title"
               className="text-lg font-semibold text-slate-900 dark:text-zinc-50"
             >
-              Apple 日曆訂閱設定（RFC 5545 .ics）
+              Apple 日曆訂閱設定
             </h2>
             <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
               台灣時區 Asia/Taipei · 目前共編譯 {eventCount} 筆 VEVENT 行程
@@ -193,8 +193,8 @@ export function AppleCalendarModal({
               {(
                 [
                   { id: 'all', label: '全部行程' },
-                  { id: 'plan', label: '僅計畫中 (Plan)' },
-                  { id: 'log', label: '僅已完成紀錄 (Log)' },
+                  { id: 'plan', label: '僅計畫中' },
+                  { id: 'log', label: '僅已完成紀錄' },
                 ] as const
               ).map((opt) => (
                 <button
@@ -217,7 +217,7 @@ export function AppleCalendarModal({
           <section className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3 dark:border-zinc-800 dark:bg-zinc-950">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                個人專屬訂閱網址（Vercel Serverless API：/api/calendar.ics）
+                個人專屬訂閱網址
               </h3>
               {hasFeedUrl && (
                 <a

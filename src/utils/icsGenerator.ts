@@ -140,7 +140,7 @@ export function generateIcsCalendar(
     const kindPrefix = block.kind === 'plan' ? '[計畫]' : '[紀錄]';
     const summary = `${kindPrefix} ${block.title}`;
     const descParts = [
-      `狀態：${block.kind === 'plan' ? '計畫中 (Plan)' : '已完成紀錄 (Log)'}`,
+      `狀態：${block.kind === 'plan' ? '計畫中' : '已完成紀錄'}`,
       `分類：${block.category}`,
       block.description ? `備註：${block.description}` : '',
     ].filter(Boolean);

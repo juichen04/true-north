@@ -7,7 +7,13 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useState, type FormEvent } from 'react';
-import type { Account, StockSide, StockTrade, Transaction } from '../types/lifeos';
+import type {
+  Account,
+  StockSetting,
+  StockSide,
+  StockTrade,
+  Transaction,
+} from '../types/lifeos';
 import {
   computeStockPortfolio,
   formatCurrency,
@@ -21,6 +27,7 @@ import { DayTradeView } from './DayTradeView';
 interface StocksViewProps {
   trades: StockTrade[];
   stockPrices: Record<string, number>;
+  stockSettings?: StockSetting[];
   accounts?: Account[];
   transactions?: Transaction[];
   onAddTrade: (
@@ -34,17 +41,20 @@ interface StocksViewProps {
   ) => void;
   onDeleteTrade: (id: string) => void;
   onUpdatePrice: (symbol: string, price: number) => void;
+  onToggleLongTerm?: (symbol: string, isLongTerm: boolean) => void;
 }
 
 export function StocksView({
   trades,
   stockPrices,
+  stockSettings = [],
   accounts = [],
   transactions = [],
   onAddTrade,
   onUpdateTrade,
   onDeleteTrade,
   onUpdatePrice,
+  onToggleLongTerm,
 }: StocksViewProps) {
   const today = getTaipeiToday();
   const [activeSubTab, setActiveSubTab] = useState<'holdings' | 'daytrade'>(
@@ -80,9 +90,20 @@ export function StocksView({
     return transactions.find((t) => t.stockTradeId === editingTrade.id);
   }, [editingTrade, transactions]);
 
+  const longTermSymbols = useMemo(
+    () =>
+      new Set(
+        stockSettings
+          .filter((s) => s.isLongTerm)
+          .map((s) => s.symbol.trim().toUpperCase())
+          .filter(Boolean)
+      ),
+    [stockSettings]
+  );
+
   const portfolio = useMemo(
-    () => computeStockPortfolio(trades, stockPrices),
-    [trades, stockPrices]
+    () => computeStockPortfolio(trades, stockPrices, longTermSymbols),
+    [trades, stockPrices, longTermSymbols]
   );
 
   const filteredHoldings = useMemo(() => {
@@ -110,11 +131,6 @@ export function StocksView({
         return b.createdAt.localeCompare(a.createdAt);
       });
   }, [trades, search]);
-
-  const totalUnrealizedPct =
-    portfolio.totalInvested > 0
-      ? (portfolio.totalUnrealizedPnL / portfolio.totalInvested) * 100
-      : 0;
 
   const openModal = () => {
     setEditingTrade(null);
@@ -330,11 +346,16 @@ export function StocksView({
       </div>
 
       {activeSubTab === 'daytrade' ? (
-        <DayTradeView trades={trades} />
+        <DayTradeView
+          trades={trades}
+          unrealizedPnL={portfolio.totalUnrealizedPnL}
+          unrealizedReturnPct={portfolio.totalUnrealizedReturnPct}
+          longTermCount={portfolio.longTermCount}
+        />
       ) : (
         <>
           {/* Portfolio KPI Strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-5 border-b border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
+          <div className="grid grid-cols-2 lg:grid-cols-4 border-b border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
         <div className="px-6 py-3.5 border-r border-b lg:border-b-0 border-slate-200 dark:border-zinc-800">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             在庫總投入成本
@@ -351,25 +372,7 @@ export function StocksView({
             {formatCurrency(portfolio.totalMarketValue)}
           </div>
         </div>
-        <div className="px-6 py-3.5 border-r border-b lg:border-b-0 border-slate-200 dark:border-zinc-800">
-          <div className="text-xs text-slate-500 dark:text-zinc-400">
-            未實現損益（含手續費成本）
-          </div>
-          <div
-            className={`mt-0.5 text-xl font-semibold font-mono tabular-nums ${
-              portfolio.totalUnrealizedPnL >= 0
-                ? 'text-rose-600 dark:text-rose-400'
-                : 'text-emerald-600 dark:text-emerald-400'
-            }`}
-          >
-            {formatCurrency(portfolio.totalUnrealizedPnL, true)}{' '}
-            <span className="text-xs font-medium">
-              ({totalUnrealizedPct >= 0 ? '+' : ''}
-              {totalUnrealizedPct.toFixed(2)}%)
-            </span>
-          </div>
-        </div>
-        <div className="px-6 py-3.5 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-zinc-800">
+        <div className="px-6 py-3.5 border-r border-slate-200 dark:border-zinc-800">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             累積已實現收益（含股利）
           </div>
@@ -383,7 +386,7 @@ export function StocksView({
             {formatCurrency(portfolio.totalRealizedPnL, true)}
           </div>
         </div>
-        <div className="px-6 py-3.5 col-span-2 lg:col-span-1">
+        <div className="px-6 py-3.5">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             累積總報酬（未實現＋已實現）
           </div>
@@ -481,8 +484,20 @@ export function StocksView({
                           <div className="font-mono text-xs font-semibold text-blue-600 dark:text-blue-400">
                             {h.symbol}
                           </div>
-                          <div className="font-medium text-slate-900 dark:text-zinc-100">
-                            {h.name}
+                          <div className="flex items-center gap-2 font-medium text-slate-900 dark:text-zinc-100">
+                            <span>{h.name}</span>
+                            <label className="inline-flex items-center gap-1 text-xs font-normal text-slate-500 dark:text-zinc-400 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={h.isLongTerm}
+                                onChange={(e) =>
+                                  onToggleLongTerm?.(h.symbol, e.target.checked)
+                                }
+                                aria-label={`${h.symbol} ${h.name} 長期持股`}
+                                className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                              />
+                              <span>長期持股</span>
+                            </label>
                           </div>
                         </td>
                         <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700 dark:text-zinc-200 whitespace-nowrap">
@@ -495,36 +510,50 @@ export function StocksView({
                           {formatCurrency(h.totalInvested)}
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap">
-                          <input
-                            type="number"
-                            step="any"
-                            min="0"
-                            aria-label={`${h.symbol} ${h.name} 現價`}
-                            value={stockPrices[h.symbol] ?? h.currentPrice}
-                            onChange={(e) => {
-                              const val = Number(e.target.value);
-                              if (!Number.isNaN(val) && val >= 0) {
-                                onUpdatePrice(h.symbol, val);
-                              }
-                            }}
-                            className="w-24 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-right text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-                          />
+                          {h.isLongTerm ? (
+                            <span className="text-xs text-slate-400 dark:text-zinc-500">
+                              長期持股 · 不需現價
+                            </span>
+                          ) : (
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              aria-label={`${h.symbol} ${h.name} 現價`}
+                              value={stockPrices[h.symbol] ?? h.currentPrice}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                if (!Number.isNaN(val) && val >= 0) {
+                                  onUpdatePrice(h.symbol, val);
+                                }
+                              }}
+                              className="w-24 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-right text-sm font-mono tabular-nums text-slate-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                            />
+                          )}
                         </td>
                         <td className="px-4 py-3 text-right font-mono tabular-nums font-medium text-slate-900 dark:text-zinc-100 whitespace-nowrap">
                           {formatCurrency(h.marketValue)}
                         </td>
                         <td
                           className={`px-4 py-3 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
-                            isProfit
-                              ? 'text-rose-600 dark:text-rose-400'
-                              : 'text-emerald-600 dark:text-emerald-400'
+                            h.isLongTerm
+                              ? 'text-slate-400 dark:text-zinc-500'
+                              : isProfit
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : 'text-emerald-600 dark:text-emerald-400'
                           }`}
                         >
-                          <div>{formatCurrency(h.unrealizedPnL, true)}</div>
-                          <div className="text-xs font-normal">
-                            {h.unrealizedReturnPct >= 0 ? '+' : ''}
-                            {h.unrealizedReturnPct.toFixed(2)}%
-                          </div>
+                          {h.isLongTerm ? (
+                            <span>—</span>
+                          ) : (
+                            <>
+                              <div>{formatCurrency(h.unrealizedPnL, true)}</div>
+                              <div className="text-xs font-normal">
+                                {h.unrealizedReturnPct >= 0 ? '+' : ''}
+                                {h.unrealizedReturnPct.toFixed(2)}%
+                              </div>
+                            </>
+                          )}
                         </td>
                         <td
                           className={`px-4 py-3 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
@@ -701,7 +730,7 @@ export function StocksView({
                       : 'text-slate-600 hover:text-slate-900 dark:text-zinc-300'
                   }`}
                 >
-                  買入（Buy）
+                  買入
                 </button>
                 <button
                   type="button"
@@ -715,7 +744,7 @@ export function StocksView({
                       : 'text-slate-600 hover:text-slate-900 dark:text-zinc-300'
                   }`}
                 >
-                  賣出（Sell）
+                  賣出
                 </button>
                 <button
                   type="button"
@@ -808,7 +837,7 @@ export function StocksView({
                     htmlFor="st-price"
                     className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
                   >
-                    {side === 'dividend' ? '每股股利（TWD）' : '成交單價'}
+                    {side === 'dividend' ? '每股股利' : '成交單價'}
                   </label>
                   <input
                     id="st-price"

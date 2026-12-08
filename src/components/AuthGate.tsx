@@ -79,7 +79,7 @@ export function AuthGate({
                 htmlFor="auth-email"
                 className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
               >
-                電子郵件（Email）
+                電子郵件
               </label>
               <div className="relative">
                 <Mail

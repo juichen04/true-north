@@ -937,16 +937,24 @@ export function deleteStockTradeWithLinkedLocal(
  */
 export function computeStockPortfolio(
   trades: StockTrade[],
-  currentPrices: Record<string, number>
+  currentPrices: Record<string, number>,
+  longTermSymbols: Set<string> = new Set()
 ): {
   holdings: StockHolding[];
   totalInvested: number;
   totalMarketValue: number;
   totalUnrealizedPnL: number;
+  unrealizedInvested: number;
+  totalUnrealizedReturnPct: number;
+  longTermCount: number;
   totalRealizedPnL: number;
   totalReturn: number;
   warnings: string[];
 } {
+  const normalizedLongTerm = new Set(
+    Array.from(longTermSymbols, (s) => s.trim().toUpperCase()).filter(Boolean)
+  );
+
   const sorted = trades.slice().sort((a, b) => {
     if (a.date !== b.date) return a.date.localeCompare(b.date);
     return a.createdAt.localeCompare(b.createdAt);
@@ -1009,17 +1017,21 @@ export function computeStockPortfolio(
   let totalInvested = 0;
   let totalMarketValue = 0;
   let totalUnrealizedPnL = 0;
+  let unrealizedInvested = 0;
+  let longTermCount = 0;
   let totalRealizedPnL = 0;
 
   for (const pos of ledger.values()) {
     totalRealizedPnL += pos.realizedPnL;
     if (pos.shares <= 0) continue;
 
+    const isLongTerm = normalizedLongTerm.has(pos.symbol);
     const avgCost = pos.totalCost / pos.shares;
     const currentPrice = currentPrices[pos.symbol] ?? pos.lastPrice;
-    const marketValue = pos.shares * currentPrice;
-    const unrealizedPnL = marketValue - pos.totalCost;
-    const unrealizedReturnPct = pos.totalCost > 0 ? (unrealizedPnL / pos.totalCost) * 100 : 0;
+    const marketValue = isLongTerm ? pos.totalCost : pos.shares * currentPrice;
+    const unrealizedPnL = isLongTerm ? 0 : marketValue - pos.totalCost;
+    const unrealizedReturnPct =
+      !isLongTerm && pos.totalCost > 0 ? (unrealizedPnL / pos.totalCost) * 100 : 0;
 
     holdings.push({
       symbol: pos.symbol,
@@ -1032,20 +1044,32 @@ export function computeStockPortfolio(
       marketValue,
       unrealizedPnL,
       unrealizedReturnPct,
+      isLongTerm,
     });
 
     totalInvested += pos.totalCost;
     totalMarketValue += marketValue;
-    totalUnrealizedPnL += unrealizedPnL;
+    if (isLongTerm) {
+      longTermCount += 1;
+    } else {
+      totalUnrealizedPnL += unrealizedPnL;
+      unrealizedInvested += pos.totalCost;
+    }
   }
 
   holdings.sort((a, b) => b.marketValue - a.marketValue);
+
+  const totalUnrealizedReturnPct =
+    unrealizedInvested > 0 ? (totalUnrealizedPnL / unrealizedInvested) * 100 : 0;
 
   return {
     holdings,
     totalInvested,
     totalMarketValue,
     totalUnrealizedPnL,
+    unrealizedInvested,
+    totalUnrealizedReturnPct,
+    longTermCount,
     totalRealizedPnL,
     totalReturn: totalUnrealizedPnL + totalRealizedPnL,
     warnings: Array.from(warningSet),

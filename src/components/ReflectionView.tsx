@@ -269,7 +269,7 @@ export function ReflectionView({
                 htmlFor="ref-mit"
                 className="block text-sm font-semibold text-slate-900 dark:text-zinc-100 mb-1.5"
               >
-                明日最重要的一件事（MIT）
+                明日最重要的一件事
               </label>
               <input
                 id="ref-mit"

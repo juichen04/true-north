@@ -214,7 +214,7 @@ export function buildIcsFromSchedules(schedules, options = {}) {
     const prefix = kind === 'plan' ? '[計畫]' : '[紀錄]';
     const title = block.title || '未命名時間箱';
     const desc = [
-      `狀態：${kind === 'plan' ? '計畫中 (Plan)' : '已完成紀錄 (Log)'}`,
+      `狀態：${kind === 'plan' ? '計畫中' : '已完成紀錄'}`,
       `分類：${block.category || '一般'}`,
       block.description ? `備註：${block.description}` : '',
     ]
