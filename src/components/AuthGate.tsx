@@ -57,13 +57,13 @@ export function AuthGate({
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-slate-50 px-4 py-12 dark:bg-zinc-950">
+    <div className="min-h-screen flex items-center justify-center bg-app-bg px-4 py-12 dark:bg-zinc-950">
       <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-8 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
         <div className="pb-6 border-b border-slate-200 dark:border-zinc-800">
           <div className="text-xl font-bold tracking-tight text-slate-900 dark:text-zinc-50">
             True North
           </div>
-          <p className="mt-1.5 text-sm text-slate-600 dark:text-zinc-400">
+          <p className="mt-1.5 text-sm text-slate-500 dark:text-zinc-400">
             透過 Supabase Auth 登入個人帳號，跨裝置加密同步時間軸、記帳、股票與每日省思。
           </p>
         </div>
@@ -135,12 +135,12 @@ export function AuthGate({
             <button
               type="submit"
               disabled={loading}
-              className="w-full rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
+              className="w-full rounded-lg bg-btn px-4 py-2.5 text-sm font-medium text-white hover:bg-btn-hover disabled:opacity-50 transition-colors"
             >
               {loading ? '驗證中...' : '登入 True North 雲端空間'}
             </button>
 
-            <div className="pt-3 border-t border-slate-200 dark:border-zinc-800">
+            <div className="pt-3 border-t border-slate-100 dark:border-zinc-800">
               <button
                 type="button"
                 onClick={onEnterLocalDemo}
@@ -153,7 +153,7 @@ export function AuthGate({
           </form>
         ) : (
           <div className="mt-6 space-y-4">
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs leading-relaxed text-slate-700 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300 space-y-2">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs leading-relaxed text-slate-600 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300 space-y-2">
               <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-zinc-100">
                 <Database className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
                 <span>尚未偵測到 Supabase 連線環境變數</span>
@@ -189,7 +189,7 @@ export function AuthGate({
             <button
               type="button"
               onClick={onEnterLocalDemo}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
+              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-btn px-4 py-2.5 text-sm font-medium text-white hover:bg-btn-hover transition-colors"
             >
               <span>進入本機展示</span>
               <ArrowRight className="h-4 w-4" aria-hidden="true" />

@@ -53,9 +53,9 @@ export function Sidebar({
                 type="button"
                 onClick={() => onSelectTab(item.id)}
                 aria-current={isActive ? 'page' : undefined}
-                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
-                  isActive
-                    ? 'bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-left transition-colors focus-visible:outline-2 focus-visible:outline-btn ${
+                    isActive
+                    ? 'bg-btn text-white hover:bg-btn-hover'
                     : 'text-slate-700 hover:bg-slate-100 dark:text-zinc-300 dark:hover:bg-zinc-900'
                 }`}
               >
@@ -67,8 +67,8 @@ export function Sidebar({
                   <div
                     className={`text-xs mt-0.5 truncate ${
                       isActive
-                        ? 'text-slate-300 dark:text-zinc-600'
-                        : 'text-slate-500 dark:text-zinc-500'
+                        ? 'text-white/80'
+                        : 'text-slate-400 dark:text-zinc-500'
                     }`}
                   >
                     {item.sublabel}
@@ -109,7 +109,7 @@ export function Sidebar({
                 <button
                   type="button"
                   onClick={() => setConfirmReset(false)}
-                  className="flex-1 px-2.5 py-1 text-xs font-medium rounded border border-slate-300 text-slate-700 hover:bg-white dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800 whitespace-nowrap"
+                  className="flex-1 px-2.5 py-1 text-xs font-medium rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800 whitespace-nowrap"
                 >
                   取消
                 </button>
@@ -135,7 +135,7 @@ export function Sidebar({
               aria-current={isActive ? 'page' : undefined}
               className={`flex flex-col items-center justify-center gap-1 min-h-[44px] min-w-0 px-1 py-1 rounded-lg text-[11px] sm:text-xs font-medium transition-colors ${
                 isActive
-                  ? 'text-blue-600 dark:text-blue-400'
+                  ? 'text-btn font-semibold'
                   : 'text-slate-500 dark:text-zinc-400'
               }`}
             >

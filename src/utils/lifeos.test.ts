@@ -7,6 +7,7 @@ import {
   findNextAvailableSlot,
   computeDailyTimeStats,
   computeDraggedSlotRange,
+  computePasteRange,
 } from './timeSlots';
 import {
   escapeIcsText,
@@ -1772,4 +1773,146 @@ test('deleteAccountWithModeLocal keep preserves transactions with accountName sn
   assert.equal(parsedT2.toAccountName, '國泰活存');
 });
 
+test('computePasteRange handles normal paste, end-of-day clamping, overlap rejection, no-hover fallback, cross-track, and cross-date', () => {
+  const blocks: TimeBlock[] = [
+    {
+      id: 'b-plan-morning',
+      date: '2026-12-07',
+      kind: 'plan',
+      title: '深度開發',
+      category: '深度工作',
+      startSlot: 18, // 09:00 - 11:00 (4 slots)
+      endSlot: 22,
+      createdAt: '2026-12-07T00:00:00Z',
+    },
+    {
+      id: 'b-plan-afternoon',
+      date: '2026-12-07',
+      kind: 'plan',
+      title: '會議',
+      category: '會議溝通',
+      startSlot: 28, // 14:00 - 15:00 (2 slots)
+      endSlot: 30,
+      createdAt: '2026-12-07T00:00:00Z',
+    },
+  ];
+
+  // 1. 一般貼上：滑鼠停在 12:00 (slot 24) 貼上 4 格 (2 小時) 計畫區塊
+  const normalPaste = computePasteRange(
+    blocks,
+    '2026-12-07',
+    'plan',
+    24,
+    { kind: 'plan', startSlot: 18 },
+    4
+  );
+  assert.deepEqual(normalPaste, {
+    kind: 'plan',
+    range: { startSlot: 24, endSlot: 28 },
+    previewRange: { startSlot: 24, endSlot: 28 },
+    reason: null,
+  });
+
+  // 2. 貼齊結尾：滑鼠在 slot 46 (23:00)，貼上 4 格 (2 小時) 超過 48，起點往前調整至 44 (22:00 - 24:00)
+  const clampEndPaste = computePasteRange(
+    blocks,
+    '2026-12-07',
+    'plan',
+    46,
+    { kind: 'plan', startSlot: 18 },
+    4
+  );
+  assert.deepEqual(clampEndPaste, {
+    kind: 'plan',
+    range: { startSlot: 44, endSlot: 48 },
+    previewRange: { startSlot: 44, endSlot: 48 },
+    reason: null,
+  });
+
+  // 3. 與既有區塊重疊被拒絕（不自動移位）
+  const overlapPaste = computePasteRange(
+    blocks,
+    '2026-12-07',
+    'plan',
+    26, // 26..30 與 b-plan-afternoon (28..30) 重疊
+    { kind: 'plan', startSlot: 18 },
+    4
+  );
+  assert.equal(overlapPaste.kind, 'plan');
+  assert.equal(overlapPaste.range, null);
+  assert.deepEqual(overlapPaste.previewRange, { startSlot: 26, endSlot: 30 });
+  assert.ok(overlapPaste.reason && overlapPaste.reason.includes('重疊'));
+
+  // 4. 無滑鼠位置（hoverSlot = null）：原位置已被佔用時，使用 findNextAvailableSlot 找最近空檔；若整軌滿檔則失敗
+  const noHoverFallback = computePasteRange(
+    blocks,
+    '2026-12-07',
+    null,
+    null,
+    { kind: 'plan', startSlot: 18 },
+    4
+  );
+  assert.deepEqual(noHoverFallback, {
+    kind: 'plan',
+    range: { startSlot: 22, endSlot: 26 },
+    previewRange: { startSlot: 22, endSlot: 26 },
+    reason: null,
+  });
+
+  const fullDayBlocks: TimeBlock[] = [
+    {
+      id: 'b-full',
+      date: '2026-12-09',
+      kind: 'plan',
+      title: '全天佔滿',
+      category: '深度工作',
+      startSlot: 0,
+      endSlot: 48,
+      createdAt: '2026-12-09T00:00:00Z',
+    },
+  ];
+  const noSpacePaste = computePasteRange(
+    fullDayBlocks,
+    '2026-12-09',
+    null,
+    null,
+    { kind: 'plan', startSlot: 18 },
+    2
+  );
+  assert.equal(noSpacePaste.range, null);
+  assert.equal(noSpacePaste.previewRange, null);
+  assert.ok(noSpacePaste.reason && noSpacePaste.reason.includes('空檔'));
+
+  // 5. 跨軌道（計畫貼成紀錄）：即便 plan 軌 18..22 已有行程，貼到 log 軌 18 仍成功
+  const crossTrackPaste = computePasteRange(
+    blocks,
+    '2026-12-07',
+    'log',
+    18,
+    { kind: 'plan', startSlot: 18 },
+    4
+  );
+  assert.deepEqual(crossTrackPaste, {
+    kind: 'log',
+    range: { startSlot: 18, endSlot: 22 },
+    previewRange: { startSlot: 18, endSlot: 22 },
+    reason: null,
+  });
+
+  // 6. 跨日期貼上：複製 2026-12-07 的 18..22，切換到 2026-12-08 後無滑鼠位置時直接貼在原起點 18..22
+  const crossDatePaste = computePasteRange(
+    blocks,
+    '2026-12-08',
+    null,
+    null,
+    { kind: 'plan', startSlot: 18 },
+    4
+  );
+  assert.deepEqual(crossDatePaste, {
+    kind: 'plan',
+    range: { startSlot: 18, endSlot: 22 },
+    previewRange: { startSlot: 18, endSlot: 22 },
+    reason: null,
+  });
+});
 

@@ -19,6 +19,15 @@ export interface TimeBlock {
   createdAt: string;
 }
 
+export interface CopiedTimeBlock {
+  title: string;
+  description: string;
+  category: TimeBlockCategory;
+  kind: TimeBlockKind;
+  durationSlots: number;
+  originalStartSlot: number;
+}
+
 export interface InboxTask {
   id: string;
   title: string;

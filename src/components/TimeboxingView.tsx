@@ -7,6 +7,7 @@ import {
   Circle,
   Plus,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   useEffect,
@@ -14,9 +15,11 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import type {
+  CopiedTimeBlock,
   InboxTask,
   TimeBlock,
   TimeBlockCategory,
@@ -26,6 +29,7 @@ import {
   TOTAL_SLOTS,
   computeDailyTimeStats,
   computeDraggedSlotRange,
+  computePasteRange,
   findNextAvailableSlot,
   formatSlotDuration,
   formatSlotRange,
@@ -49,6 +53,8 @@ interface TimeboxingViewProps {
   onChangeDate: (date: string) => void;
   inboxTasks: InboxTask[];
   timeBlocks: TimeBlock[];
+  copiedBlock: CopiedTimeBlock | null;
+  onCopyTimeBlock: (block: CopiedTimeBlock | null) => void;
   onAddInboxTask: (task: Omit<InboxTask, 'id' | 'createdAt' | 'completed'>) => void;
   onToggleInboxTask: (id: string) => void;
   onDeleteInboxTask: (id: string) => void;
@@ -62,7 +68,7 @@ interface TimeboxingViewProps {
     startSlot: number;
     endSlot: number;
     sourceInboxId?: string;
-  }) => void;
+  }) => Promise<void> | void;
   onDeleteTimeBlock: (id: string) => void;
   onOpenAppleCalendar: () => void;
 }
@@ -78,6 +84,8 @@ export function TimeboxingView({
   onChangeDate,
   inboxTasks,
   timeBlocks,
+  copiedBlock,
+  onCopyTimeBlock,
   onAddInboxTask,
   onToggleInboxTask,
   onDeleteInboxTask,
@@ -131,17 +139,102 @@ export function TimeboxingView({
   const [modalEndSlot, setModalEndSlot] = useState(20);
   const [editingBlock, setEditingBlock] = useState<TimeBlock | null>(null);
 
+  // Copy / paste hover & preview state
+  interface PastePreviewState {
+    targetKind: TimeBlockKind;
+    startSlot: number;
+    endSlot: number;
+    hasOverlap: boolean;
+  }
+  const [pastePreview, setPastePreview] = useState<PastePreviewState | null>(null);
+  const pastePreviewRef = useRef<PastePreviewState | null>(null);
+  const hoveredBlockRef = useRef<TimeBlock | null>(null);
+  const hoverTargetRef = useRef<{ kind: TimeBlockKind; slot: number } | null>(null);
+  const lastTrackClientPosRef = useRef<{
+    kind: TimeBlockKind;
+    clientX: number;
+    clientY: number;
+  } | null>(null);
+  const isPastingRef = useRef(false);
+
   const today = getTaipeiToday();
+
+  const showNotice = (msg: string) => {
+    setFeedbackMsg(msg);
+    setTimeout(() => {
+      setFeedbackMsg((prev) => (prev === msg ? null : prev));
+    }, 3200);
+  };
 
   const latestRef = useRef({
     timeBlocks,
     selectedDate,
     onSaveTimeBlock,
+    copiedBlock,
+    onCopyTimeBlock,
+    modalOpen,
+    showNotice,
   });
   latestRef.current = {
     timeBlocks,
     selectedDate,
     onSaveTimeBlock,
+    copiedBlock,
+    onCopyTimeBlock,
+    modalOpen,
+    showNotice,
+  };
+
+  const syncPastePreview = (
+    hover: { kind: TimeBlockKind; slot: number } | null,
+    copied: CopiedTimeBlock | null,
+    blocks: TimeBlock[],
+    date: string,
+    isDragging: boolean,
+    isModalOpen: boolean
+  ) => {
+    if (!hover || !copied || isDragging || isModalOpen) {
+      if (pastePreviewRef.current !== null) {
+        pastePreviewRef.current = null;
+        setPastePreview(null);
+      }
+      return;
+    }
+
+    const res = computePasteRange(
+      blocks,
+      date,
+      hover.kind,
+      hover.slot,
+      { kind: copied.kind, startSlot: copied.originalStartSlot },
+      copied.durationSlots
+    );
+
+    if (!res.previewRange) {
+      if (pastePreviewRef.current !== null) {
+        pastePreviewRef.current = null;
+        setPastePreview(null);
+      }
+      return;
+    }
+
+    const next: PastePreviewState = {
+      targetKind: res.kind,
+      startSlot: res.previewRange.startSlot,
+      endSlot: res.previewRange.endSlot,
+      hasOverlap: res.range === null,
+    };
+    const prev = pastePreviewRef.current;
+    if (
+      !prev ||
+      prev.targetKind !== next.targetKind ||
+      prev.startSlot !== next.startSlot ||
+      prev.endSlot !== next.endSlot ||
+      prev.hasOverlap !== next.hasOverlap
+    ) {
+      pastePreviewRef.current = next;
+      setPastePreview(next);
+    }
   };
 
   // Auto-scroll timeline to 07:30 on first mount
@@ -161,17 +254,165 @@ export function TimeboxingView({
     };
   }, []);
 
-  // Reset inline picker when switching dates
+  // Reset inline picker and stale hover block when switching dates
   useEffect(() => {
     setPickerTaskId(null);
+    hoveredBlockRef.current = null;
   }, [selectedDate]);
 
-  const showNotice = (msg: string) => {
-    setFeedbackMsg(msg);
-    setTimeout(() => {
-      setFeedbackMsg((prev) => (prev === msg ? null : prev));
-    }, 3200);
-  };
+  // Keep hoveredBlockRef valid if blocks are updated/deleted and refresh paste preview
+  useEffect(() => {
+    if (
+      hoveredBlockRef.current &&
+      !timeBlocks.some(
+        (b) =>
+          b.id === hoveredBlockRef.current?.id && b.date === selectedDate
+      )
+    ) {
+      hoveredBlockRef.current = null;
+    }
+    syncPastePreview(
+      hoverTargetRef.current,
+      copiedBlock,
+      timeBlocks,
+      selectedDate,
+      Boolean(dragState),
+      modalOpen
+    );
+  }, [copiedBlock, timeBlocks, selectedDate, dragState, modalOpen]);
+
+  // Keyboard listener for Cmd/Ctrl+C, Cmd/Ctrl+V, Esc (active only while TimeboxingView is mounted)
+  useEffect(() => {
+    const isEditableElement = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      return el.isContentEditable;
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+
+      // Do not intercept while TimeBlockModal or any other modal dialog is open
+      if (latestRef.current.modalOpen) return;
+      if (document.querySelector('[role="dialog"]')) return;
+
+      // Do not intercept while typing/focusing inside inputs, textareas, selects, or contentEditable
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) {
+        return;
+      }
+
+      // Esc clears clipboard content
+      if (
+        e.key === 'Escape' &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey
+      ) {
+        if (latestRef.current.copiedBlock) {
+          e.preventDefault();
+          latestRef.current.onCopyTimeBlock(null);
+          pastePreviewRef.current = null;
+          setPastePreview(null);
+        }
+        return;
+      }
+
+      const isShortcutModifier =
+        (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey;
+      if (!isShortcutModifier) return;
+
+      const lowerKey = e.key.toLowerCase();
+
+      if (lowerKey === 'c') {
+        const selection = window.getSelection();
+        if (selection && selection.toString().length > 0) return;
+
+        const hovered = hoveredBlockRef.current;
+        if (!hovered) return;
+
+        e.preventDefault();
+        const copied: CopiedTimeBlock = {
+          title: hovered.title,
+          description: hovered.description ?? '',
+          category: hovered.category,
+          kind: hovered.kind,
+          durationSlots: Math.max(1, hovered.endSlot - hovered.startSlot),
+          originalStartSlot: hovered.startSlot,
+        };
+        latestRef.current.onCopyTimeBlock(copied);
+        latestRef.current.showNotice(`已複製「${copied.title}」`);
+        return;
+      }
+
+      if (lowerKey === 'v') {
+        const copied = latestRef.current.copiedBlock;
+        const hover = hoverTargetRef.current;
+
+        if (!copied) {
+          if (hover) {
+            e.preventDefault();
+            latestRef.current.showNotice('尚未複製任何時間區塊');
+          }
+          return;
+        }
+
+        e.preventDefault();
+        if (isPastingRef.current) return;
+
+        const { timeBlocks: currentBlocks, selectedDate: currentDate } =
+          latestRef.current;
+
+        const result = computePasteRange(
+          currentBlocks,
+          currentDate,
+          hover?.kind ?? null,
+          hover?.slot ?? null,
+          { kind: copied.kind, startSlot: copied.originalStartSlot },
+          copied.durationSlots
+        );
+
+        if (!result.range) {
+          latestRef.current.showNotice(result.reason ?? '無法貼上此時間區塊');
+          return;
+        }
+
+        const targetRange = result.range;
+        isPastingRef.current = true;
+
+        void Promise.resolve(
+          latestRef.current.onSaveTimeBlock({
+            date: currentDate,
+            kind: result.kind,
+            title: copied.title,
+            description: copied.description,
+            category: copied.category,
+            startSlot: targetRange.startSlot,
+            endSlot: targetRange.endSlot,
+          })
+        )
+          .then(() => {
+            const [, mm, dd] = currentDate.split('-');
+            latestRef.current.showNotice(
+              `已貼上「${copied.title}」至 ${mm}/${dd} ${slotToTime(
+                targetRange.startSlot
+              )}`
+            );
+          })
+          .finally(() => {
+            window.setTimeout(() => {
+              isPastingRef.current = false;
+            }, 0);
+          });
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
 
   const dayStats = useMemo(
     () => computeDailyTimeStats(timeBlocks, selectedDate),
@@ -560,6 +801,80 @@ export function TimeboxingView({
     }
   };
 
+  const computeSlotFromTrackClientY = (
+    trackEl: HTMLDivElement,
+    clientY: number
+  ): number => {
+    const rect = trackEl.getBoundingClientRect();
+    const offsetY = clientY - rect.top;
+    return Math.max(
+      0,
+      Math.min(TOTAL_SLOTS - 1, Math.floor(offsetY / SLOT_HEIGHT))
+    );
+  };
+
+  const handleTrackMouseMove = (
+    kind: TimeBlockKind,
+    e: ReactMouseEvent<HTMLDivElement>
+  ) => {
+    const trackEl = kind === 'plan' ? planTrackRef.current : logTrackRef.current;
+    if (!trackEl) return;
+    const slot = computeSlotFromTrackClientY(trackEl, e.clientY);
+    lastTrackClientPosRef.current = {
+      kind,
+      clientX: e.clientX,
+      clientY: e.clientY,
+    };
+    const prevHover = hoverTargetRef.current;
+    if (!prevHover || prevHover.kind !== kind || prevHover.slot !== slot) {
+      hoverTargetRef.current = { kind, slot };
+      syncPastePreview(
+        hoverTargetRef.current,
+        copiedBlock,
+        timeBlocks,
+        selectedDate,
+        Boolean(dragStateRef.current),
+        modalOpen
+      );
+    }
+  };
+
+  const handleTrackMouseLeave = (kind: TimeBlockKind) => {
+    if (hoverTargetRef.current?.kind === kind) {
+      hoverTargetRef.current = null;
+      lastTrackClientPosRef.current = null;
+      syncPastePreview(
+        null,
+        copiedBlock,
+        timeBlocks,
+        selectedDate,
+        Boolean(dragStateRef.current),
+        modalOpen
+      );
+    }
+  };
+
+  const handleTimelineScroll = () => {
+    const pos = lastTrackClientPosRef.current;
+    if (!pos) return;
+    const trackEl =
+      pos.kind === 'plan' ? planTrackRef.current : logTrackRef.current;
+    if (!trackEl) return;
+    const slot = computeSlotFromTrackClientY(trackEl, pos.clientY);
+    const prevHover = hoverTargetRef.current;
+    if (!prevHover || prevHover.kind !== pos.kind || prevHover.slot !== slot) {
+      hoverTargetRef.current = { kind: pos.kind, slot };
+      syncPastePreview(
+        hoverTargetRef.current,
+        copiedBlock,
+        timeBlocks,
+        selectedDate,
+        Boolean(dragStateRef.current),
+        modalOpen
+      );
+    }
+  };
+
   const renderBlockCard = (block: TimeBlock) => {
     const span = block.endSlot - block.startSlot;
     const isCompact = span === 1;
@@ -571,10 +886,18 @@ export function TimeboxingView({
         key={block.id}
         data-block-id={block.id}
         onPointerDown={(e) => handleBlockPointerDown(e, block)}
+        onMouseEnter={() => {
+          hoveredBlockRef.current = block;
+        }}
+        onMouseLeave={() => {
+          if (hoveredBlockRef.current?.id === block.id) {
+            hoveredBlockRef.current = null;
+          }
+        }}
         onContextMenu={(e) => {
           if (dragState?.block.id === block.id) e.preventDefault();
         }}
-        title="點擊編輯，長按可拖移至其他時段"
+        title="點擊編輯，長按拖移，Cmd+C 複製"
         style={{
           top: `${block.startSlot * SLOT_HEIGHT + 2}px`,
           height: `${span * SLOT_HEIGHT - 4}px`,
@@ -708,6 +1031,45 @@ export function TimeboxingView({
     );
   };
 
+  const renderPasteGhost = (trackKind: TimeBlockKind) => {
+    if (
+      !copiedBlock ||
+      dragState ||
+      !pastePreview ||
+      pastePreview.targetKind !== trackKind
+    ) {
+      return null;
+    }
+    const span = pastePreview.endSlot - pastePreview.startSlot;
+    return (
+      <div
+        aria-hidden="true"
+        data-testid={`paste-ghost-${trackKind}`}
+        style={{
+          top: `${pastePreview.startSlot * SLOT_HEIGHT + 2}px`,
+          height: `${span * SLOT_HEIGHT - 4}px`,
+        }}
+        className={`pointer-events-none absolute inset-x-1.5 z-30 flex items-center justify-between rounded-lg border-2 border-dashed px-3 py-1 text-xs font-medium shadow-sm ${
+          pastePreview.hasOverlap
+            ? 'border-rose-500 bg-rose-100/90 text-rose-700'
+            : trackKind === 'plan'
+            ? 'border-blue-500 bg-blue-100/90 text-blue-800'
+            : 'border-emerald-500 bg-emerald-100/90 text-emerald-800'
+        }`}
+      >
+        <span className="truncate">貼上：{copiedBlock.title}</span>
+        <span className="font-mono tabular-nums whitespace-nowrap ml-2">
+          {pastePreview.hasOverlap
+            ? `時段重疊 (${formatSlotRange(
+                pastePreview.startSlot,
+                pastePreview.endSlot
+              )})`
+            : formatSlotRange(pastePreview.startSlot, pastePreview.endSlot)}
+        </span>
+      </div>
+    );
+  };
+
   return (
     <div className="flex flex-col flex-1 min-h-0">
       {/* Top Bar (3-zone contract) */}
@@ -721,7 +1083,7 @@ export function TimeboxingView({
             type="button"
             onClick={() => onChangeDate(shiftDate(selectedDate, -1))}
             aria-label="前一天"
-            className="p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+            className="p-2 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
           >
             <ChevronLeft className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -732,12 +1094,12 @@ export function TimeboxingView({
             onChange={(e) => {
               if (e.target.value) onChangeDate(e.target.value);
             }}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-mono text-slate-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono text-slate-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
           />
           <button
             type="button"
             onClick={() => onChangeDate(today)}
-            className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900 whitespace-nowrap"
+            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900 whitespace-nowrap"
           >
             今天
           </button>
@@ -745,7 +1107,7 @@ export function TimeboxingView({
             type="button"
             onClick={() => onChangeDate(shiftDate(selectedDate, 1))}
             aria-label="後一天"
-            className="p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+            className="p-2 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
           >
             <ChevronRight className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -754,7 +1116,7 @@ export function TimeboxingView({
         <button
           type="button"
           onClick={onOpenAppleCalendar}
-          className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200 whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-2 rounded-lg bg-btn px-4 py-2 text-sm font-medium text-white hover:bg-btn-hover transition-colors whitespace-nowrap shrink-0"
         >
           <CalendarPlus className="h-4 w-4" aria-hidden="true" />
           Apple 日曆訂閱設定
@@ -767,7 +1129,7 @@ export function TimeboxingView({
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             今日計畫時數（Plan）
           </div>
-          <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-blue-600 dark:text-blue-400">
+          <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-blue-700 dark:text-blue-400">
             {dayStats.planHours.toFixed(1)} 小時
           </div>
         </div>
@@ -775,7 +1137,7 @@ export function TimeboxingView({
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             今日實際紀錄（Log）
           </div>
-          <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+          <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
             {dayStats.logHours.toFixed(1)} 小時
           </div>
         </div>
@@ -857,7 +1219,7 @@ export function TimeboxingView({
               </div>
               <button
                 type="submit"
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white hover:bg-blue-700 transition-colors"
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-btn px-3 py-2 text-xs font-medium text-white hover:bg-btn-hover transition-colors"
               >
                 <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                 加入待辦事項池
@@ -880,7 +1242,7 @@ export function TimeboxingView({
                   className={`py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                     inboxFilter === tab.id
                       ? 'bg-white text-slate-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+                      : 'text-slate-500 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100'
                   }`}
                 >
                   {tab.label}
@@ -891,7 +1253,7 @@ export function TimeboxingView({
 
           <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-900">
             {filteredInbox.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500 dark:text-zinc-400">
+              <div className="p-6 text-center text-xs text-slate-400 dark:text-zinc-400">
                 目前沒有符合篩選條件的待辦事項。
               </div>
             ) : (
@@ -912,7 +1274,7 @@ export function TimeboxingView({
                   >
                     {task.completed ? (
                       <CheckCircle2
-                        className="h-4 w-4 text-emerald-600 dark:text-emerald-400"
+                        className="h-4 w-4 text-emerald-700 dark:text-emerald-400"
                         aria-hidden="true"
                       />
                     ) : (
@@ -1044,7 +1406,7 @@ export function TimeboxingView({
                                 onClick={() =>
                                   handleConfirmSchedulePicker(task)
                                 }
-                                className="rounded-md bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40"
+                                className="rounded-md bg-btn px-2.5 py-1 text-xs font-medium text-white hover:bg-btn-hover disabled:opacity-40 transition-colors"
                               >
                                 加入
                               </button>
@@ -1072,7 +1434,7 @@ export function TimeboxingView({
         {/* Right Panel: 48-slot 30-minute Timeline */}
         <section
           aria-label="30分鐘時間軸"
-          className="lg:col-span-8 xl:col-span-9 flex flex-col min-h-0 bg-slate-50 dark:bg-zinc-950 min-w-0"
+          className="lg:col-span-8 xl:col-span-9 flex flex-col min-h-0 bg-app-bg dark:bg-zinc-950 min-w-0"
         >
           {/* Timeline Controls Bar */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3 dark:border-zinc-800 dark:bg-zinc-950">
@@ -1091,11 +1453,40 @@ export function TimeboxingView({
               </span>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {copiedBlock && (
+                <div
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium max-w-[260px] ${
+                    copiedBlock.kind === 'plan'
+                      ? 'border-blue-300 bg-blue-50 text-blue-800'
+                      : 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                  }`}
+                >
+                  <span className="truncate">
+                    已複製：{copiedBlock.title}（
+                    {copiedBlock.kind === 'plan' ? '計畫' : '紀錄'} ·{' '}
+                    {formatSlotDuration(copiedBlock.durationSlots)}）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onCopyTimeBlock(null);
+                      pastePreviewRef.current = null;
+                      setPastePreview(null);
+                    }}
+                    aria-label="清除已複製的時間區塊"
+                    title="清除剪貼內容 (Esc)"
+                    className="p-0.5 rounded hover:bg-black/10 shrink-0"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => scrollToSlot(15)}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900 whitespace-nowrap"
+                className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900 whitespace-nowrap"
               >
                 跳至 07:30
               </button>
@@ -1111,7 +1502,7 @@ export function TimeboxingView({
           </div>
 
           {/* Column Sticky Header */}
-          <div className="grid grid-cols-[72px_1fr_1fr] border-b border-slate-200 bg-slate-100/80 text-xs font-semibold text-slate-600 dark:border-zinc-800 dark:bg-zinc-900/80 dark:text-zinc-300">
+          <div className="grid grid-cols-[72px_1fr_1fr] border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600 dark:border-zinc-800 dark:bg-zinc-900/80 dark:text-zinc-300">
             <div className="px-3 py-2 text-center border-r border-slate-200 dark:border-zinc-800">
               時間
             </div>
@@ -1127,6 +1518,7 @@ export function TimeboxingView({
           <div
             ref={scrollContainerRef}
             data-testid="timeline-scroll-area"
+            onScroll={handleTimelineScroll}
             className="flex-1 min-h-0 overflow-y-auto h-[540px] lg:h-auto bg-white dark:bg-zinc-950"
           >
             <div
@@ -1156,7 +1548,7 @@ export function TimeboxingView({
                       style={{ height: `${SLOT_HEIGHT}px` }}
                       className={`flex items-start justify-center pt-1 text-xs font-mono tabular-nums border-b ${
                         isHour
-                          ? 'border-slate-200 font-medium text-slate-700 dark:border-zinc-800 dark:text-zinc-300'
+                          ? 'border-slate-200 font-medium text-slate-600 dark:border-zinc-800 dark:text-zinc-300'
                           : 'border-slate-100 text-slate-400 dark:border-zinc-900 dark:text-zinc-600'
                       }`}
                     >
@@ -1169,6 +1561,8 @@ export function TimeboxingView({
               {/* Plan Track Column */}
               <div
                 ref={planTrackRef}
+                onMouseMove={(e) => handleTrackMouseMove('plan', e)}
+                onMouseLeave={() => handleTrackMouseLeave('plan')}
                 className="relative border-r border-slate-200 dark:border-zinc-800"
               >
                 {Array.from({ length: TOTAL_SLOTS }, (_, slot) => {
@@ -1181,13 +1575,13 @@ export function TimeboxingView({
                       onClick={() => openCreateModal('plan', slot)}
                       aria-label={`新增 ${timeLabel} 計畫行程`}
                       style={{ height: `${SLOT_HEIGHT}px` }}
-                      className={`group w-full flex items-center justify-end px-3 text-left border-b transition-colors hover:bg-blue-50/60 dark:hover:bg-blue-950/25 ${
+                      className={`group w-full flex items-center justify-end px-3 text-left border-b transition-colors hover:bg-blue-50/40 dark:hover:bg-blue-950/25 ${
                         isHour
                           ? 'border-slate-200 dark:border-zinc-800'
                           : 'border-slate-100 border-dashed dark:border-zinc-900'
                       }`}
                     >
-                      <span className="opacity-0 group-hover:opacity-100 text-[11px] font-medium text-blue-600 dark:text-blue-400 transition-opacity">
+                      <span className="opacity-0 group-hover:opacity-100 text-[11px] font-medium text-blue-700 dark:text-blue-400 transition-opacity">
                         + 新增 {timeLabel} 計畫
                       </span>
                     </button>
@@ -1196,10 +1590,16 @@ export function TimeboxingView({
 
                 {dayPlanBlocks.map(renderBlockCard)}
                 {renderDragGhost('plan')}
+                {renderPasteGhost('plan')}
               </div>
 
               {/* Log Track Column */}
-              <div ref={logTrackRef} className="relative">
+              <div
+                ref={logTrackRef}
+                onMouseMove={(e) => handleTrackMouseMove('log', e)}
+                onMouseLeave={() => handleTrackMouseLeave('log')}
+                className="relative"
+              >
                 {Array.from({ length: TOTAL_SLOTS }, (_, slot) => {
                   const isHour = slot % 2 === 0;
                   const timeLabel = slotToTime(slot);
@@ -1210,7 +1610,7 @@ export function TimeboxingView({
                       onClick={() => openCreateModal('log', slot)}
                       aria-label={`新增 ${timeLabel} 實際紀錄`}
                       style={{ height: `${SLOT_HEIGHT}px` }}
-                      className={`group w-full flex items-center justify-end px-3 text-left border-b transition-colors hover:bg-emerald-50/60 dark:hover:bg-emerald-950/25 ${
+                      className={`group w-full flex items-center justify-end px-3 text-left border-b transition-colors hover:bg-emerald-50/40 dark:hover:bg-emerald-950/25 ${
                         isHour
                           ? 'border-slate-200 dark:border-zinc-800'
                           : 'border-slate-100 border-dashed dark:border-zinc-900'
@@ -1225,6 +1625,7 @@ export function TimeboxingView({
 
                 {dayLogBlocks.map(renderBlockCard)}
                 {renderDragGhost('log')}
+                {renderPasteGhost('log')}
               </div>
             </div>
           </div>

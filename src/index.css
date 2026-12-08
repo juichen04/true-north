@@ -1,21 +1,57 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
-@layer base {
-  :root {
-    --font-sans: 'Plus Jakarta Sans', 'Noto Sans TC', -apple-system, BlinkMacSystemFont, sans-serif;
-    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-  }
+@theme {
+  --font-sans: "Noto Serif TC", "Songti TC", "PMingLiU", serif;
+  --color-app-bg: #aaa596;
+  --color-btn: #762e2e;
+  --color-btn-hover: #5f2424;
+  --color-surface: #ffffff;
+  --color-surface-alt: #f1f5f9;
+  --color-border: #e2e8f0;
+}
 
+@layer base {
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--color-app-bg);
+  }
+
+  input,
+  select,
+  button,
+  textarea {
+    font-family: inherit;
+  }
+
+  select option,
+  select optgroup {
+    background-color: var(--color-surface);
+    color: #0f172a;
   }
 
   .font-mono,
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+.recharts-wrapper,
+.recharts-wrapper text,
+.recharts-surface,
+.recharts-surface text,
+.recharts-default-tooltip {
+  font-family: var(--font-sans) !important;
+}
+
+.recharts-default-tooltip {
+  background-color: var(--color-surface) !important;
+  border-color: var(--color-border) !important;
 }
 
 /* Custom thin scrollbar for 48-slot timeline */

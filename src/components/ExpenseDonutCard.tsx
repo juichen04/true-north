@@ -156,7 +156,7 @@ export function ExpenseDonutCard({
       aria-label="當月支出分類分析"
       className="rounded-xl border border-slate-200 bg-white p-5"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-100">
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-200">
         <div>
           <h2 className="text-base font-semibold text-slate-900">
             當月支出分類分析
@@ -171,7 +171,7 @@ export function ExpenseDonutCard({
             <button
               type="button"
               onClick={() => onSelectCategory(null)}
-              className="text-xs font-medium text-blue-600 hover:underline whitespace-nowrap"
+              className="text-xs font-medium text-blue-700 hover:underline whitespace-nowrap"
             >
               取消分類篩選（{selectedCategory}）
             </button>
@@ -188,7 +188,7 @@ export function ExpenseDonutCard({
           <p className="text-sm font-medium text-slate-600">
             {formatMonthLabel(monthFilter)} 尚無支出紀錄
           </p>
-          <p className="text-xs text-slate-500 mt-1">
+          <p className="text-xs text-slate-400 mt-1">
             新增或匯入該月份的支出交易後，系統將自動繪製分類圓餅圖
           </p>
         </div>
@@ -250,7 +250,9 @@ export function ExpenseDonutCard({
                     borderColor: '#e2e8f0',
                     borderRadius: '0.5rem',
                     fontSize: '12px',
-                    boxShadow: '0 4px 12px rgba(15, 23, 42, 0.08)',
+                    fontFamily: 'var(--font-sans)',
+                    color: '#0f172a',
+                    boxShadow: '0 4px 12px rgba(15, 23, 42, 0.12)',
                   }}
                 />
               </PieChart>
@@ -258,7 +260,7 @@ export function ExpenseDonutCard({
 
             {/* Center Metric Overlay */}
             <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-6">
-              <span className="text-xs text-slate-500 truncate max-w-[120px]">
+              <span className="text-xs text-slate-400 truncate max-w-[120px]">
                 {activeSlice ? activeSlice.category : '當月總支出'}
               </span>
               <span className="mt-0.5 text-lg font-semibold font-mono tabular-nums text-slate-900">
@@ -287,7 +289,7 @@ export function ExpenseDonutCard({
                   aria-label={`檢視「${slice.category}」支出詳細紀錄`}
                   className={`group w-full flex items-center justify-between gap-3 px-3 py-2.5 text-left transition-colors rounded-lg ${
                     isSelected
-                      ? 'bg-blue-50/70'
+                      ? 'bg-slate-100'
                       : isHovered
                       ? 'bg-slate-50'
                       : 'hover:bg-slate-50'
@@ -315,7 +317,7 @@ export function ExpenseDonutCard({
                       {slice.percentage.toFixed(1)}%
                     </span>
                     <ChevronRight
-                      className="h-3.5 w-3.5 text-slate-300 group-hover:text-slate-600 transition-colors"
+                      className="h-3.5 w-3.5 text-slate-400 group-hover:text-slate-700 transition-colors"
                       aria-hidden="true"
                     />
                   </div>
@@ -368,7 +370,7 @@ export function ExpenseDonutCard({
                   type="button"
                   onClick={() => setDetailCategory(null)}
                   aria-label="關閉分類詳細記錄視窗"
-                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                  className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
                 >
                   <X className="h-4 w-4" aria-hidden="true" />
                 </button>
@@ -377,7 +379,7 @@ export function ExpenseDonutCard({
 
             {/* Batch Action Toolbar (only shown when Edit Mode is active) */}
             {isEditMode && detailTransactions.length > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/80 px-6 py-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50 px-6 py-2.5">
                 <div className="flex items-center gap-3 text-xs text-slate-600 font-mono tabular-nums">
                   <span>
                     已勾選{' '}
@@ -408,7 +410,7 @@ export function ExpenseDonutCard({
                         type="button"
                         disabled={selectedIds.length === 0 || !targetCategory}
                         onClick={handleConfirmTransfer}
-                        className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-35 whitespace-nowrap"
+                        className="inline-flex items-center gap-1 rounded-lg bg-btn px-3 py-1.5 text-xs font-medium text-white hover:bg-btn-hover disabled:opacity-35 transition-colors whitespace-nowrap"
                       >
                         <span>批次轉移</span>
                         <ArrowRight className="h-3 w-3" aria-hidden="true" />
@@ -455,7 +457,7 @@ export function ExpenseDonutCard({
                 </div>
               ) : (
                 <table className="w-full text-left border-collapse">
-                  <thead className="sticky top-0 border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-500">
+                  <thead className="sticky top-0 border-b border-slate-200 bg-slate-50/95 text-xs font-semibold text-slate-600">
                     <tr>
                       <th className="px-5 py-2.5 whitespace-nowrap">日期</th>
                       <th className="px-4 py-2.5 whitespace-nowrap">資金帳戶</th>
@@ -481,7 +483,7 @@ export function ExpenseDonutCard({
                           <button
                             type="button"
                             onClick={handleEnterEditMode}
-                            className="inline-flex items-center justify-center rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 hover:text-slate-900"
+                            className="inline-flex items-center justify-center rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900"
                           >
                             編輯
                           </button>
@@ -501,7 +503,7 @@ export function ExpenseDonutCard({
                               : 'hover:bg-slate-50/70'
                           }`}
                         >
-                          <td className="px-5 py-3 font-mono text-xs tabular-nums text-slate-600 whitespace-nowrap">
+                          <td className="px-5 py-3 font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap">
                             {tx.date}
                           </td>
                           <td className="px-4 py-3 text-xs whitespace-nowrap">

@@ -114,7 +114,7 @@ export function ReflectionView({
             type="button"
             onClick={() => onChangeDate(shiftDate(selectedDate, -1))}
             aria-label="前一天省思"
-            className="p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+            className="p-2 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
           >
             <ChevronLeft className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -125,12 +125,12 @@ export function ReflectionView({
             onChange={(e) => {
               if (e.target.value) onChangeDate(e.target.value);
             }}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-mono text-slate-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono text-slate-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
           />
           <button
             type="button"
             onClick={() => onChangeDate(today)}
-            className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900 whitespace-nowrap"
+            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900 whitespace-nowrap"
           >
             今天
           </button>
@@ -138,7 +138,7 @@ export function ReflectionView({
             type="button"
             onClick={() => onChangeDate(shiftDate(selectedDate, 1))}
             aria-label="後一天省思"
-            className="p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+            className="p-2 rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
           >
             <ChevronRight className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -147,7 +147,7 @@ export function ReflectionView({
         <button
           type="button"
           onClick={() => handleSubmit()}
-          className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200 whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-2 rounded-lg bg-btn px-4 py-2 text-sm font-medium text-white hover:bg-btn-hover transition-colors whitespace-nowrap shrink-0"
         >
           {savedToast ? (
             <>
@@ -172,7 +172,7 @@ export function ReflectionView({
             className="lg:col-span-8 space-y-5 rounded-xl border border-slate-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900"
           >
             {/* Linked Timeboxing Context */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-200 dark:border-zinc-800 text-xs text-slate-600 dark:text-zinc-400">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-200 dark:border-zinc-800 text-xs text-slate-500 dark:text-zinc-400">
               <span>
                 當日時間軸執行摘要（<span className="font-mono">{selectedDate}</span>）
               </span>
@@ -198,7 +198,7 @@ export function ReflectionView({
                       className={`py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                         mood === m
                           ? 'bg-white text-slate-900 shadow-xs dark:bg-zinc-950 dark:text-zinc-100'
-                          : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400'
+                          : 'text-slate-500 hover:text-slate-900 dark:text-zinc-400'
                       }`}
                     >
                       {m}
@@ -219,8 +219,8 @@ export function ReflectionView({
                       onClick={() => setFocusScore(score)}
                       className={`py-1.5 rounded-md text-xs font-mono font-semibold transition-colors ${
                         focusScore === score
-                          ? 'bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
-                          : 'text-slate-600 hover:text-slate-900 dark:text-zinc-400'
+                          ? 'bg-btn text-white'
+                          : 'text-slate-500 hover:text-slate-900 dark:text-zinc-400'
                       }`}
                     >
                       {score}
@@ -284,7 +284,7 @@ export function ReflectionView({
             <div className="flex items-center justify-end pt-2">
               <button
                 type="submit"
-                className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-blue-700 transition-colors"
+                className="inline-flex items-center gap-2 rounded-lg bg-btn px-5 py-2.5 text-sm font-medium text-white hover:bg-btn-hover transition-colors"
               >
                 <Save className="h-4 w-4" aria-hidden="true" />
                 儲存省思紀錄
@@ -316,7 +316,7 @@ export function ReflectionView({
                       setCalendarMonth((m) => shiftYearMonth(m, -1))
                     }
                     aria-label="小日曆上個月"
-                    className="p-1.5 rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50"
+                    className="p-1.5 rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
                   >
                     <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -326,7 +326,7 @@ export function ReflectionView({
                       setCalendarMonth(today.slice(0, 7));
                       onChangeDate(today);
                     }}
-                    className="px-2 py-1 rounded-md border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                    className="px-2 py-1 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                   >
                     本月
                   </button>
@@ -336,7 +336,7 @@ export function ReflectionView({
                       setCalendarMonth((m) => shiftYearMonth(m, 1))
                     }
                     aria-label="小日曆下個月"
-                    className="p-1.5 rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50"
+                    className="p-1.5 rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
                   >
                     <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -381,10 +381,10 @@ export function ReflectionView({
                       aria-pressed={isSelected}
                       className={`h-14 rounded-lg border px-0.5 py-1 flex flex-col items-center justify-between transition-colors ${
                         isSelected
-                          ? 'border-slate-900 bg-slate-900 text-white'
+                          ? 'border-btn bg-btn text-white'
                           : entry
                           ? `${MOOD_CELL_STYLES[entry.mood]} hover:brightness-95`
-                          : 'border-slate-100 bg-white text-slate-600 hover:bg-slate-50'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
                       }`}
                     >
                       <span
@@ -404,7 +404,7 @@ export function ReflectionView({
                           </span>
                           <span
                             className={`text-[10px] font-mono tabular-nums ${
-                              isSelected ? 'text-slate-300' : 'opacity-80'
+                              isSelected ? 'text-white/80' : 'opacity-80'
                             }`}
                           >
                             {entry.focusScore}/5
@@ -445,13 +445,13 @@ export function ReflectionView({
             </div>
 
             {/* Selected Date Content Preview */}
-            <div className="border-b border-slate-200 bg-slate-50/70 px-4 py-3 space-y-1.5">
+            <div className="border-b border-slate-200 bg-slate-50/80 px-4 py-3 space-y-1.5">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="font-mono font-semibold text-slate-900">
                   {selectedDate} 當天內容預覽
                 </span>
                 {existing ? (
-                  <span className="font-medium text-slate-700">
+                  <span className="font-medium text-slate-600">
                     {existing.mood} · 專注 {existing.focusScore}/5
                   </span>
                 ) : (
@@ -481,7 +481,7 @@ export function ReflectionView({
                   )}
                 </div>
               ) : (
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-400">
                   此日期尚無紀錄，可直接在左側表單填寫並儲存。
                 </p>
               )}
@@ -489,7 +489,7 @@ export function ReflectionView({
 
             {/* Historical Archive Quick List */}
             {archiveList.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500">
+              <div className="p-6 text-center text-xs text-slate-400">
                 尚無已儲存的省思紀錄。
               </div>
             ) : (
@@ -513,7 +513,7 @@ export function ReflectionView({
                           {entry.mood} · 專注 {entry.focusScore}/5
                         </span>
                       </div>
-                      <p className="mt-1 text-xs text-slate-600 line-clamp-1">
+                      <p className="mt-1 text-xs text-slate-500 line-clamp-1">
                         {entry.tomorrowMit || entry.highlights || '無內容摘要'}
                       </p>
                     </button>

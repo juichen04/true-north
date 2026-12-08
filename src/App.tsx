@@ -23,6 +23,7 @@ import {
 } from './services/storageService';
 import type {
   Account,
+  CopiedTimeBlock,
   DailyReflection,
   InboxTask,
   LifeOSData,
@@ -68,6 +69,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ModuleTab>('timeboxing');
   const [selectedDate, setSelectedDate] = useState<string>(() => getTaipeiToday());
   const [appleModalOpen, setAppleModalOpen] = useState(false);
+  const [copiedTimeBlock, setCopiedTimeBlock] = useState<CopiedTimeBlock | null>(null);
 
   // Lock light theme on <html>
   useEffect(() => {
@@ -282,7 +284,7 @@ export default function App() {
     endSlot: number;
     sourceInboxId?: string;
   }) => {
-    runCloudWrite(async () => {
+    return runCloudWrite(async () => {
       const saved: TimeBlock = await storageService.upsertSchedule(
         payload,
         sessionUser?.id ?? null
@@ -872,7 +874,7 @@ export default function App() {
   // Auth Gate when Supabase is configured and user is not logged in
   if (isCloudEnabled && !authChecked) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-sm text-slate-600 dark:bg-zinc-950 dark:text-zinc-400">
+      <div className="min-h-screen flex items-center justify-center bg-app-bg text-sm text-slate-900 dark:bg-zinc-950 dark:text-zinc-400">
         正在驗證 Supabase 登入狀態...
       </div>
     );
@@ -911,7 +913,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen lg:h-screen lg:overflow-hidden flex bg-slate-50 text-slate-900 dark:bg-zinc-950 dark:text-zinc-100">
+    <div className="min-h-screen lg:h-screen lg:overflow-hidden flex bg-app-bg text-slate-900 dark:bg-zinc-950 dark:text-zinc-100">
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -946,7 +948,7 @@ export default function App() {
         )}
 
         {loadingCloudData ? (
-          <div className="flex-1 flex items-center justify-center p-12 text-sm text-slate-500 dark:text-zinc-400">
+          <div className="flex-1 flex items-center justify-center p-12 text-sm text-slate-900 dark:text-zinc-400">
             正在從 Supabase 雲端載入個人資料...
           </div>
         ) : (
@@ -957,6 +959,8 @@ export default function App() {
                 onChangeDate={setSelectedDate}
                 inboxTasks={data.inboxTasks}
                 timeBlocks={data.timeBlocks}
+                copiedBlock={copiedTimeBlock}
+                onCopyTimeBlock={setCopiedTimeBlock}
                 onAddInboxTask={handleAddInboxTask}
                 onToggleInboxTask={handleToggleInboxTask}
                 onDeleteInboxTask={handleDeleteInboxTask}

@@ -153,9 +153,9 @@ export function CloudUtilityBar({
 
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50 px-6 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900/60">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/15 bg-app-bg px-6 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900/60">
         {/* Left: Account Context */}
-        <div className="flex items-center gap-2 text-slate-600 dark:text-zinc-400 min-w-0">
+        <div className="flex items-center gap-2 text-slate-900 dark:text-zinc-400 min-w-0">
           {isCloudLoggedIn ? (
             <span className="truncate">
               個人雲端帳號：<span className="font-medium text-slate-900 dark:text-zinc-100">{userEmail}</span>
@@ -321,7 +321,7 @@ export function CloudUtilityBar({
                 disabled={importing}
                 onClick={resetImportModal}
                 aria-label="取消匯入"
-                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -331,43 +331,43 @@ export function CloudUtilityBar({
               <div className="font-semibold text-slate-900">備份內容筆數摘要：</div>
               <div className="grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500">資金帳戶</span>
+                  <span className="text-slate-600">資金帳戶</span>
                   <span className="font-mono font-semibold text-slate-900 tabular-nums">
                     {pendingBackup.parsed.accounts.length} 筆
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500">記帳與轉帳</span>
+                  <span className="text-slate-600">記帳與轉帳</span>
                   <span className="font-mono font-semibold text-slate-900 tabular-nums">
                     {pendingBackup.parsed.transactions.length} 筆
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500">時間箱行程</span>
+                  <span className="text-slate-600">時間箱行程</span>
                   <span className="font-mono font-semibold text-slate-900 tabular-nums">
                     {pendingBackup.parsed.timeBlocks.length} 筆
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500">待辦任務</span>
+                  <span className="text-slate-600">待辦任務</span>
                   <span className="font-mono font-semibold text-slate-900 tabular-nums">
                     {pendingBackup.parsed.inboxTasks.length} 筆
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500">股票交易</span>
+                  <span className="text-slate-600">股票交易</span>
                   <span className="font-mono font-semibold text-slate-900 tabular-nums">
                     {pendingBackup.parsed.stockTrades.length} 筆
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500">每日省思</span>
+                  <span className="text-slate-600">每日省思</span>
                   <span className="font-mono font-semibold text-slate-900 tabular-nums">
                     {pendingBackup.parsed.reflections.length} 筆
                   </span>
                 </div>
                 <div className="col-span-2 flex items-center justify-between border-t border-slate-200 pt-2">
-                  <span className="text-slate-500">股票自訂現價</span>
+                  <span className="text-slate-600">股票自訂現價</span>
                   <span className="font-mono font-semibold text-slate-900 tabular-nums">
                     {Object.keys(pendingBackup.parsed.stockPrices).length} 檔
                   </span>

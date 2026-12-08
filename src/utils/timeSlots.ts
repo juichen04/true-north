@@ -120,3 +120,86 @@ export function computeDraggedSlotRange(
     endSlot: startSlot + span,
   };
 }
+
+export interface PasteOriginalSource {
+  kind: TimeBlockKind;
+  startSlot: number;
+}
+
+export interface PasteRangeResult {
+  kind: TimeBlockKind;
+  range: { startSlot: number; endSlot: number } | null;
+  previewRange: { startSlot: number; endSlot: number } | null;
+  reason: string | null;
+}
+
+/**
+ * Computes the target slot range when pasting a copied time block onto a date/track.
+ * - When hoverSlot is provided (cursor on a track): starts at hoverSlot (clamped so
+ *   endSlot <= 48), and rejects without auto-shifting if it overlaps an existing block.
+ * - When hoverSlot is null (cursor not on any track): targets original.kind at
+ *   original.startSlot, falling back to findNextAvailableSlot if occupied.
+ */
+export function computePasteRange(
+  blocks: TimeBlock[],
+  date: string,
+  kind: TimeBlockKind | null,
+  hoverSlot: number | null,
+  original: PasteOriginalSource,
+  durationSlots: number
+): PasteRangeResult {
+  const span = Math.max(1, Math.min(TOTAL_SLOTS, Math.round(durationSlots)));
+
+  if (hoverSlot !== null && Number.isFinite(hoverSlot)) {
+    const targetKind = kind ?? original.kind;
+    const maxStart = TOTAL_SLOTS - span;
+    const startSlot = Math.max(0, Math.min(maxStart, Math.floor(hoverSlot)));
+    const endSlot = startSlot + span;
+
+    if (hasSlotOverlap(blocks, date, targetKind, startSlot, endSlot)) {
+      return {
+        kind: targetKind,
+        range: null,
+        previewRange: { startSlot, endSlot },
+        reason: '此時段與既有行程重疊，無法貼上',
+      };
+    }
+
+    return {
+      kind: targetKind,
+      range: { startSlot, endSlot },
+      previewRange: { startSlot, endSlot },
+      reason: null,
+    };
+  }
+
+  const targetKind = original.kind;
+  const maxStart = TOTAL_SLOTS - span;
+  const preferredStart = Math.max(
+    0,
+    Math.min(maxStart, Math.round(original.startSlot))
+  );
+  const available = findNextAvailableSlot(
+    blocks,
+    date,
+    targetKind,
+    span,
+    preferredStart
+  );
+
+  if (!available) {
+    return {
+      kind: targetKind,
+      range: null,
+      previewRange: null,
+      reason: '當天已無足夠連續空檔，無法貼上',
+    };
+  }
+
+  return {
+    kind: targetKind,
+    range: available,
+    previewRange: available,
+    reason: null,
+  };
+}

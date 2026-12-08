@@ -333,7 +333,7 @@ export function StatementImportModal({
         <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
           <div className="flex items-center gap-3">
             <FileSpreadsheet
-              className="h-5 w-5 text-blue-600"
+              className="h-5 w-5 text-blue-700"
               aria-hidden="true"
             />
             <div>
@@ -353,7 +353,7 @@ export function StatementImportModal({
             type="button"
             onClick={handleClose}
             aria-label="關閉匯入精靈"
-            className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+            className="p-2 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -374,7 +374,7 @@ export function StatementImportModal({
                 key={item.id}
                 className={`flex items-center justify-center gap-2 py-2.5 px-3 border-b-2 transition-colors ${
                   active
-                    ? 'border-blue-600 bg-white text-slate-900 font-semibold'
+                    ? 'border-btn bg-white text-slate-900 font-semibold'
                     : 'border-transparent text-slate-500'
                 }`}
               >
@@ -427,7 +427,7 @@ export function StatementImportModal({
                 </span>
                 <label
                   htmlFor="statement-file-input"
-                  className="flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/60 px-6 py-10 text-center hover:border-blue-500 hover:bg-blue-50/30 cursor-pointer transition-colors"
+                  className="flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/60 px-6 py-10 text-center hover:border-btn hover:bg-blue-50/40 cursor-pointer transition-colors"
                 >
                   <Upload className="h-8 w-8 text-slate-400 mb-2.5" aria-hidden="true" />
                   <span className="text-sm font-semibold text-slate-900">
@@ -451,7 +451,7 @@ export function StatementImportModal({
           {/* STEP B */}
           {step === 'mapping' && (
             <div className="space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700">
                 <span>
                   已讀取檔案：<strong className="text-slate-900">{fileName}</strong>（共{' '}
                   <span className="font-mono tabular-nums">{rawRows.length}</span> 列資料）
@@ -591,7 +591,7 @@ export function StatementImportModal({
           {/* STEP C */}
           {step === 'preview' && (
             <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-600">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-700">
                 <span>
                   預計匯入{' '}
                   <strong className="font-mono tabular-nums text-slate-900">
@@ -606,7 +606,7 @@ export function StatementImportModal({
                   <span className="text-rose-600">
                     支出 -{formatCurrency(previewTotals.expense)}
                   </span>
-                  <span className="text-emerald-600">
+                  <span className="text-emerald-700">
                     收入 {formatCurrency(previewTotals.income, true)}
                   </span>
                 </div>
@@ -767,7 +767,7 @@ export function StatementImportModal({
               <button
                 type="button"
                 onClick={handleGoToPreview}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-btn px-4 py-2 text-xs font-medium text-white hover:bg-btn-hover transition-colors"
               >
                 下一步：預覽明細
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -779,7 +779,7 @@ export function StatementImportModal({
                 type="button"
                 disabled={selectedRows.length === 0 || importing}
                 onClick={handleConfirmBatchImport}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-btn px-4 py-2 text-xs font-medium text-white hover:bg-btn-hover disabled:opacity-40 transition-colors"
               >
                 <Check className="h-3.5 w-3.5" aria-hidden="true" />
                 {importing

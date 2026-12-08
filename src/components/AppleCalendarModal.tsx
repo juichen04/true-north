@@ -171,7 +171,7 @@ export function AppleCalendarModal({
             type="button"
             onClick={onClose}
             aria-label="關閉 Apple 日曆訂閱設定"
-            className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+            className="p-2 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -222,7 +222,7 @@ export function AppleCalendarModal({
               {hasFeedUrl && (
                 <a
                   href={webcalSubscriptionUrl}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 hover:underline dark:text-blue-400 whitespace-nowrap"
                 >
                   <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                   透過 webcal:// 喚起本機日曆
@@ -262,7 +262,7 @@ export function AppleCalendarModal({
                   <button
                     type="button"
                     onClick={() => handleCopyText(httpsSubscriptionUrl, 'url')}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 text-xs font-medium text-white hover:bg-slate-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200 whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-btn text-xs font-medium text-white hover:bg-btn-hover transition-colors whitespace-nowrap shrink-0"
                   >
                     {copiedUrl ? (
                       <>
@@ -336,7 +336,7 @@ export function AppleCalendarModal({
           <section className="rounded-lg border border-slate-200 p-4 dark:border-zinc-800">
             <div className="flex items-center gap-2 mb-3">
               <Smartphone
-                className="h-4 w-4 text-blue-600 dark:text-blue-400"
+                className="h-4 w-4 text-blue-700 dark:text-blue-400"
                 aria-hidden="true"
               />
               <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
@@ -381,7 +381,7 @@ export function AppleCalendarModal({
                 <button
                   type="button"
                   onClick={() => handleCopyText(icsContent, 'ics')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800 whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800 whitespace-nowrap"
                 >
                   {copiedIcs ? (
                     <>
@@ -398,7 +398,7 @@ export function AppleCalendarModal({
                 <button
                   type="button"
                   onClick={handleDownloadIcs}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 text-xs font-medium text-white hover:bg-blue-700 whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-btn text-xs font-medium text-white hover:bg-btn-hover transition-colors whitespace-nowrap"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   下載 .ics 檔案匯入
