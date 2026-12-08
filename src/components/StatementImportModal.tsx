@@ -31,6 +31,7 @@ import {
   type SkipReason,
   type StatementTableSource,
 } from '../utils/statementImport';
+import { DatePickerField } from './ui/DatePickerField';
 
 interface StatementImportModalProps {
   isOpen: boolean;
@@ -1005,12 +1006,14 @@ export function StatementImportModal({
                     只匯入此日期之後（選填，留空代表全部匯入）
                   </label>
                   <div className="flex items-center gap-2">
-                    <input
+                    <DatePickerField
                       id="import-min-date"
-                      type="date"
+                      ariaLabel="只匯入此日期之後"
                       value={minDate}
-                      onChange={(e) => setMinDate(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
+                      onChange={setMinDate}
+                      allowEmpty
+                      placeholder="不限制"
+                      className="w-full py-2"
                     />
                     {minDate && (
                       <button

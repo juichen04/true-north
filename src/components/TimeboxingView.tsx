@@ -38,6 +38,7 @@ import {
 } from '../utils/timeSlots';
 import { getTaipeiToday } from '../services/storageService';
 import { TimeBlockModal } from './TimeBlockModal';
+import { DatePickerField } from './ui/DatePickerField';
 
 const SLOT_HEIGHT = 40; // px per 30-min block
 const CATEGORIES: TimeBlockCategory[] = [
@@ -1078,14 +1079,10 @@ export function TimeboxingView({
           >
             <ChevronLeft className="h-4 w-4" aria-hidden="true" />
           </button>
-          <input
-            type="date"
-            aria-label="選擇檢視日期"
+          <DatePickerField
+            ariaLabel="選擇檢視日期"
             value={selectedDate}
-            onChange={(e) => {
-              if (e.target.value) onChangeDate(e.target.value);
-            }}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono text-slate-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+            onChange={onChangeDate}
           />
           <button
             type="button"

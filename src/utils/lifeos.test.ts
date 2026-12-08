@@ -52,6 +52,17 @@ import {
   validateStockUnitPrice,
 } from './financeMath';
 import type { Account, StockTrade, TimeBlock, Transaction } from '../types/lifeos';
+import {
+  buildDayList,
+  buildMonthList,
+  buildYearList,
+  clampDate,
+  daysInMonth,
+  formatDateLabel,
+  formatMonthPickerLabel,
+  reconcileDateParts,
+  reconcileMonthParts,
+} from './datePicker';
 
 test('slotToTime and formatSlotRange handle 48 slots including midnight rollover', () => {
   assert.equal(slotToTime(0), '00:00');
@@ -2802,6 +2813,81 @@ test('stockSettings supports legacy data without stockSettings field, local upse
     }
   }
 });
+
+test('datePicker daysInMonth handles standard months and leap years (400-year & 100-year rules)', () => {
+  assert.equal(daysInMonth(2026, 1), 31);
+  assert.equal(daysInMonth(2026, 4), 30);
+  assert.equal(daysInMonth(2025, 2), 28);
+  assert.equal(daysInMonth(2024, 2), 29);
+  assert.equal(daysInMonth(2000, 2), 29);
+  assert.equal(daysInMonth(1900, 2), 28);
+});
+
+test('datePicker reconcileDateParts clamps overflowing days (e.g. 1/31 -> Feb 28/29, 3/31 -> Apr 30)', () => {
+  assert.equal(reconcileDateParts(2025, 2, 31), '2025-02-28');
+  assert.equal(reconcileDateParts(2024, 2, 31), '2024-02-29');
+  assert.equal(reconcileDateParts(2026, 4, 31), '2026-04-30');
+  assert.equal(clampDate('2025-02-31'), '2025-02-28');
+  assert.equal(clampDate('2024-02-30'), '2024-02-29');
+});
+
+test('datePicker buildMonthList, buildDayList, and reconcile respect min/max bounds', () => {
+  assert.deepEqual(
+    buildMonthList(2025, '2025-06', '2026-03'),
+    [6, 7, 8, 9, 10, 11, 12]
+  );
+  assert.deepEqual(buildMonthList(2026, '2025-06', '2026-03'), [1, 2, 3]);
+  assert.deepEqual(buildMonthList(2024, '2025-06', '2026-03'), []);
+
+  assert.deepEqual(
+    buildDayList(2025, 6, '2025-06-15', '2025-06-20'),
+    [15, 16, 17, 18, 19, 20]
+  );
+  assert.deepEqual(
+    buildDayList(2024, 2, '2024-02-26', '2024-03-05'),
+    [26, 27, 28, 29]
+  );
+
+  // Switching year to min year clamps out-of-range month/day to nearest legal bound
+  assert.equal(reconcileMonthParts(2025, 3, '2025-06', '2026-12'), '2025-06');
+  assert.equal(
+    reconcileDateParts(2025, 6, 5, '2025-06-15', '2026-12-31'),
+    '2025-06-15'
+  );
+  assert.equal(
+    reconcileDateParts(2026, 12, 31, '2025-06-15', '2026-12-20'),
+    '2026-12-20'
+  );
+});
+
+test('datePicker buildYearList uses [current-10..current+5], auto-expands, and respects min/max', () => {
+  const defaultYears = buildYearList(2026);
+  assert.equal(defaultYears[0], 2016);
+  assert.equal(defaultYears[defaultYears.length - 1], 2031);
+
+  const expandedForValue = buildYearList(2026, undefined, undefined, '2005-03-10');
+  assert.equal(expandedForValue[0], 2005);
+  assert.equal(expandedForValue[expandedForValue.length - 1], 2031);
+
+  const expandedFuture = buildYearList(2026, undefined, undefined, '2040-01-01');
+  assert.equal(expandedFuture[0], 2016);
+  assert.equal(expandedFuture[expandedFuture.length - 1], 2040);
+
+  const bounded = buildYearList(2026, '2025-06', '2026-12', '2026-08');
+  assert.deepEqual(bounded, [2025, 2026]);
+
+  const expandedMin = buildYearList(2026, '2010-01-01', undefined, '2026-12-08');
+  assert.equal(expandedMin[0], 2010);
+  assert.equal(expandedMin[expandedMin.length - 1], 2031);
+});
+
+test('datePicker formatDateLabel and formatMonthPickerLabel format labels and weekdays accurately', () => {
+  assert.equal(formatDateLabel('2026-12-08'), '2026/12/08 週二');
+  assert.equal(formatDateLabel('2024-02-29'), '2024/02/29 週四');
+  assert.equal(formatDateLabel('2026-12-06'), '2026/12/06 週日');
+  assert.equal(formatMonthPickerLabel('2026-12'), '2026 年 12 月');
+});
+
 
 
 

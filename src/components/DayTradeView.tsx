@@ -30,6 +30,7 @@ import {
   round2,
 } from '../utils/dayTradeMath';
 import { formatCurrency, formatMonthLabel } from '../utils/financeMath';
+import { MonthPickerField } from './ui/MonthPickerField';
 
 interface DayTradeViewProps {
   trades: StockTrade[];
@@ -100,14 +101,30 @@ export function DayTradeView({
   const [hoveredSymbol, setHoveredSymbol] = useState<string | null>(null);
   const [expandedDates, setExpandedDates] = useState<Record<string, boolean>>({});
 
-  const effectiveMonth = availableMonths.includes(monthFilter)
-    ? monthFilter
-    : availableMonths[0] ?? currentMonth;
+  const earliestMonth =
+    availableMonths[availableMonths.length - 1] ?? currentMonth;
+  const latestMonth = availableMonths[0] ?? currentMonth;
 
-  const currentMonthIdx = availableMonths.indexOf(effectiveMonth);
-  const canGoPrevMonth =
-    currentMonthIdx >= 0 && currentMonthIdx < availableMonths.length - 1;
-  const canGoNextMonth = currentMonthIdx > 0;
+  const effectiveMonth =
+    /^\d{4}-\d{2}$/.test(monthFilter) &&
+    monthFilter >= earliestMonth &&
+    monthFilter <= latestMonth
+      ? monthFilter
+      : latestMonth;
+
+  const prevAvailableMonth = useMemo(
+    () => availableMonths.find((ym) => ym < effectiveMonth),
+    [availableMonths, effectiveMonth]
+  );
+  const nextAvailableMonth = useMemo(() => {
+    for (let i = availableMonths.length - 1; i >= 0; i -= 1) {
+      if (availableMonths[i] > effectiveMonth) return availableMonths[i];
+    }
+    return undefined;
+  }, [availableMonths, effectiveMonth]);
+
+  const canGoPrevMonth = Boolean(prevAvailableMonth);
+  const canGoNextMonth = Boolean(nextAvailableMonth);
 
   const handleSelectMonth = (nextMonth: string) => {
     setMonthFilter(nextMonth);
@@ -117,10 +134,9 @@ export function DayTradeView({
   };
 
   const handleStepMonth = (delta: -1 | 1) => {
-    // availableMonths is descending (newest first), so delta = -1 moves forward in index (older)
-    const nextIdx = delta === -1 ? currentMonthIdx + 1 : currentMonthIdx - 1;
-    if (nextIdx >= 0 && nextIdx < availableMonths.length) {
-      handleSelectMonth(availableMonths[nextIdx]);
+    const target = delta === -1 ? prevAvailableMonth : nextAvailableMonth;
+    if (target) {
+      handleSelectMonth(target);
     }
   };
 
@@ -233,18 +249,14 @@ export function DayTradeView({
           >
             <ChevronLeft className="h-4 w-4" aria-hidden="true" />
           </button>
-          <select
+          <MonthPickerField
             id="daytrade-month-filter"
+            ariaLabel="歷史統計月份"
             value={effectiveMonth}
-            onChange={(e) => handleSelectMonth(e.target.value)}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-mono tabular-nums text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-          >
-            {availableMonths.map((ym) => (
-              <option key={ym} value={ym}>
-                {formatMonthLabel(ym)}
-              </option>
-            ))}
-          </select>
+            min={earliestMonth}
+            max={latestMonth}
+            onChange={handleSelectMonth}
+          />
           <button
             type="button"
             onClick={() => handleStepMonth(1)}

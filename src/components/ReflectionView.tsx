@@ -7,6 +7,7 @@ import {
   shiftYearMonth,
 } from '../utils/reflectionCalendar';
 import { getTaipeiToday } from '../services/storageService';
+import { DatePickerField } from './ui/DatePickerField';
 
 const MOODS: Array<DailyReflection['mood']> = ['極佳', '平穩', '疲憊', '焦慮'];
 const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
@@ -118,14 +119,10 @@ export function ReflectionView({
           >
             <ChevronLeft className="h-4 w-4" aria-hidden="true" />
           </button>
-          <input
-            type="date"
-            aria-label="選擇省思日期"
+          <DatePickerField
+            ariaLabel="選擇省思日期"
             value={selectedDate}
-            onChange={(e) => {
-              if (e.target.value) onChangeDate(e.target.value);
-            }}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono text-slate-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+            onChange={onChangeDate}
           />
           <button
             type="button"

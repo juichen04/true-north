@@ -40,6 +40,8 @@ import {
 import { getTaipeiToday } from '../services/storageService';
 import { ExpenseDonutCard } from './ExpenseDonutCard';
 import { StatementImportModal } from './StatementImportModal';
+import { DatePickerField } from './ui/DatePickerField';
+import { MonthPickerField } from './ui/MonthPickerField';
 
 const ACCOUNT_TYPES: AccountType[] = [
   '現金',
@@ -638,23 +640,19 @@ export function FinanceView({
           >
             <ChevronLeft className="h-4 w-4" aria-hidden="true" />
           </button>
-          <select
+          <MonthPickerField
             id="finance-month-filter"
+            ariaLabel="歷史統計月份"
             value={monthFilter}
-            onChange={(e) => {
+            min={MIN_FINANCE_MONTH}
+            max={maxMonth}
+            onChange={(nextMonth) => {
               setMonthFilter(
-                clampFinanceMonth(e.target.value, maxMonth, MIN_FINANCE_MONTH)
+                clampFinanceMonth(nextMonth, maxMonth, MIN_FINANCE_MONTH)
               );
               setCategoryFilter(null);
             }}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-mono tabular-nums text-slate-900"
-          >
-            {availableMonths.map((ym) => (
-              <option key={ym} value={ym}>
-                {formatMonthLabel(ym)}
-              </option>
-            ))}
-          </select>
+          />
           <button
             type="button"
             onClick={() => handleStepMonth(1)}
@@ -1496,12 +1494,12 @@ export function FinanceView({
                   >
                     日期
                   </label>
-                  <input
+                  <DatePickerField
                     id="tx-date"
-                    type="date"
+                    ariaLabel="日期"
                     value={txDate}
-                    onChange={(e) => setTxDate(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
+                    onChange={setTxDate}
+                    className="w-full py-2"
                   />
                 </div>
                 <div>

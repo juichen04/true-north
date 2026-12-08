@@ -23,6 +23,7 @@ import {
 } from '../utils/financeMath';
 import { getTaipeiToday } from '../services/storageService';
 import { DayTradeView } from './DayTradeView';
+import { DatePickerField } from './ui/DatePickerField';
 
 interface StocksViewProps {
   trades: StockTrade[];
@@ -803,12 +804,12 @@ export function StocksView({
                   >
                     {side === 'dividend' ? '發放／除息日' : '成交日期'}
                   </label>
-                  <input
+                  <DatePickerField
                     id="st-date"
-                    type="date"
+                    ariaLabel={side === 'dividend' ? '發放／除息日' : '成交日期'}
                     value={date}
-                    onChange={(e) => setDate(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm font-mono text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                    onChange={setDate}
+                    className="w-full px-2.5 py-2"
                   />
                 </div>
               </div>
