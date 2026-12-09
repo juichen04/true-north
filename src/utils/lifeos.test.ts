@@ -8,6 +8,7 @@ import {
   computeDailyTimeStats,
   computeDraggedSlotRange,
   computePasteRange,
+  TIME_BLOCK_KIND_STYLES,
 } from './timeSlots';
 import {
   escapeIcsText,
@@ -51,7 +52,13 @@ import {
   validateStockTradesChronology,
   validateStockUnitPrice,
 } from './financeMath';
-import type { Account, StockTrade, TimeBlock, Transaction } from '../types/lifeos';
+import type {
+  Account,
+  DayTradeReflection,
+  StockTrade,
+  TimeBlock,
+  Transaction,
+} from '../types/lifeos';
 import {
   buildDayList,
   buildMonthList,
@@ -63,6 +70,17 @@ import {
   reconcileDateParts,
   reconcileMonthParts,
 } from './datePicker';
+import {
+  areDayTradeReflectionsEqual,
+  buildDayTradeCalendarCells,
+  cleanSymbolNotes,
+  formatDayTradeCompactPnL,
+  getDefaultDayTradeReflectionDate,
+  getMonthlyDayTradeReflections,
+  getOrphanSymbolNoteKeys,
+  getPendingDayTradeReflectionDates,
+  isDayTradeReflectionBlank,
+} from './dayTradeReflection';
 
 test('slotToTime and formatSlotRange handle 48 slots including midnight rollover', () => {
   assert.equal(slotToTime(0), '00:00');
@@ -175,10 +193,35 @@ test('RFC 5545 ICS generator produces valid VTIMEZONE Asia/Taipei, CRLF, and han
   assert.ok(ics.includes('\r\n'));
   assert.ok(ics.startsWith('BEGIN:VCALENDAR\r\n'));
   assert.ok(ics.includes('TZID:Asia/Taipei\r\n'));
+  assert.ok(ics.includes('X-APPLE-CALENDAR-COLOR:#2563EB\r\n'));
   assert.ok(ics.includes('DTSTART;TZID=Asia/Taipei:20261130T090000\r\n'));
   assert.ok(ics.includes('DTEND;TZID=Asia/Taipei:20261130T103000\r\n'));
-  assert.ok(ics.includes('SUMMARY:[計畫] 系統設計\\, 會議\\; 檢視\r\n'));
+  assert.ok(ics.includes('SUMMARY:系統設計\\, 會議\\; 檢視\r\n'));
+  assert.ok(!ics.includes('[計畫]'));
+  assert.ok(!ics.includes('[紀錄]'));
+  assert.ok(!ics.includes('狀態：'));
   assert.ok(ics.endsWith('END:VCALENDAR\r\n'));
+
+  const mixedBlocks: TimeBlock[] = [
+    ...blocks,
+    {
+      id: 'evt-2',
+      date: '2026-11-30',
+      kind: 'log',
+      title: '實際執行複盤',
+      category: '深度工作',
+      startSlot: 22,
+      endSlot: 24,
+      createdAt: '2026-11-30T00:00:00Z',
+    },
+  ];
+  const planIcs = generateIcsCalendar(mixedBlocks, { filter: 'plan', now: new Date('2026-11-30T01:00:00Z') });
+  const logIcs = generateIcsCalendar(mixedBlocks, { filter: 'log', now: new Date('2026-11-30T01:00:00Z') });
+  assert.ok(planIcs.includes('X-APPLE-CALENDAR-COLOR:#2563EB\r\n'));
+  assert.ok(logIcs.includes('X-APPLE-CALENDAR-COLOR:#F97316\r\n'));
+  assert.ok(logIcs.includes('SUMMARY:實際執行複盤\r\n'));
+  assert.ok(!logIcs.includes('[紀錄]'));
+  assert.ok(!logIcs.includes('狀態：'));
 });
 
 test('applyTransactionToAccounts & financeSummary handle transfers with fees and reversals accurately', () => {
@@ -413,12 +456,29 @@ test('api/calendar.js buildIcsFromSchedules supports start_slot/end_slot and sta
   );
 
   assert.ok(ics.includes('X-WR-CALNAME:True North 時間箱行程\r\n'));
+  assert.ok(ics.includes('X-APPLE-CALENDAR-COLOR:#2563EB\r\n'));
   assert.ok(ics.includes('PRODID:-//True North//Timeboxing Calendar 1.0//ZH\r\n'));
   assert.ok(ics.includes('UID:row-slot@lifeos.app\r\n'));
+  assert.ok(ics.includes('SUMMARY:架構設計\r\n'));
+  assert.ok(ics.includes('SUMMARY:夜間回顧\r\n'));
+  assert.ok(!ics.includes('[計畫]'));
+  assert.ok(!ics.includes('[紀錄]'));
+  assert.ok(!ics.includes('狀態：'));
   assert.ok(ics.includes('DTSTART;TZID=Asia/Taipei:20261130T090000\r\n'));
   assert.ok(ics.includes('DTEND;TZID=Asia/Taipei:20261130T100000\r\n'));
   assert.ok(ics.includes('DTSTART;TZID=Asia/Taipei:20261130T230000\r\n'));
   assert.ok(ics.includes('DTEND;TZID=Asia/Taipei:20261201T000000\r\n'));
+
+  const planOnlyIcs = buildIcsFromSchedules(
+    [{ id: 'p1', date: '2026-11-30', status: 'plan', title: '規劃', start_slot: 18, end_slot: 20 }],
+    { filter: 'plan', now: new Date('2026-11-30T00:00:00Z') }
+  );
+  const logOnlyIcs = buildIcsFromSchedules(
+    [{ id: 'l1', date: '2026-11-30', status: 'log', title: '實錄', start_slot: 18, end_slot: 20 }],
+    { filter: 'log', now: new Date('2026-11-30T00:00:00Z') }
+  );
+  assert.ok(planOnlyIcs.includes('X-APPLE-CALENDAR-COLOR:#2563EB\r\n'));
+  assert.ok(logOnlyIcs.includes('X-APPLE-CALENDAR-COLOR:#F97316\r\n'));
 });
 
 test('api/calendar.js handler enforces per-user token auth, isolates user schedules, returns 503 without Supabase env, and hides DB errors', async () => {
@@ -637,6 +697,7 @@ import {
   formatMonthLabel,
 } from './financeMath';
 import {
+  applyMerchantCategoryToPreviewRows,
   buildImportPreviewRows,
   canMergeStatementTables,
   detectHeaderRowIndex,
@@ -645,10 +706,23 @@ import {
   guessExpenseCategory,
   matrixToTableData,
   mergeStatementTables,
+  needsCategoryReview,
   parseAmountValue,
   parseMarkdownTables,
   parseSpreadsheetDate,
+  recalculatePreviewRowsCategories,
 } from './statementImport';
+import {
+  buildCategoryMemory,
+  diceCoefficient,
+  isSameMerchantKey,
+  merchantKey,
+  normalizeNote,
+  SIMILARITY_THRESHOLD,
+  suggestCategory,
+  toCharBigrams,
+  withTemporaryMerchantOverride,
+} from './categoryMemory';
 
 test('createBalanceAdjustmentPayload computes +125, -125, and null for unchanged balance', () => {
   const inc = createBalanceAdjustmentPayload('acc-1', 1000, 1125, '2026-11-30');
@@ -852,14 +926,20 @@ test('reflectionCalendar builds 7-column grids and shifts year-month across year
   assert.equal(nov2026[30].date, null);
 });
 
-test('computeDraggedSlotRange snaps Y offset to 30-min slots and clamps to 0..48 bounds', () => {
-  // 40px per slot, dragging a 2-slot (1h) block
-  assert.deepEqual(computeDraggedSlotRange(0, 40, 2), { startSlot: 0, endSlot: 2 });
-  assert.deepEqual(computeDraggedSlotRange(-120, 40, 2), { startSlot: 0, endSlot: 2 });
-  assert.deepEqual(computeDraggedSlotRange(18 * 40 + 18, 40, 2), { startSlot: 18, endSlot: 20 });
-  assert.deepEqual(computeDraggedSlotRange(18 * 40 + 25, 40, 2), { startSlot: 19, endSlot: 21 });
+test('computeDraggedSlotRange snaps Y offset to 30-min slots (56px/slot) and clamps to 0..48 bounds', () => {
+  // 56px per slot, dragging a 2-slot (1h) block
+  assert.deepEqual(computeDraggedSlotRange(0, 56, 2), { startSlot: 0, endSlot: 2 });
+  assert.deepEqual(computeDraggedSlotRange(-120, 56, 2), { startSlot: 0, endSlot: 2 });
+  assert.deepEqual(computeDraggedSlotRange(18 * 56 + 20, 56, 2), { startSlot: 18, endSlot: 20 });
+  assert.deepEqual(computeDraggedSlotRange(18 * 56 + 34, 56, 2), { startSlot: 19, endSlot: 21 });
   // Clamps to max start (48 - 3 = 45)
-  assert.deepEqual(computeDraggedSlotRange(50 * 40, 40, 3), { startSlot: 45, endSlot: 48 });
+  assert.deepEqual(computeDraggedSlotRange(50 * 56, 56, 3), { startSlot: 45, endSlot: 48 });
+
+  // Card backgrounds must remain opaque (no /95 or /60) so grid lines do not bleed through text
+  assert.ok(!TIME_BLOCK_KIND_STYLES.plan.card.includes('/95'));
+  assert.ok(!TIME_BLOCK_KIND_STYLES.plan.card.includes('/60'));
+  assert.ok(!TIME_BLOCK_KIND_STYLES.log.card.includes('/95'));
+  assert.ok(!TIME_BLOCK_KIND_STYLES.log.card.includes('/60'));
 });
 
 test('createInitialBalancePayload creates income/expense opening balance transactions and skips zero or non-finite values', () => {
@@ -2888,9 +2968,533 @@ test('datePicker formatDateLabel and formatMonthPickerLabel format labels and we
   assert.equal(formatMonthPickerLabel('2026-12'), '2026 年 12 月');
 });
 
+test('dayTradeReflection helpers format compact P&L, pick default dates, build calendar cells, and track pending/orphan notes', () => {
+  assert.equal(formatDayTradeCompactPnL(0), '0');
+  assert.equal(formatDayTradeCompactPnL(4960), '+4,960');
+  assert.equal(formatDayTradeCompactPnL(-4960), '-4,960');
+  assert.equal(formatDayTradeCompactPnL(12400), '+1.2萬');
+  assert.equal(formatDayTradeCompactPnL(-34500), '-3.5萬');
 
+  const monthDays = [
+    {
+      date: '2026-12-03',
+      stockCount: 1,
+      totalPnL: 4960,
+      items: [
+        {
+          date: '2026-12-03',
+          symbol: '2330',
+          name: '台積電',
+          buyShares: 1000,
+          sellShares: 1000,
+          matchedShares: 1000,
+          avgBuyPrice: 1000,
+          avgSellPrice: 1006,
+          feesAndTax: 1040,
+          pnl: 4960,
+        },
+      ],
+    },
+    {
+      date: '2026-12-10',
+      stockCount: 1,
+      totalPnL: -12400,
+      items: [
+        {
+          date: '2026-12-10',
+          symbol: '2317',
+          name: '鴻海',
+          buyShares: 2000,
+          sellShares: 2000,
+          matchedShares: 2000,
+          avgBuyPrice: 200,
+          avgSellPrice: 194,
+          feesAndTax: 400,
+          pnl: -12400,
+        },
+      ],
+    },
+  ];
 
+  // Default date selection priority: today in month -> latest day-trade date -> 1st of month
+  assert.equal(
+    getDefaultDayTradeReflectionDate('2026-12', '2026-12-09', monthDays),
+    '2026-12-09'
+  );
+  assert.equal(
+    getDefaultDayTradeReflectionDate('2026-12', '2027-01-05', monthDays),
+    '2026-12-10'
+  );
+  assert.equal(
+    getDefaultDayTradeReflectionDate('2026-11', '2027-01-05', []),
+    '2026-11-01'
+  );
 
+  const reflections: Record<string, DayTradeReflection> = {
+    '2026-12-03': {
+      date: '2026-12-03',
+      mood: '極佳',
+      disciplineScore: 5,
+      why: '早盤突破開盤高點順勢做多',
+      symbolNotes: {
+        '2330': '量縮回測均價進場',
+        '2603': '舊的紀錄（後來刪除該筆當沖）',
+      },
+      review: '停利點執行到位',
+      improvement: '維持相同節奏',
+      updatedAt: '2026-12-03T14:00:00Z',
+    },
+    '2026-11-28': {
+      date: '2026-11-28',
+      mood: '平穩',
+      disciplineScore: 3,
+      why: '十一月紀錄',
+      symbolNotes: {},
+      review: '',
+      improvement: '',
+      updatedAt: '2026-11-28T14:00:00Z',
+    },
+  };
 
+  // Calendar cells combine P&L and reflection marker
+  const cells = buildDayTradeCalendarCells('2026-12', monthDays, reflections);
+  const dec03 = cells.find((c) => c.date === '2026-12-03')!;
+  const dec10 = cells.find((c) => c.date === '2026-12-10')!;
+  const dec15 = cells.find((c) => c.date === '2026-12-15')!;
+  assert.equal(dec03.hasDayTrade, true);
+  assert.equal(dec03.pnlLabel, '+4,960');
+  assert.equal(dec03.hasReflection, true);
+  assert.equal(dec10.hasDayTrade, true);
+  assert.equal(dec10.pnlLabel, '-1.2萬');
+  assert.equal(dec10.hasReflection, false);
+  assert.equal(dec15.hasDayTrade, false);
+  assert.equal(dec15.pnlLabel, '·');
+  assert.equal(dec15.hasReflection, false);
 
+  // Pending & monthly lists
+  const pending = getPendingDayTradeReflectionDates(monthDays, reflections);
+  assert.deepEqual(
+    pending.map((d) => d.date),
+    ['2026-12-10']
+  );
+  const monthly = getMonthlyDayTradeReflections('2026-12', reflections);
+  assert.deepEqual(
+    monthly.map((r) => r.date),
+    ['2026-12-03']
+  );
 
+  // Orphan symbolNotes keys preserved when trade deleted
+  assert.deepEqual(
+    getOrphanSymbolNoteKeys(reflections['2026-12-03'].symbolNotes, ['2330']),
+    ['2603']
+  );
+  assert.deepEqual(cleanSymbolNotes({ ' 2330 ': ' 測試 ', '2317': '   ' }), {
+    '2330': '測試',
+  });
+
+  // Blank & equality checks for dirty-state guard
+  assert.equal(
+    isDayTradeReflectionBlank({
+      mood: '平穩',
+      disciplineScore: 3,
+      why: '   ',
+      symbolNotes: { '2330': '  ' },
+      review: '',
+      improvement: '',
+    }),
+    true
+  );
+  assert.equal(
+    isDayTradeReflectionBlank({
+      mood: '平穩',
+      disciplineScore: 4,
+      why: '',
+      symbolNotes: {},
+      review: '',
+      improvement: '',
+    }),
+    false
+  );
+  assert.equal(
+    areDayTradeReflectionsEqual(
+      {
+        mood: '平穩',
+        disciplineScore: 3,
+        why: '測試',
+        symbolNotes: { '2330': '筆記', '2317': '' },
+        review: '',
+        improvement: '',
+      },
+      {
+        mood: '平穩',
+        disciplineScore: 3,
+        why: ' 測試 ',
+        symbolNotes: { '2330': '筆記' },
+        review: '  ',
+        improvement: '',
+      }
+    ),
+    true
+  );
+});
+
+test('dayTradeReflections supports legacy data without field, local upsert/delete, and JSON/CSV backup round-trip', async () => {
+  // 1. Legacy JSON backup missing dayTradeReflections parses cleanly as []
+  const legacyBackupJson = JSON.stringify({
+    version: '1.0',
+    data: {
+      accounts: [],
+      transactions: [],
+      schedules: [],
+      inboxTasks: [],
+      stocks: [],
+      stockPrices: {},
+      reflections: [],
+    },
+  });
+  const parsedLegacy = parseJsonBackup(legacyBackupJson);
+  assert.deepEqual(parsedLegacy.dayTradeReflections, []);
+
+  // 2. JSON & CSV backup round-trip preserves dayTradeReflections & symbolNotes
+  const sampleReflection: DayTradeReflection = {
+    date: '2026-12-05',
+    mood: '焦慮',
+    disciplineScore: 2,
+    why: '追高搶反彈',
+    symbolNotes: { '2330': '追在開高瞬間，未等回踩' },
+    review: '情緒化下單導致停損擴大',
+    improvement: '跌破五分K低點立刻停損，不攤平',
+    updatedAt: '2026-12-05T14:30:00Z',
+  };
+  const sampleData: LifeOSData = {
+    theme: 'light',
+    inboxTasks: [],
+    timeBlocks: [],
+    accounts: [],
+    transactions: [],
+    stockTrades: [],
+    stockPrices: {},
+    stockSettings: [],
+    reflections: {},
+    dayTradeReflections: { '2026-12-05': sampleReflection },
+  };
+  const parsedRoundTrip = parseJsonBackup(buildJsonBackup(sampleData));
+  assert.equal(parsedRoundTrip.dayTradeReflections.length, 1);
+  assert.deepEqual(parsedRoundTrip.dayTradeReflections[0], sampleReflection);
+
+  const csv = buildCsvBackup(sampleData);
+  assert.ok(csv.includes('當沖反思 DayTradeReflections'));
+  assert.ok(csv.includes('追高搶反彈'));
+
+  // 3. Legacy localStorage missing dayTradeReflections loads safely as {} and supports upsert/delete
+  const store = new Map<string, string>();
+  store.set(
+    'lifeos_v1_data',
+    JSON.stringify({
+      theme: 'light',
+      inboxTasks: [],
+      timeBlocks: [],
+      accounts: [],
+      transactions: [],
+      stockTrades: [],
+      stockPrices: {},
+      reflections: {},
+    })
+  );
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v));
+      },
+    },
+  };
+
+  try {
+    const loadedLegacy = loadLocalData();
+    assert.deepEqual(loadedLegacy.dayTradeReflections, {});
+
+    await storageService.upsertDayTradeReflection(sampleReflection, null);
+    const fetched = await storageService.fetchDayTradeReflections(null);
+    assert.equal(fetched['2026-12-05']?.why, '追高搶反彈');
+    assert.equal(
+      fetched['2026-12-05']?.symbolNotes['2330'],
+      '追在開高瞬間，未等回踩'
+    );
+
+    await storageService.deleteDayTradeReflection('2026-12-05', null);
+    const afterDelete = await storageService.fetchDayTradeReflections(null);
+    assert.equal(afterDelete['2026-12-05'], undefined);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+});
+
+test('categoryMemory normalizeNote and merchantKey handle Shopee variants, fullwidth/halfwidth, dates, and installments', () => {
+  const shopeeNotes = [
+    '樂購蝦皮－lech 03/03',
+    '樂購蝦皮－sunn 03/06',
+    '樂購蝦皮股＊xue 03/03',
+    '樂購蝦皮股＊台灣彪 02/03',
+  ];
+  for (const n of shopeeNotes) {
+    assert.equal(merchantKey(n), '樂購蝦皮');
+  }
+
+  // Fullwidth/halfwidth NFKC, dates, and installments stripped cleanly
+  assert.equal(
+    normalizeNote('ＰＣｈｏｍｅ　２０２６－１０－２４　（第3期）　3/12 期　分期'),
+    'pchome'
+  );
+  assert.equal(merchantKey('樂購蝦皮股份有限公司／訂單123'), '樂購蝦皮');
+  assert.equal(merchantKey('星巴克有限公司_台北門市 2026-10-24'), '星巴克');
+
+  // Prefix rule for merchant keys >= 3 chars
+  assert.equal(isSameMerchantKey('星巴克', '星巴克信義'), true);
+  assert.equal(isSameMerchantKey('星巴克信義', '星巴克'), true);
+  assert.equal(isSameMerchantKey('7', '711'), false);
+});
+
+test('categoryMemory exact match picks majority, then most recent, then closest median amount', () => {
+  const allowed = ['吃', '喝', '購物', '交通', '其他'];
+
+  // Majority wins
+  const memMajority = buildCategoryMemory(
+    [
+      { type: 'expense', note: '台鐵車票 01/02', category: '交通', amount: 200, date: '2026-10-01', createdAt: '2026-10-01T00:00:00Z' },
+      { type: 'expense', note: '台鐵車票 01/03', category: '交通', amount: 220, date: '2026-10-02', createdAt: '2026-10-02T00:00:00Z' },
+      { type: 'expense', note: '台鐵車票 01/04', category: '吃', amount: 180, date: '2026-11-01', createdAt: '2026-11-01T00:00:00Z' },
+    ],
+    { type: 'expense', allowedCategories: allowed }
+  );
+  const resMajority = suggestCategory('台鐵車票 03/03', 190, memMajority);
+  assert.equal(resMajority.category, '交通');
+  assert.equal(resMajority.source, 'history-exact');
+  assert.equal(resMajority.evidence.matchCount, 2);
+
+  // Tie count -> most recent date wins
+  const memRecent = buildCategoryMemory(
+    [
+      { type: 'expense', note: '便利商店', category: '喝', amount: 50, date: '2026-09-01', createdAt: '2026-09-01T00:00:00Z' },
+      { type: 'expense', note: '便利商店', category: '吃', amount: 100, date: '2026-11-15', createdAt: '2026-11-15T00:00:00Z' },
+    ],
+    { type: 'expense', allowedCategories: allowed }
+  );
+  const resRecent = suggestCategory('便利商店', 55, memRecent);
+  assert.equal(resRecent.category, '吃');
+  assert.equal(resRecent.source, 'history-exact');
+
+  // Tie count & same date -> closest median amount wins
+  const memMedian = buildCategoryMemory(
+    [
+      { type: 'expense', note: '百貨專櫃', category: '吃', amount: 180, date: '2026-11-20', createdAt: '2026-11-20T00:00:00Z' },
+      { type: 'expense', note: '百貨專櫃', category: '吃', amount: 220, date: '2026-11-20', createdAt: '2026-11-20T00:00:00Z' },
+      { type: 'expense', note: '百貨專櫃', category: '購物', amount: 2800, date: '2026-11-20', createdAt: '2026-11-20T00:00:00Z' },
+      { type: 'expense', note: '百貨專櫃', category: '購物', amount: 3200, date: '2026-11-20', createdAt: '2026-11-20T00:00:00Z' },
+    ],
+    { type: 'expense', allowedCategories: allowed }
+  );
+  assert.equal(suggestCategory('百貨專櫃', 2950, memMedian).category, '購物');
+  assert.equal(suggestCategory('百貨專櫃', 210, memMedian).category, '吃');
+});
+
+test('categoryMemory merchantKey applies 60% dominance rule and marks split merchants low confidence', () => {
+  const allowed = ['吃', '購物', '居家', '其他'];
+
+  // 3/4 (75% >= 60%) => high confidence history-merchant
+  const memDominant = buildCategoryMemory(
+    [
+      { type: 'expense', note: '樂購蝦皮－aaa 01/01', category: '購物', amount: 500, date: '2026-10-01', createdAt: '' },
+      { type: 'expense', note: '樂購蝦皮－bbb 01/02', category: '購物', amount: 600, date: '2026-10-02', createdAt: '' },
+      { type: 'expense', note: '樂購蝦皮股＊ccc 01/03', category: '購物', amount: 700, date: '2026-10-03', createdAt: '' },
+      { type: 'expense', note: '樂購蝦皮－ddd 01/04', category: '吃', amount: 120, date: '2026-10-04', createdAt: '' },
+    ],
+    { type: 'expense', allowedCategories: allowed }
+  );
+  const resDom = suggestCategory('樂購蝦皮股＊新賣家 03/03', 130, memDominant);
+  assert.equal(resDom.category, '購物');
+  assert.equal(resDom.source, 'history-merchant');
+  assert.equal(resDom.confidence, 'high');
+
+  // 2/4 (50% < 60%) => closest amount + low confidence
+  const memSplit = buildCategoryMemory(
+    [
+      { type: 'expense', note: '樂購蝦皮－aaa', category: '購物', amount: 1500, date: '2026-10-01', createdAt: '' },
+      { type: 'expense', note: '樂購蝦皮－bbb', category: '購物', amount: 1600, date: '2026-10-02', createdAt: '' },
+      { type: 'expense', note: '樂購蝦皮－ccc', category: '吃', amount: 120, date: '2026-10-03', createdAt: '' },
+      { type: 'expense', note: '樂購蝦皮－ddd', category: '吃', amount: 140, date: '2026-10-04', createdAt: '' },
+    ],
+    { type: 'expense', allowedCategories: allowed }
+  );
+  const resSplitLowAmt = suggestCategory('樂購蝦皮－new', 135, memSplit);
+  assert.equal(resSplitLowAmt.category, '吃');
+  assert.equal(resSplitLowAmt.source, 'history-merchant');
+  assert.equal(resSplitLowAmt.confidence, 'low');
+  assert.equal(needsCategoryReview({ categorySource: resSplitLowAmt.source, categoryConfidence: resSplitLowAmt.confidence }), true);
+});
+
+test('categoryMemory bigram similarity enforces 0.6 threshold cleanly', () => {
+  const allowed = ['吃', '購物', '其他'];
+  const mem = buildCategoryMemory(
+    [
+      { type: 'expense', note: '一蘭拉麵台北本店', category: '吃', amount: 350, date: '2026-11-01', createdAt: '' },
+    ],
+    { type: 'expense', allowedCategories: allowed }
+  );
+
+  // Above threshold: 一蘭拉麵台北信義 vs 一蘭拉麵台北本店 => bigrams overlap >= 0.6
+  const simHigh = diceCoefficient(
+    toCharBigrams(normalizeNote('一蘭拉麵台北信義')),
+    toCharBigrams(normalizeNote('一蘭拉麵台北本店'))
+  );
+  assert.ok(simHigh >= SIMILARITY_THRESHOLD);
+  const resHigh = suggestCategory('一蘭拉麵台北信義', 360, mem, () => '其他');
+  assert.equal(resHigh.category, '吃');
+  assert.equal(resHigh.source, 'history-similar');
+
+  // Below threshold: 一蘭居酒屋台中 => overlap well below 0.6
+  const simLow = diceCoefficient(
+    toCharBigrams(normalizeNote('一蘭居酒屋台中')),
+    toCharBigrams(normalizeNote('一蘭拉麵台北本店'))
+  );
+  assert.ok(simLow < SIMILARITY_THRESHOLD);
+  const resLow = suggestCategory('一蘭居酒屋台中', 360, mem, () => '其他');
+  assert.equal(resLow.category, '其他');
+  assert.equal(resLow.source, 'fallback');
+});
+
+test('categoryMemory excludes deleted/disallowed/reserved categories and isolates income vs expense history', () => {
+  const history = [
+    { type: 'expense' as const, note: '神秘商店', category: '已刪除分類', amount: 200, date: '2026-11-01', createdAt: '' },
+    { type: 'expense' as const, note: '券商扣款', category: '投資交易', amount: 10000, date: '2026-11-02', createdAt: '' },
+    { type: 'expense' as const, note: '調整金額', category: '餘額校正', amount: 50, date: '2026-11-03', createdAt: '' },
+    { type: 'expense' as const, note: '初始金額', category: '初始餘額', amount: 5000, date: '2026-11-04', createdAt: '' },
+    { type: 'income' as const, note: '蝦皮賣場貨款', category: '接案收入', amount: 3000, date: '2026-11-05', createdAt: '' },
+  ];
+
+  const expMem = buildCategoryMemory(history, {
+    type: 'expense',
+    allowedCategories: ['吃', '購物', '其他'],
+  });
+  const incMem = buildCategoryMemory(history, {
+    type: 'income',
+    allowedCategories: ['接案收入', '退款回饋', '其他收入'],
+  });
+
+  // Deleted & reserved categories were ignored during indexing
+  assert.equal(suggestCategory('神秘商店', 200, expMem).source, 'fallback');
+  assert.equal(suggestCategory('神秘商店', 200, expMem).category, '其他');
+  assert.equal(suggestCategory('券商扣款', 10000, expMem).category, '其他');
+  assert.equal(suggestCategory('調整金額', 50, expMem).category, '其他');
+  assert.equal(suggestCategory('初始金額', 5000, expMem).category, '其他');
+
+  // Income history does NOT bleed into expense memory, and works cleanly for income
+  assert.equal(suggestCategory('蝦皮賣場貨款', 3000, expMem).category, '其他');
+  const incRes = suggestCategory('蝦皮賣場貨款', 3000, incMem);
+  assert.equal(incRes.category, '接案收入');
+  assert.equal(incRes.source, 'history-exact');
+
+  // When candidate is somehow outside allowedCategories, sanitize to 其他
+  const strictMem = buildCategoryMemory([], {
+    type: 'expense',
+    allowedCategories: ['吃', '交通'],
+  });
+  assert.equal(
+    suggestCategory('百貨公司', 500, strictMem, () => '購物').category,
+    '其他'
+  );
+});
+
+test('buildImportPreviewRows falls back to built-in keywords without history and supports batch merchant apply without overwriting manual edits', () => {
+  const mapping = {
+    dateCol: '日期',
+    noteCol: '摘要',
+    expenseCol: '支出',
+    incomeCol: '收入',
+  };
+  const rawRows = [
+    { 日期: '2026-12-01', 摘要: '星巴克拿鐵', 支出: '150', 收入: '' },
+    { 日期: '2026-12-02', 摘要: '樂購蝦皮－aaa 03/03', 支出: '300', 收入: '' },
+    { 日期: '2026-12-03', 摘要: '樂購蝦皮－bbb 03/04', 支出: '400', 收入: '' },
+    { 日期: '2026-12-04', 摘要: '樂購蝦皮股＊ccc 03/05', 支出: '500', 收入: '' },
+    { 日期: '2026-12-05', 摘要: '未知消費項目', 支出: '250', 收入: '' },
+  ];
+
+  // 1. Without history -> identical to built-in keyword behavior
+  const noHist = buildImportPreviewRows(rawRows, mapping, '', {
+    expenseCategories: ['吃', '喝', '購物', '送禮', '其他'],
+    incomeCategories: ['退款回饋', '其他收入'],
+  });
+  assert.equal(noHist.rows[0].category, '喝');
+  assert.equal(noHist.rows[0].categorySource, 'keyword');
+  assert.equal(noHist.rows[1].category, '購物');
+  assert.equal(noHist.rows[4].category, '其他');
+  assert.equal(noHist.rows[4].categorySource, 'fallback');
+
+  // 2. Simulate user manually editing row[3] -> '送禮' (manuallyEditedCategory = true),
+  //    then manually editing row[1] -> '生活用品' and applying to same-merchant unedited rows
+  let rows = noHist.rows.map((r, idx) =>
+    idx === 3 ? { ...r, category: '送禮', manuallyEditedCategory: true } : r
+  );
+  rows = rows.map((r, idx) =>
+    idx === 1
+      ? {
+          ...r,
+          category: '生活用品',
+          manuallyEditedCategory: true,
+          categorySource: 'history-merchant',
+          categoryConfidence: 'high',
+        }
+      : r
+  );
+
+  const applied = applyMerchantCategoryToPreviewRows(
+    rows,
+    rows[1].rowId,
+    'expense',
+    '樂購蝦皮',
+    '生活用品',
+    rows[1].note
+  );
+  // Only row[2] should update; row[3] (already manually edited) MUST NOT be overwritten
+  assert.equal(applied.rows[2].category, '生活用品');
+  assert.equal(applied.rows[2].categorySource, 'history-merchant');
+  assert.equal(applied.rows[3].category, '送禮');
+
+  // 3. Recalculating with temporary override preserves manual edits and prioritizes temporary override
+  let tempMem = buildCategoryMemory([], {
+    type: 'expense',
+    allowedCategories: ['吃', '喝', '購物', '生活用品', '送禮', '其他'],
+  });
+  tempMem = withTemporaryMerchantOverride(tempMem, {
+    merchantKey: '樂購蝦皮',
+    category: '生活用品',
+    sampleNote: rows[1].note,
+    count: 2,
+  });
+  const recalced = recalculatePreviewRowsCategories(applied.rows, {
+    expenseCategories: ['吃', '喝', '購物', '生活用品', '送禮', '其他'],
+    expenseMemory: tempMem,
+    useHistoryCategory: true,
+  });
+  assert.equal(recalced[2].category, '生活用品');
+  assert.equal(recalced[2].categorySource, 'history-merchant');
+  assert.equal(recalced[3].category, '送禮'); // manual edit protected!
+
+  // Disabling history category reverts unedited rows to keyword while protecting manually edited rows
+  const disabledHist = recalculatePreviewRowsCategories(recalced, {
+    expenseCategories: ['吃', '喝', '購物', '生活用品', '送禮', '其他'],
+    expenseMemory: tempMem,
+    useHistoryCategory: false,
+  });
+  assert.equal(disabledHist[2].category, '購物');
+  assert.equal(disabledHist[2].categorySource, 'keyword');
+  assert.equal(disabledHist[1].category, '生活用品');
+  assert.equal(disabledHist[3].category, '送禮');
+});

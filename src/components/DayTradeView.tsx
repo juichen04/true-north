@@ -5,7 +5,7 @@ import {
   PieChart as PieChartIcon,
   TrendingUp,
 } from 'lucide-react';
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useMemo, useRef, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -20,7 +20,7 @@ import {
   YAxis,
 } from 'recharts';
 import { getTaipeiToday } from '../services/storageService';
-import type { StockTrade } from '../types/lifeos';
+import type { DayTradeReflection, StockTrade } from '../types/lifeos';
 import {
   buildDayTradeAvailableMonths,
   buildMonthlyDayTradeBars,
@@ -29,7 +29,9 @@ import {
   formatDayTradeIntCurrency,
   round2,
 } from '../utils/dayTradeMath';
+import { getDefaultDayTradeReflectionDate } from '../utils/dayTradeReflection';
 import { formatCurrency, formatMonthLabel } from '../utils/financeMath';
+import { DayTradeReflectionSection } from './DayTradeReflectionSection';
 import { MonthPickerField } from './ui/MonthPickerField';
 
 interface DayTradeViewProps {
@@ -37,7 +39,14 @@ interface DayTradeViewProps {
   unrealizedPnL?: number;
   unrealizedReturnPct?: number;
   longTermCount?: number;
+  dayTradeReflections?: Record<string, DayTradeReflection>;
+  onSaveDayTradeReflection?: (reflection: DayTradeReflection) => void;
+  onDeleteDayTradeReflection?: (date: string) => void;
 }
+
+type PendingReflectionNav =
+  | { kind: 'month'; month: string }
+  | { kind: 'date'; date: string; scroll?: boolean };
 
 type DonutTab = 'profit' | 'loss';
 
@@ -86,6 +95,9 @@ export function DayTradeView({
   unrealizedPnL = 0,
   unrealizedReturnPct = 0,
   longTermCount = 0,
+  dayTradeReflections = {},
+  onSaveDayTradeReflection,
+  onDeleteDayTradeReflection,
 }: DayTradeViewProps) {
   const today = getTaipeiToday();
   const currentMonth = today.slice(0, 7);
@@ -100,6 +112,15 @@ export function DayTradeView({
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
   const [hoveredSymbol, setHoveredSymbol] = useState<string | null>(null);
   const [expandedDates, setExpandedDates] = useState<Record<string, boolean>>({});
+  const [selectedReflectionDate, setSelectedReflectionDate] = useState<string>(
+    () => today
+  );
+  const [reflectionDirty, setReflectionDirty] = useState(false);
+  const [pendingNav, setPendingNav] = useState<PendingReflectionNav | null>(
+    null
+  );
+  const saveReflectionRef = useRef<(() => boolean) | null>(null);
+  const reflectionSectionRef = useRef<HTMLElement | null>(null);
 
   const earliestMonth =
     availableMonths[availableMonths.length - 1] ?? currentMonth;
@@ -126,11 +147,68 @@ export function DayTradeView({
   const canGoPrevMonth = Boolean(prevAvailableMonth);
   const canGoNextMonth = Boolean(nextAvailableMonth);
 
+  const monthResult = useMemo(
+    () => computeDayTradePnL(trades, effectiveMonth),
+    [trades, effectiveMonth]
+  );
+
+  const effectiveReflectionDate = selectedReflectionDate.startsWith(
+    `${effectiveMonth}-`
+  )
+    ? selectedReflectionDate
+    : getDefaultDayTradeReflectionDate(effectiveMonth, today, monthResult.days);
+
+  const executeNav = (nav: PendingReflectionNav) => {
+    if (nav.kind === 'month') {
+      const nextDays = computeDayTradePnL(trades, nav.month).days;
+      setMonthFilter(nav.month);
+      setSelectedSymbol(null);
+      setHoveredSymbol(null);
+      setExpandedDates({});
+      setSelectedReflectionDate(
+        getDefaultDayTradeReflectionDate(nav.month, today, nextDays)
+      );
+      return;
+    }
+
+    setSelectedReflectionDate(nav.date);
+    if (nav.scroll) {
+      window.setTimeout(() => {
+        reflectionSectionRef.current?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'start',
+        });
+      }, 0);
+    }
+  };
+
   const handleSelectMonth = (nextMonth: string) => {
-    setMonthFilter(nextMonth);
-    setSelectedSymbol(null);
-    setHoveredSymbol(null);
-    setExpandedDates({});
+    if (nextMonth === effectiveMonth) return;
+    if (reflectionDirty) {
+      setPendingNav({ kind: 'month', month: nextMonth });
+      return;
+    }
+    executeNav({ kind: 'month', month: nextMonth });
+  };
+
+  const handleRequestSelectReflectionDate = (
+    nextDate: string,
+    scroll = false
+  ) => {
+    if (nextDate === effectiveReflectionDate) {
+      if (scroll) {
+        reflectionSectionRef.current?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'start',
+        });
+      }
+      return;
+    }
+    if (reflectionDirty) {
+      setPendingNav({ kind: 'date', date: nextDate, scroll });
+      return;
+    }
+    executeNav({ kind: 'date', date: nextDate, scroll });
   };
 
   const handleStepMonth = (delta: -1 | 1) => {
@@ -144,11 +222,6 @@ export function DayTradeView({
     const todayTrades = trades.filter((t) => t.date === today);
     return computeDayTradePnL(todayTrades).summary.netPnL;
   }, [trades, today]);
-
-  const monthResult = useMemo(
-    () => computeDayTradePnL(trades, effectiveMonth),
-    [trades, effectiveMonth]
-  );
 
   const profitSlices = useMemo<DayTradeDonutSlice[]>(() => {
     const winners = monthResult.bySymbol
@@ -678,11 +751,15 @@ export function DayTradeView({
                     <th className="px-4 py-2.5 text-right whitespace-nowrap">
                       當日損益
                     </th>
+                    <th className="px-4 py-2.5 text-right whitespace-nowrap">
+                      反思
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm dark:divide-zinc-800/80">
                   {filteredDays.map((day) => {
                     const isExpanded = Boolean(expandedDates[day.date]);
+                    const hasReflection = Boolean(dayTradeReflections[day.date]);
                     return (
                       <Fragment key={day.date}>
                         <tr
@@ -715,11 +792,26 @@ export function DayTradeView({
                           >
                             {formatDayTradeIntCurrency(day.totalPnL)}
                           </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleRequestSelectReflectionDate(
+                                  day.date,
+                                  true
+                                );
+                              }}
+                              className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200 dark:hover:bg-zinc-800 whitespace-nowrap"
+                            >
+                              {hasReflection ? '看反思' : '寫反思'}
+                            </button>
+                          </td>
                         </tr>
 
                         {isExpanded && (
                           <tr className="bg-slate-50/70 dark:bg-zinc-950/50">
-                            <td colSpan={3} className="px-4 py-3">
+                            <td colSpan={4} className="px-4 py-3">
                               <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
                                 <table className="w-full text-left border-collapse text-xs">
                                   <thead>
@@ -801,6 +893,78 @@ export function DayTradeView({
             </div>
           </section>
         </>
+      )}
+
+      <DayTradeReflectionSection
+        month={effectiveMonth}
+        today={today}
+        selectedDate={effectiveReflectionDate}
+        monthDays={monthResult.days}
+        reflections={dayTradeReflections}
+        onRequestSelectDate={(date) =>
+          handleRequestSelectReflectionDate(date, false)
+        }
+        onDirtyChange={setReflectionDirty}
+        saveRef={saveReflectionRef}
+        onSaveReflection={onSaveDayTradeReflection}
+        onDeleteReflection={onDeleteDayTradeReflection}
+        sectionRef={reflectionSectionRef}
+      />
+
+      {pendingNav && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="daytrade-unsaved-title"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-zinc-900 space-y-4">
+            <h3
+              id="daytrade-unsaved-title"
+              className="text-base font-semibold text-slate-900 dark:text-zinc-50"
+            >
+              尚未儲存當沖反思
+            </h3>
+            <p className="text-sm text-slate-600 dark:text-zinc-300 leading-relaxed">
+              尚未儲存，要儲存後切換、放棄修改，還是取消？
+            </p>
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingNav(null)}
+                className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300 dark:hover:bg-zinc-800"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = pendingNav;
+                  setPendingNav(null);
+                  setReflectionDirty(false);
+                  executeNav(target);
+                }}
+                className="px-3.5 py-2 rounded-lg border border-rose-300 bg-white text-xs font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:bg-zinc-950 dark:text-rose-400 dark:hover:bg-rose-950/40"
+              >
+                放棄修改
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = pendingNav;
+                  const saved = saveReflectionRef.current?.() ?? false;
+                  setPendingNav(null);
+                  if (saved) {
+                    executeNav(target);
+                  }
+                }}
+                className="px-4 py-2 rounded-lg bg-btn text-xs font-medium text-white hover:bg-btn-hover transition-colors"
+              >
+                儲存後切換
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

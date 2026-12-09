@@ -119,7 +119,7 @@ export function generateIcsCalendar(
     'METHOD:PUBLISH',
     `X-WR-CALNAME:${escapeIcsText(calendarName)}`,
     'X-WR-TIMEZONE:Asia/Taipei',
-    'X-APPLE-CALENDAR-COLOR:#2563EB',
+    `X-APPLE-CALENDAR-COLOR:${filter === 'log' ? '#F97316' : '#2563EB'}`,
     'REFRESH-INTERVAL;VALUE=DURATION:PT15M',
     'X-PUBLISHED-TTL:PT15M',
     'BEGIN:VTIMEZONE',
@@ -137,10 +137,7 @@ export function generateIcsCalendar(
   for (const block of filtered) {
     const dtStart = formatTaipeiDateTime(block.date, block.startSlot);
     const dtEnd = formatTaipeiDateTime(block.date, block.endSlot);
-    const kindPrefix = block.kind === 'plan' ? '[計畫]' : '[紀錄]';
-    const summary = `${kindPrefix} ${block.title}`;
     const descParts = [
-      `狀態：${block.kind === 'plan' ? '計畫中' : '已完成紀錄'}`,
       `分類：${block.category}`,
       block.description ? `備註：${block.description}` : '',
     ].filter(Boolean);
@@ -151,7 +148,7 @@ export function generateIcsCalendar(
       `DTSTAMP:${dtstamp}`,
       `DTSTART;TZID=Asia/Taipei:${dtStart}`,
       `DTEND;TZID=Asia/Taipei:${dtEnd}`,
-      `SUMMARY:${escapeIcsText(summary)}`,
+      `SUMMARY:${escapeIcsText(block.title)}`,
       `DESCRIPTION:${escapeIcsText(descParts.join('\n'))}`,
       `CATEGORIES:${escapeIcsText(block.category)}`,
       `STATUS:${block.kind === 'log' ? 'CONFIRMED' : 'TENTATIVE'}`,

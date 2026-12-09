@@ -188,6 +188,9 @@ export function AppleCalendarModal({
               <p className="text-xs text-slate-500 dark:text-zinc-400">
                 可選擇同時匯出「計畫中」與「已完成紀錄」，或僅訂閱單一類型
               </p>
+              <p className="text-xs text-slate-400 dark:text-zinc-500 mt-0.5">
+                想在日曆裡用顏色區分，請分別訂閱「僅計畫中」與「僅已完成紀錄」兩個連結。
+              </p>
             </div>
             <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-zinc-800">
               {(

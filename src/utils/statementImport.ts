@@ -1,4 +1,14 @@
 import type { Transaction, TransactionType } from '../types/lifeos';
+import {
+  buildCategoryMemory,
+  isSameMerchantKey,
+  merchantKey,
+  suggestCategory,
+  type CategoryConfidence,
+  type CategoryEvidence,
+  type CategoryMemoryIndex,
+  type CategorySuggestionSource,
+} from './categoryMemory';
 
 export type SingleAmountPolarity = 'expense' | 'income';
 
@@ -33,6 +43,11 @@ export interface ParsedPreviewRow {
   amount: number;
   category: string;
   note: string;
+  categorySource?: CategorySuggestionSource;
+  categoryConfidence?: CategoryConfidence;
+  categoryEvidence?: CategoryEvidence;
+  merchantKey?: string;
+  manuallyEditedCategory?: boolean;
 }
 
 export interface SkippedRowDetail {
@@ -82,6 +97,12 @@ export interface ImportPreviewOptions {
   existingTransactions?: Array<
     Pick<Transaction, 'date' | 'type' | 'amount' | 'note'>
   >;
+  historyTransactions?: Array<
+    Pick<Transaction, 'type' | 'note' | 'category' | 'amount' | 'date' | 'createdAt'>
+  >;
+  useHistoryCategory?: boolean;
+  expenseMemory?: CategoryMemoryIndex;
+  incomeMemory?: CategoryMemoryIndex;
 }
 
 export function roundCurrency2(value: number): number {
@@ -769,6 +790,170 @@ export function guessExpenseCategory(
   return '其他';
 }
 
+export function guessIncomeCategory(
+  description: string,
+  allowedCategories?: string[]
+): string {
+  const text = (description || '').trim();
+  const guessed =
+    text.includes('退') || text.includes('回饋') ? '退款回饋' : '其他收入';
+  if (allowedCategories && !allowedCategories.includes(guessed)) {
+    return allowedCategories.includes('其他收入') ? '其他收入' : '其他';
+  }
+  return guessed;
+}
+
+export function needsCategoryReview(
+  row: Pick<ParsedPreviewRow, 'categorySource' | 'categoryConfidence'>
+): boolean {
+  return (
+    row.categorySource === 'history-similar' ||
+    row.categorySource === 'fallback' ||
+    row.categoryConfidence === 'low'
+  );
+}
+
+export function classifyImportRow(
+  type: Extract<TransactionType, 'expense' | 'income'>,
+  note: string,
+  amount: number,
+  options: {
+    expenseCategories?: string[];
+    incomeCategories?: string[];
+    expenseMemory?: CategoryMemoryIndex;
+    incomeMemory?: CategoryMemoryIndex;
+    useHistoryCategory?: boolean;
+  }
+): {
+  category: string;
+  categorySource: CategorySuggestionSource;
+  categoryConfidence: CategoryConfidence;
+  categoryEvidence: CategoryEvidence;
+  merchantKey: string;
+} {
+  const mKey = merchantKey(note);
+  const useHistory = options.useHistoryCategory !== false;
+  const keywordFn =
+    type === 'expense'
+      ? (n: string) => guessExpenseCategory(n, options.expenseCategories)
+      : (n: string) => guessIncomeCategory(n, options.incomeCategories);
+
+  const memory = useHistory
+    ? type === 'expense'
+      ? options.expenseMemory
+      : options.incomeMemory
+    : undefined;
+
+  if (memory) {
+    const suggestion = suggestCategory(note, amount, memory, keywordFn);
+    return {
+      category: suggestion.category,
+      categorySource: suggestion.source,
+      categoryConfidence: suggestion.confidence,
+      categoryEvidence: suggestion.evidence,
+      merchantKey: mKey,
+    };
+  }
+
+  const kwCategory = keywordFn(note);
+  const isFallback = kwCategory === '其他' || kwCategory === '其他收入';
+  return {
+    category: kwCategory,
+    categorySource: isFallback ? 'fallback' : 'keyword',
+    categoryConfidence: isFallback ? 'low' : 'medium',
+    categoryEvidence: {},
+    merchantKey: mKey,
+  };
+}
+
+export function recalculatePreviewRowsCategories(
+  rows: ParsedPreviewRow[],
+  options: {
+    expenseCategories?: string[];
+    incomeCategories?: string[];
+    expenseMemory?: CategoryMemoryIndex;
+    incomeMemory?: CategoryMemoryIndex;
+    useHistoryCategory?: boolean;
+  }
+): ParsedPreviewRow[] {
+  return rows.map((row) => {
+    if (row.manuallyEditedCategory) {
+      return row;
+    }
+    const result = classifyImportRow(row.type, row.note, row.amount, options);
+    return {
+      ...row,
+      category: result.category,
+      categorySource: result.categorySource,
+      categoryConfidence: result.categoryConfidence,
+      categoryEvidence: result.categoryEvidence,
+      merchantKey: result.merchantKey,
+    };
+  });
+}
+
+export function findSameMerchantUneditedRowIds(
+  rows: ParsedPreviewRow[],
+  editedRowId: string,
+  type: Extract<TransactionType, 'expense' | 'income'>,
+  targetMerchantKey: string,
+  targetCategory: string
+): string[] {
+  if (!targetMerchantKey) return [];
+  const ids: string[] = [];
+  for (const row of rows) {
+    if (row.rowId === editedRowId) continue;
+    if (row.type !== type) continue;
+    if (row.manuallyEditedCategory) continue;
+    const rowKey = row.merchantKey ?? merchantKey(row.note);
+    if (!isSameMerchantKey(rowKey, targetMerchantKey)) continue;
+    if (row.category === targetCategory) continue;
+    ids.push(row.rowId);
+  }
+  return ids;
+}
+
+export function applyMerchantCategoryToPreviewRows(
+  rows: ParsedPreviewRow[],
+  editedRowId: string,
+  type: Extract<TransactionType, 'expense' | 'income'>,
+  targetMerchantKey: string,
+  targetCategory: string,
+  sampleNote: string
+): { rows: ParsedPreviewRow[]; updatedCount: number } {
+  if (!targetMerchantKey) {
+    return { rows, updatedCount: 0 };
+  }
+  const matchingIds = new Set(
+    findSameMerchantUneditedRowIds(
+      rows,
+      editedRowId,
+      type,
+      targetMerchantKey,
+      targetCategory
+    )
+  );
+  if (matchingIds.size === 0) {
+    return { rows, updatedCount: 0 };
+  }
+  const updatedCount = matchingIds.size + 1;
+  const nextRows = rows.map((row) => {
+    if (!matchingIds.has(row.rowId)) return row;
+    return {
+      ...row,
+      category: targetCategory,
+      categorySource: 'history-merchant' as const,
+      categoryConfidence: 'high' as const,
+      categoryEvidence: {
+        merchantKey: targetMerchantKey,
+        sampleNote,
+        matchCount: updatedCount,
+      },
+    };
+  });
+  return { rows: nextRows, updatedCount };
+}
+
 /**
  * Guesses best default header mapping for uploaded CSV / Excel / Markdown statements.
  * Falls back to sampling row values when headers are synthetic (e.g. headerless files).
@@ -956,6 +1141,26 @@ export function buildImportPreviewRows(
     );
   }
 
+  const useHistory = options?.useHistoryCategory !== false;
+  const expenseMemory = useHistory
+    ? options?.expenseMemory ??
+      (options?.historyTransactions
+        ? buildCategoryMemory(options.historyTransactions, {
+            type: 'expense',
+            allowedCategories: options.expenseCategories ?? ['其他'],
+          })
+        : undefined)
+    : undefined;
+  const incomeMemory = useHistory
+    ? options?.incomeMemory ??
+      (options?.historyTransactions
+        ? buildCategoryMemory(options.historyTransactions, {
+            type: 'income',
+            allowedCategories: options.incomeCategories ?? ['其他收入'],
+          })
+        : undefined)
+    : undefined;
+
   let rawExpenseTotal = 0;
   let rawIncomeTotal = 0;
 
@@ -1096,17 +1301,18 @@ export function buildImportPreviewRows(
 
     for (const entry of entries) {
       if (entry.amount <= 0) continue;
-      const guessedIncome =
-        rawNote.includes('退') || rawNote.includes('回饋')
-          ? '退款回饋'
-          : '其他收入';
-      const category =
-        entry.type === 'expense'
-          ? guessExpenseCategory(rawNote, options?.expenseCategories)
-          : options?.incomeCategories &&
-            !options.incomeCategories.includes(guessedIncome)
-          ? '其他收入'
-          : guessedIncome;
+      const classification = classifyImportRow(
+        entry.type,
+        rawNote,
+        entry.amount,
+        {
+          expenseCategories: options?.expenseCategories,
+          incomeCategories: options?.incomeCategories,
+          expenseMemory,
+          incomeMemory,
+          useHistoryCategory: useHistory,
+        }
+      );
 
       const note =
         rawNote || (entry.type === 'expense' ? '帳單匯入支出' : '帳單匯入入帳');
@@ -1123,8 +1329,13 @@ export function buildImportPreviewRows(
         date,
         type: entry.type,
         amount: entry.amount,
-        category,
+        category: classification.category,
         note,
+        categorySource: classification.categorySource,
+        categoryConfidence: classification.categoryConfidence,
+        categoryEvidence: classification.categoryEvidence,
+        merchantKey: classification.merchantKey,
+        manuallyEditedCategory: false,
       });
     }
   });

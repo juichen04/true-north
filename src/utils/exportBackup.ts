@@ -3,6 +3,7 @@ import type {
   AccountType,
   CategoryKind,
   DailyReflection,
+  DayTradeReflection,
   FinanceCategory,
   InboxTask,
   LifeOSData,
@@ -61,6 +62,7 @@ export function buildJsonBackup(data: LifeOSData, exportedAt = new Date().toISOS
         stockPrices: data.stockPrices,
         stockSettings: data.stockSettings ?? [],
         reflections: Object.values(data.reflections),
+        dayTradeReflections: Object.values(data.dayTradeReflections ?? {}),
       },
     },
     null,
@@ -80,6 +82,7 @@ export interface ParsedJsonBackup {
   stockPrices: Record<string, number>;
   stockSettings: StockSetting[];
   reflections: DailyReflection[];
+  dayTradeReflections: DayTradeReflection[];
 }
 
 const VALID_ACCOUNT_TYPES = new Set<AccountType>([
@@ -135,6 +138,7 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
     'stockPrices',
     'stockSettings',
     'reflections',
+    'dayTradeReflections',
   ].some((key) => key in payload);
 
   if (!hasRecognizedKey) {
@@ -370,6 +374,47 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
   }
   const stockSettings = Array.from(stockSettingsMap.values());
 
+  const rawDayTradeReflectionsList = Array.isArray(payload.dayTradeReflections)
+    ? payload.dayTradeReflections
+    : payload.dayTradeReflections && typeof payload.dayTradeReflections === 'object'
+    ? Object.values(payload.dayTradeReflections as Record<string, unknown>)
+    : [];
+  const dayTradeReflectionsMap = new Map<string, DayTradeReflection>();
+  for (const item of rawDayTradeReflectionsList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const date = String(rec.date ?? '').slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+    const rawMood = String(rec.mood ?? '平穩') as DayTradeReflection['mood'];
+    const rawScore = Number(rec.disciplineScore ?? rec.discipline_score ?? 3);
+    const disciplineScore = Math.max(
+      1,
+      Math.min(5, Math.round(Number.isFinite(rawScore) ? rawScore : 3))
+    );
+    const rawNotes = rec.symbolNotes ?? rec.symbol_notes;
+    const symbolNotes: Record<string, string> = {};
+    if (rawNotes && typeof rawNotes === 'object' && !Array.isArray(rawNotes)) {
+      for (const [sym, val] of Object.entries(rawNotes as Record<string, unknown>)) {
+        const cleanSym = String(sym).trim().toUpperCase();
+        const cleanVal = typeof val === 'string' ? val.trim() : String(val ?? '').trim();
+        if (cleanSym && cleanVal) {
+          symbolNotes[cleanSym] = cleanVal;
+        }
+      }
+    }
+    dayTradeReflectionsMap.set(date, {
+      date,
+      mood: VALID_MOODS.has(rawMood) ? rawMood : '平穩',
+      disciplineScore,
+      why: String(rec.why ?? ''),
+      symbolNotes,
+      review: String(rec.review ?? ''),
+      improvement: String(rec.improvement ?? ''),
+      updatedAt: String(rec.updatedAt ?? rec.updated_at ?? nowIso),
+    });
+  }
+  const dayTradeReflections = Array.from(dayTradeReflectionsMap.values());
+
   return {
     version: String(rootObj.version || '1.0'),
     exportedAt: typeof rootObj.exportedAt === 'string' ? rootObj.exportedAt : undefined,
@@ -382,6 +427,7 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
     stockPrices,
     stockSettings,
     reflections,
+    dayTradeReflections,
   };
 }
 
@@ -498,6 +544,25 @@ export function buildCsvBackup(data: LifeOSData): string {
         ref.highlights,
         ref.timeReview,
         ref.tomorrowMit,
+      ]
+        .map(csvEscape)
+        .join(',')
+    );
+  }
+
+  lines.push('');
+  lines.push('[當沖反思 DayTradeReflections]');
+  lines.push('日期,狀態,執行紀律,操作原因,各股理由,結果檢討,下次改進');
+  for (const ref of Object.values(data.dayTradeReflections ?? {})) {
+    lines.push(
+      [
+        ref.date,
+        ref.mood,
+        ref.disciplineScore,
+        ref.why,
+        JSON.stringify(ref.symbolNotes ?? {}),
+        ref.review,
+        ref.improvement,
       ]
         .map(csvEscape)
         .join(',')

@@ -11,17 +11,27 @@ import {
 } from 'lucide-react';
 import ExcelJS from 'exceljs';
 import Papa from 'papaparse';
-import { useMemo, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import type { Account, Transaction } from '../types/lifeos';
 import {
+  buildCategoryMemory,
+  merchantKey,
+  withTemporaryMerchantOverride,
+  type TemporaryMerchantOverride,
+} from '../utils/categoryMemory';
+import {
+  applyMerchantCategoryToPreviewRows,
   buildImportPreviewRows,
   canMergeStatementTables,
   detectHeaderRowIndex,
+  findSameMerchantUneditedRowIds,
   formatDecimalCurrency,
   guessColumnMapping,
   matrixToTableData,
   mergeStatementTables,
+  needsCategoryReview,
   parseMarkdownTables,
+  recalculatePreviewRowsCategories,
   roundCurrency2,
   SKIP_REASON_LABELS,
   type ColumnMapping,
@@ -139,6 +149,22 @@ export function StatementImportModal({
   });
   const [errorMsg, setErrorMsg] = useState('');
   const [importing, setImporting] = useState(false);
+  const [useHistoryCategory, setUseHistoryCategory] = useState(true);
+  const [previewFilter, setPreviewFilter] = useState<'all' | 'review'>('all');
+  const [tempExpenseOverrides, setTempExpenseOverrides] = useState<
+    TemporaryMerchantOverride[]
+  >([]);
+  const [tempIncomeOverrides, setTempIncomeOverrides] = useState<
+    TemporaryMerchantOverride[]
+  >([]);
+  const [merchantPrompt, setMerchantPrompt] = useState<{
+    editedRowId: string;
+    type: 'expense' | 'income';
+    merchantKey: string;
+    category: string;
+    sampleNote: string;
+    count: number;
+  } | null>(null);
 
   const effectiveAccountId =
     accounts.some((a) => a.id === targetAccountId)
@@ -155,6 +181,63 @@ export function StatementImportModal({
     [incomeCategories]
   );
 
+  const baseExpenseMemory = useMemo(() => {
+    if (!isOpen) return undefined;
+    return buildCategoryMemory(transactions, {
+      type: 'expense',
+      allowedCategories: allCategoryOptions,
+    });
+  }, [isOpen, transactions, allCategoryOptions]);
+
+  const baseIncomeMemory = useMemo(() => {
+    if (!isOpen) return undefined;
+    return buildCategoryMemory(transactions, {
+      type: 'income',
+      allowedCategories: incomeCategoryOptions,
+    });
+  }, [isOpen, transactions, incomeCategoryOptions]);
+
+  const activeExpenseMemory = useMemo(() => {
+    if (!baseExpenseMemory) return undefined;
+    let mem = baseExpenseMemory;
+    for (const ov of tempExpenseOverrides) {
+      mem = withTemporaryMerchantOverride(mem, ov);
+    }
+    return mem;
+  }, [baseExpenseMemory, tempExpenseOverrides]);
+
+  const activeIncomeMemory = useMemo(() => {
+    if (!baseIncomeMemory) return undefined;
+    let mem = baseIncomeMemory;
+    for (const ov of tempIncomeOverrides) {
+      mem = withTemporaryMerchantOverride(mem, ov);
+    }
+    return mem;
+  }, [baseIncomeMemory, tempIncomeOverrides]);
+
+  useEffect(() => {
+    if (!isOpen || step !== 'preview') return;
+    setPreviewRows((prev) =>
+      prev.length === 0
+        ? prev
+        : recalculatePreviewRowsCategories(prev, {
+            expenseCategories: allCategoryOptions,
+            incomeCategories: incomeCategoryOptions,
+            expenseMemory: activeExpenseMemory,
+            incomeMemory: activeIncomeMemory,
+            useHistoryCategory,
+          })
+    );
+  }, [
+    isOpen,
+    step,
+    allCategoryOptions,
+    incomeCategoryOptions,
+    activeExpenseMemory,
+    activeIncomeMemory,
+    useHistoryCategory,
+  ]);
+
   const canMergeAll = useMemo(
     () => canMergeStatementTables(tables),
     [tables]
@@ -168,6 +251,19 @@ export function StatementImportModal({
   const selectedRows = useMemo(
     () => previewRows.filter((r) => r.selected),
     [previewRows]
+  );
+
+  const reviewCount = useMemo(
+    () => previewRows.filter((r) => needsCategoryReview(r)).length,
+    [previewRows]
+  );
+
+  const displayedPreviewRows = useMemo(
+    () =>
+      previewFilter === 'review'
+        ? previewRows.filter((r) => needsCategoryReview(r))
+        : previewRows,
+    [previewRows, previewFilter]
   );
 
   const uncheckedStats = useMemo(() => {
@@ -219,6 +315,11 @@ export function StatementImportModal({
     });
     setErrorMsg('');
     setImporting(false);
+    setUseHistoryCategory(true);
+    setPreviewFilter('all');
+    setTempExpenseOverrides([]);
+    setTempIncomeOverrides([]);
+    setMerchantPrompt(null);
   };
 
   const handleClose = () => {
@@ -459,6 +560,10 @@ export function StatementImportModal({
         : undefined,
       rowLabels,
       existingTransactions: accountExistingTxs,
+      historyTransactions: transactions,
+      useHistoryCategory,
+      expenseMemory: activeExpenseMemory,
+      incomeMemory: activeIncomeMemory,
     });
 
     if (result.rows.length === 0) {
@@ -493,6 +598,8 @@ export function StatementImportModal({
 
     setPreviewRows(result.rows);
     setReconciliation(result.summary);
+    setPreviewFilter('all');
+    setMerchantPrompt(null);
     setExpandedReasons({
       invalid_date: false,
       before_min_date: false,
@@ -509,6 +616,117 @@ export function StatementImportModal({
     setPreviewRows((prev) =>
       prev.map((row) => (row.rowId === rowId ? { ...row, ...patch } : row))
     );
+  };
+
+  const handleCategoryChange = (row: ParsedPreviewRow, nextCategory: string) => {
+    const mKey = row.merchantKey ?? merchantKey(row.note);
+    const updatedRows = previewRows.map((item) =>
+      item.rowId === row.rowId
+        ? {
+            ...item,
+            category: nextCategory,
+            manuallyEditedCategory: true,
+            categorySource: 'history-merchant' as const,
+            categoryConfidence: 'high' as const,
+            categoryEvidence: {
+              ...(mKey ? { merchantKey: mKey } : {}),
+              sampleNote: item.note,
+              matchCount: 1,
+            },
+          }
+        : item
+    );
+    setPreviewRows(updatedRows);
+
+    if (mKey) {
+      const sameIds = findSameMerchantUneditedRowIds(
+        updatedRows,
+        row.rowId,
+        row.type,
+        mKey,
+        nextCategory
+      );
+      if (sameIds.length > 0) {
+        setMerchantPrompt({
+          editedRowId: row.rowId,
+          type: row.type,
+          merchantKey: mKey,
+          category: nextCategory,
+          sampleNote: row.note,
+          count: sameIds.length,
+        });
+        return;
+      }
+    }
+    setMerchantPrompt(null);
+  };
+
+  const handleApplyMerchantPrompt = () => {
+    if (!merchantPrompt) return;
+    const applied = applyMerchantCategoryToPreviewRows(
+      previewRows,
+      merchantPrompt.editedRowId,
+      merchantPrompt.type,
+      merchantPrompt.merchantKey,
+      merchantPrompt.category,
+      merchantPrompt.sampleNote
+    );
+    setPreviewRows(applied.rows);
+
+    const override: TemporaryMerchantOverride = {
+      merchantKey: merchantPrompt.merchantKey,
+      category: merchantPrompt.category,
+      sampleNote: merchantPrompt.sampleNote,
+      count: Math.max(2, applied.updatedCount),
+    };
+    if (merchantPrompt.type === 'expense') {
+      setTempExpenseOverrides((prev) => [...prev, override]);
+    } else {
+      setTempIncomeOverrides((prev) => [...prev, override]);
+    }
+    setMerchantPrompt(null);
+  };
+
+  const getCategoryBadge = (
+    row: ParsedPreviewRow
+  ): { label: string; className: string; title: string } => {
+    const src = row.categorySource;
+    const ev = row.categoryEvidence;
+    if (src === 'history-exact' || src === 'history-merchant') {
+      const baseTitle = ev?.sampleNote
+        ? `依歷史紀錄：${ev.sampleNote} → ${row.category}（共 ${ev.matchCount ?? 1} 筆）`
+        : `依歷史紀錄歸類為「${row.category}」`;
+      return {
+        label: '歷史',
+        className: 'border border-blue-200 bg-blue-50 text-blue-700',
+        title:
+          row.categoryConfidence === 'low'
+            ? `${baseTitle}（同商家歷史分類分散，已依最接近金額推薦）`
+            : baseTitle,
+      };
+    }
+    if (src === 'history-similar') {
+      const pct = ev?.similarity ? `${Math.round(ev.similarity * 100)}%` : '';
+      return {
+        label: '相似',
+        className: 'border border-slate-300 bg-slate-100 text-slate-700',
+        title: ev?.sampleNote
+          ? `依相似歷史紀錄：${ev.sampleNote} → ${row.category}（相似度 ${pct || '≥60%'}，共 ${ev.matchCount ?? 1} 筆）`
+          : `依相似歷史紀錄推薦「${row.category}」`,
+      };
+    }
+    if (src === 'keyword') {
+      return {
+        label: '關鍵字',
+        className: 'border border-slate-200 bg-slate-50 text-slate-600',
+        title: `依內建關鍵字歸類為「${row.category}」`,
+      };
+    }
+    return {
+      label: '未分類',
+      className: 'border border-slate-200 bg-white text-slate-500',
+      title: `無相符歷史紀錄或關鍵字，暫歸類為「${row.category}」`,
+    };
   };
 
   const handleToggleAll = (checked: boolean) => {
@@ -1233,6 +1451,72 @@ export function StatementImportModal({
                 )}
               </div>
 
+              {/* Preview Filter, History Toggle & Same-Merchant Prompt */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewFilter('all')}
+                    className={`rounded-md px-3 py-1 font-medium transition-colors whitespace-nowrap ${
+                      previewFilter === 'all'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    全部（<span className="font-mono tabular-nums">{previewRows.length}</span>）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewFilter('review')}
+                    className={`rounded-md px-3 py-1 font-medium transition-colors whitespace-nowrap ${
+                      previewFilter === 'review'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    需確認（<span className="font-mono tabular-nums">{reviewCount}</span>）
+                  </button>
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={useHistoryCategory}
+                    onChange={(e) => setUseHistoryCategory(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300"
+                  />
+                  <span>優先使用歷史紀錄分類</span>
+                </label>
+              </div>
+
+              {merchantPrompt && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs text-slate-800">
+                  <span>
+                    將相同商家「<strong>{merchantPrompt.merchantKey}</strong>」的其他{' '}
+                    <strong className="font-mono tabular-nums">
+                      {merchantPrompt.count}
+                    </strong>{' '}
+                    筆也改成「<strong>{merchantPrompt.category}</strong>」？
+                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleApplyMerchantPrompt}
+                      className="rounded-md bg-btn px-2.5 py-1 text-xs font-medium text-white hover:bg-btn-hover transition-colors whitespace-nowrap"
+                    >
+                      套用
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMerchantPrompt(null)}
+                      className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      略過
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Preview Table + Fixed Footer Bar */}
               <div className="rounded-lg border border-slate-200 overflow-hidden">
                 <div className="overflow-x-auto max-h-[340px]">
@@ -1260,98 +1544,116 @@ export function StatementImportModal({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 bg-white">
-                      {previewRows.map((row) => {
-                        const baseCatList =
-                          row.type === 'income'
-                            ? incomeCategoryOptions
-                            : allCategoryOptions;
-                        const catList =
-                          row.category && !baseCatList.includes(row.category)
-                            ? [row.category, ...baseCatList]
-                            : baseCatList;
-                        return (
-                          <tr
-                            key={row.rowId}
-                            className={row.selected ? '' : 'opacity-55 bg-slate-50'}
+                      {displayedPreviewRows.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={6}
+                            className="px-4 py-8 text-center text-xs text-slate-500"
                           >
-                            <td className="px-3 py-2">
-                              <input
-                                type="checkbox"
-                                aria-label={`選取 ${row.date} ${row.note}`}
-                                checked={row.selected}
-                                onChange={(e) =>
-                                  handleUpdatePreviewRow(row.rowId, {
-                                    selected: e.target.checked,
-                                  })
-                                }
-                              />
-                            </td>
-                            <td className="px-3 py-2 font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                              <div className="flex items-center gap-1.5">
-                                <span>{row.date}</span>
-                                {row.possibleDuplicate && (
-                                  <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-700">
-                                    可能重複
+                            目前沒有需要確認的明細。
+                          </td>
+                        </tr>
+                      ) : (
+                        displayedPreviewRows.map((row) => {
+                          const baseCatList =
+                            row.type === 'income'
+                              ? incomeCategoryOptions
+                              : allCategoryOptions;
+                          const catList =
+                            row.category && !baseCatList.includes(row.category)
+                              ? [row.category, ...baseCatList]
+                              : baseCatList;
+                          const badge = getCategoryBadge(row);
+                          return (
+                            <tr
+                              key={row.rowId}
+                              className={row.selected ? '' : 'opacity-55 bg-slate-50'}
+                            >
+                              <td className="px-3 py-2">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`選取 ${row.date} ${row.note}`}
+                                  checked={row.selected}
+                                  onChange={(e) =>
+                                    handleUpdatePreviewRow(row.rowId, {
+                                      selected: e.target.checked,
+                                    })
+                                  }
+                                />
+                              </td>
+                              <td className="px-3 py-2 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                                <div className="flex items-center gap-1.5">
+                                  <span>{row.date}</span>
+                                  {row.possibleDuplicate && (
+                                    <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-700">
+                                      可能重複
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="px-3 py-2 font-semibold whitespace-nowrap">
+                                <span
+                                  className={
+                                    row.type === 'income'
+                                      ? 'text-emerald-600'
+                                      : 'text-rose-600'
+                                  }
+                                >
+                                  {row.type === 'income' ? '收入/退款' : '支出'}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2 whitespace-nowrap">
+                                <div className="flex items-center gap-1.5 whitespace-nowrap">
+                                  <select
+                                    aria-label={`調整 ${row.note} 分類`}
+                                    value={row.category}
+                                    onChange={(e) =>
+                                      handleCategoryChange(row, e.target.value)
+                                    }
+                                    className="min-w-[140px] w-auto shrink-0 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
+                                  >
+                                    {catList.map((cat) => (
+                                      <option key={cat} value={cat}>
+                                        {cat}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <span
+                                    title={badge.title}
+                                    className={`inline-block shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${badge.className}`}
+                                  >
+                                    {badge.label}
                                   </span>
-                                )}
-                              </div>
-                            </td>
-                            <td className="px-3 py-2 font-semibold whitespace-nowrap">
-                              <span
-                                className={
+                                </div>
+                              </td>
+                              <td className="px-3 py-2">
+                                <input
+                                  type="text"
+                                  aria-label={`編輯 ${row.date} 備註`}
+                                  value={row.note}
+                                  onChange={(e) =>
+                                    handleUpdatePreviewRow(row.rowId, {
+                                      note: e.target.value,
+                                    })
+                                  }
+                                  className="w-full min-w-[160px] rounded border border-slate-200 px-2 py-1 text-xs text-slate-900"
+                                />
+                              </td>
+                              <td
+                                className={`px-3 py-2 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
                                   row.type === 'income'
                                     ? 'text-emerald-600'
                                     : 'text-rose-600'
-                                }
+                                }`}
                               >
-                                {row.type === 'income' ? '收入/退款' : '支出'}
-                              </span>
-                            </td>
-                            <td className="px-3 py-2">
-                              <select
-                                aria-label={`調整 ${row.note} 分類`}
-                                value={row.category}
-                                onChange={(e) =>
-                                  handleUpdatePreviewRow(row.rowId, {
-                                    category: e.target.value,
-                                  })
-                                }
-                                className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
-                              >
-                                {catList.map((cat) => (
-                                  <option key={cat} value={cat}>
-                                    {cat}
-                                  </option>
-                                ))}
-                              </select>
-                            </td>
-                            <td className="px-3 py-2">
-                              <input
-                                type="text"
-                                aria-label={`編輯 ${row.date} 備註`}
-                                value={row.note}
-                                onChange={(e) =>
-                                  handleUpdatePreviewRow(row.rowId, {
-                                    note: e.target.value,
-                                  })
-                                }
-                                className="w-full min-w-[160px] rounded border border-slate-200 px-2 py-1 text-xs text-slate-900"
-                              />
-                            </td>
-                            <td
-                              className={`px-3 py-2 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
-                                row.type === 'income'
-                                  ? 'text-emerald-600'
-                                  : 'text-rose-600'
-                              }`}
-                            >
-                              {row.type === 'income'
-                                ? formatDecimalCurrency(row.amount, true)
-                                : `-${formatDecimalCurrency(row.amount)}`}
-                            </td>
-                          </tr>
-                        );
-                      })}
+                                {row.type === 'income'
+                                  ? formatDecimalCurrency(row.amount, true)
+                                  : `-${formatDecimalCurrency(row.amount)}`}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
                     </tbody>
                   </table>
                 </div>

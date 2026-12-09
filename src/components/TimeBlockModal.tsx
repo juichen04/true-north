@@ -6,6 +6,7 @@ import type {
   TimeBlockKind,
 } from '../types/lifeos';
 import {
+  TIME_BLOCK_KIND_STYLES as KIND_STYLES,
   TOTAL_SLOTS,
   formatSlotDuration,
   hasSlotOverlap,
@@ -168,7 +169,7 @@ export function TimeBlockModal({
                 }}
                 className={`py-2 px-3 rounded-md text-sm font-medium transition-colors whitespace-nowrap ${
                   kind === 'plan'
-                    ? 'bg-blue-600 text-white'
+                    ? KIND_STYLES.plan.modalToggleActive
                     : 'text-slate-600 hover:text-slate-900 dark:text-zinc-300 dark:hover:text-zinc-100'
                 }`}
               >
@@ -182,7 +183,7 @@ export function TimeBlockModal({
                 }}
                 className={`py-2 px-3 rounded-md text-sm font-medium transition-colors whitespace-nowrap ${
                   kind === 'log'
-                    ? 'bg-emerald-600 text-white'
+                    ? KIND_STYLES.log.modalToggleActive
                     : 'text-slate-600 hover:text-slate-900 dark:text-zinc-300 dark:hover:text-zinc-100'
                 }`}
               >
@@ -329,7 +330,7 @@ export function TimeBlockModal({
                   <button
                     type="button"
                     onClick={() => onDuplicateToLog(editingBlock)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/40 whitespace-nowrap"
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap ${KIND_STYLES.log.modalActionButton}`}
                   >
                     <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                     複製為實際紀錄

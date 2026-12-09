@@ -332,6 +332,7 @@ export function createSeedData() {
         updatedAt: new Date().toISOString(),
       },
     },
+    dayTradeReflections: {},
   };
 }
 
@@ -388,6 +389,7 @@ export function loadLocalData() {
             isLongTerm: Boolean(item.isLongTerm),
           }))
       : [];
+    const migratedDayTradeReflections = migrateDayTradeReflectionsMap(parsed.dayTradeReflections);
     return {
       ...seed,
       ...parsed,
@@ -395,6 +397,7 @@ export function loadLocalData() {
       categories: ensureDefaultCategories(parsed.categories, makeUuid),
       theme: loadTheme(),
       reflections: parsed.reflections ?? seed.reflections,
+      dayTradeReflections: migratedDayTradeReflections,
       stockPrices: parsed.stockPrices ?? seed.stockPrices,
       stockSettings: migratedStockSettings,
     };
@@ -454,6 +457,68 @@ function mapCategoryRow(row) {
     name: row.name,
     sortOrder: Number(row.sort_order ?? 0),
     createdAt: row.created_at,
+  };
+}
+
+const VALID_DAYTRADE_MOODS = new Set(['極佳', '平穩', '疲憊', '焦慮']);
+
+function normalizeDayTradeSymbolNotes(notes) {
+  if (!notes || typeof notes !== 'object' || Array.isArray(notes)) return {};
+  const result = {};
+  for (const [key, val] of Object.entries(notes)) {
+    const cleanKey = String(key).trim().toUpperCase();
+    const cleanVal = typeof val === 'string' ? val.trim() : String(val ?? '').trim();
+    if (cleanKey && cleanVal) {
+      result[cleanKey] = cleanVal;
+    }
+  }
+  return result;
+}
+
+function normalizeDayTradeReflectionInput(entry) {
+  const date = String(entry?.date ?? '').slice(0, 10);
+  const rawMood = String(entry?.mood ?? '平穩');
+  const rawScore = Number(entry?.disciplineScore ?? entry?.discipline_score ?? 3);
+  const disciplineScore = Math.max(
+    1,
+    Math.min(5, Math.round(Number.isFinite(rawScore) ? rawScore : 3))
+  );
+  return {
+    date,
+    mood: VALID_DAYTRADE_MOODS.has(rawMood) ? rawMood : '平穩',
+    disciplineScore,
+    why: String(entry?.why ?? ''),
+    symbolNotes: normalizeDayTradeSymbolNotes(entry?.symbolNotes ?? entry?.symbol_notes),
+    review: String(entry?.review ?? ''),
+    improvement: String(entry?.improvement ?? ''),
+    updatedAt: String(entry?.updatedAt ?? entry?.updated_at ?? new Date().toISOString()),
+  };
+}
+
+function migrateDayTradeReflectionsMap(raw) {
+  const map = {};
+  if (!raw || typeof raw !== 'object') return map;
+  const entries = Array.isArray(raw) ? raw : Object.values(raw);
+  for (const item of entries) {
+    if (!item || typeof item !== 'object') continue;
+    const normalized = normalizeDayTradeReflectionInput(item);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(normalized.date)) {
+      map[normalized.date] = normalized;
+    }
+  }
+  return map;
+}
+
+function mapDayTradeReflectionRow(row) {
+  return {
+    date: row.date,
+    mood: VALID_DAYTRADE_MOODS.has(row.mood) ? row.mood : '平穩',
+    disciplineScore: Math.max(1, Math.min(5, Math.round(Number(row.discipline_score ?? 3)))),
+    why: row.why ?? '',
+    symbolNotes: normalizeDayTradeSymbolNotes(row.symbol_notes),
+    review: row.review ?? '',
+    improvement: row.improvement ?? '',
+    updatedAt: row.updated_at,
   };
 }
 
@@ -522,6 +587,7 @@ export const storageService = {
       pricesRes,
       settingsRes,
       reflectionsRes,
+      dayTradeReflectionsRes,
     ] = await Promise.all([
       supabase.from('accounts').select('*').order('created_at', { ascending: true }),
       supabase.from('transactions').select('*').order('date', { ascending: false }),
@@ -537,6 +603,7 @@ export const storageService = {
       supabase.from('stock_prices').select('*'),
       supabase.from('stock_settings').select('*'),
       supabase.from('reflections').select('*').order('date', { ascending: false }),
+      supabase.from('daytrade_reflections').select('*').order('date', { ascending: false }),
     ]);
 
     const firstError =
@@ -548,7 +615,8 @@ export const storageService = {
       stocksRes.error ||
       pricesRes.error ||
       settingsRes.error ||
-      reflectionsRes.error;
+      reflectionsRes.error ||
+      dayTradeReflectionsRes.error;
     if (firstError) throw firstError;
 
     const categories =
@@ -577,6 +645,12 @@ export const storageService = {
         tomorrowMit: row.tomorrow_mit ?? '',
         updatedAt: row.updated_at,
       };
+    }
+
+    const dayTradeReflections = {};
+    for (const row of dayTradeReflectionsRes.data ?? []) {
+      const mapped = mapDayTradeReflectionRow(row);
+      dayTradeReflections[mapped.date] = mapped;
     }
 
     const rawAccounts = accountsRes.data ?? [];
@@ -641,6 +715,7 @@ export const storageService = {
       stockPrices,
       stockSettings,
       reflections,
+      dayTradeReflections,
     };
   },
 
@@ -1478,6 +1553,97 @@ export const storageService = {
     };
   },
 
+  // --- Day Trade Reflections ---
+  /**
+   * 讀取當沖反思紀錄（以日期為鍵的字典）
+   * @param {string | null} [userId]
+   * @returns {Promise<Record<string, import('../types/lifeos').DayTradeReflection>>}
+   */
+  async fetchDayTradeReflections(userId = null) {
+    if (!supabase || !userId) {
+      return loadLocalData().dayTradeReflections ?? {};
+    }
+    const { data, error } = await supabase
+      .from('daytrade_reflections')
+      .select('*')
+      .order('date', { ascending: false });
+    if (error) throw error;
+    const map = {};
+    for (const row of data ?? []) {
+      const mapped = mapDayTradeReflectionRow(row);
+      map[mapped.date] = mapped;
+    }
+    return map;
+  },
+
+  /**
+   * 新增或更新單日當沖反思（以 user_id + date 為唯一鍵）
+   * @param {import('../types/lifeos').DayTradeReflection} reflection
+   * @param {string | null} [userId]
+   * @returns {Promise<import('../types/lifeos').DayTradeReflection>}
+   */
+  async upsertDayTradeReflection(reflection, userId = null) {
+    const normalized = normalizeDayTradeReflectionInput({
+      ...reflection,
+      updatedAt: new Date().toISOString(),
+    });
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized.date)) {
+      throw new Error('當沖反思日期格式無效');
+    }
+    if (!supabase || !userId) {
+      const current = loadLocalData();
+      const nextMap = {
+        ...(current.dayTradeReflections ?? {}),
+        [normalized.date]: normalized,
+      };
+      saveLocalData({ ...current, dayTradeReflections: nextMap });
+      return normalized;
+    }
+    const { data, error } = await supabase
+      .from('daytrade_reflections')
+      .upsert(
+        {
+          user_id: userId,
+          date: normalized.date,
+          mood: normalized.mood,
+          discipline_score: normalized.disciplineScore,
+          why: normalized.why,
+          symbol_notes: normalized.symbolNotes,
+          review: normalized.review,
+          improvement: normalized.improvement,
+          updated_at: normalized.updatedAt,
+        },
+        { onConflict: 'user_id,date' }
+      )
+      .select()
+      .single();
+    if (error) throw error;
+    return mapDayTradeReflectionRow(data);
+  },
+
+  /**
+   * 刪除指定日期的當沖反思
+   * @param {string} date
+   * @param {string | null} [userId]
+   */
+  async deleteDayTradeReflection(date, userId = null) {
+    const cleanDate = String(date ?? '').slice(0, 10);
+    if (!cleanDate) return;
+    if (!supabase || !userId) {
+      const current = loadLocalData();
+      const nextMap = { ...(current.dayTradeReflections ?? {}) };
+      delete nextMap[cleanDate];
+      saveLocalData({ ...current, dayTradeReflections: nextMap });
+      return;
+    }
+    const { error } = await supabase
+      .from('daytrade_reflections')
+      .delete()
+      .eq('user_id', userId)
+      .eq('date', cleanDate);
+    if (error) throw error;
+  },
+
   /**
    * 首次登入 Supabase 雲端帳號時，可選一鍵匯入初始範例資料
    * @param {string} userId
@@ -1569,6 +1735,7 @@ export const storageService = {
       'stock_prices',
       'stock_settings',
       'reflections',
+      'daytrade_reflections',
       'accounts',
     ];
     for (const table of orderedTables) {
@@ -1592,6 +1759,7 @@ export const storageService = {
       for (const ref of backup.reflections ?? []) {
         reflectionsMap[ref.date] = ref;
       }
+      const dayTradeReflectionsMap = migrateDayTradeReflectionsMap(backup.dayTradeReflections);
       const nextData = {
         theme: loadTheme(),
         accounts: backup.accounts ?? [],
@@ -1603,6 +1771,7 @@ export const storageService = {
         stockPrices: backup.stockPrices ?? {},
         stockSettings: backup.stockSettings ?? [],
         reflections: reflectionsMap,
+        dayTradeReflections: dayTradeReflectionsMap,
       };
       saveLocalData(nextData);
       return nextData;
@@ -1835,6 +2004,25 @@ export const storageService = {
     }));
     if (stockSettingRows.length > 0) {
       await upsertInChunks('stock_settings', stockSettingRows, 'user_id,symbol');
+    }
+
+    // 10. daytrade_reflections
+    const dayTradeReflectionRows = (backup.dayTradeReflections ?? []).map((ref) => {
+      const normalized = normalizeDayTradeReflectionInput(ref);
+      return {
+        user_id: userId,
+        date: normalized.date,
+        mood: normalized.mood,
+        discipline_score: normalized.disciplineScore,
+        why: normalized.why,
+        symbol_notes: normalized.symbolNotes,
+        review: normalized.review,
+        improvement: normalized.improvement,
+        updated_at: normalized.updatedAt || nowIso,
+      };
+    });
+    if (dayTradeReflectionRows.length > 0) {
+      await upsertInChunks('daytrade_reflections', dayTradeReflectionRows, 'user_id,date');
     }
 
     return this.loadAll(userId);

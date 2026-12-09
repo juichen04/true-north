@@ -9,6 +9,7 @@ import {
 import { useMemo, useState, type FormEvent } from 'react';
 import type {
   Account,
+  DayTradeReflection,
   StockSetting,
   StockSide,
   StockTrade,
@@ -29,6 +30,7 @@ interface StocksViewProps {
   trades: StockTrade[];
   stockPrices: Record<string, number>;
   stockSettings?: StockSetting[];
+  dayTradeReflections?: Record<string, DayTradeReflection>;
   accounts?: Account[];
   transactions?: Transaction[];
   onAddTrade: (
@@ -43,12 +45,15 @@ interface StocksViewProps {
   onDeleteTrade: (id: string) => void;
   onUpdatePrice: (symbol: string, price: number) => void;
   onToggleLongTerm?: (symbol: string, isLongTerm: boolean) => void;
+  onSaveDayTradeReflection?: (reflection: DayTradeReflection) => void;
+  onDeleteDayTradeReflection?: (date: string) => void;
 }
 
 export function StocksView({
   trades,
   stockPrices,
   stockSettings = [],
+  dayTradeReflections = {},
   accounts = [],
   transactions = [],
   onAddTrade,
@@ -56,6 +61,8 @@ export function StocksView({
   onDeleteTrade,
   onUpdatePrice,
   onToggleLongTerm,
+  onSaveDayTradeReflection,
+  onDeleteDayTradeReflection,
 }: StocksViewProps) {
   const today = getTaipeiToday();
   const [activeSubTab, setActiveSubTab] = useState<'holdings' | 'daytrade'>(
@@ -352,6 +359,9 @@ export function StocksView({
           unrealizedPnL={portfolio.totalUnrealizedPnL}
           unrealizedReturnPct={portfolio.totalUnrealizedReturnPct}
           longTermCount={portfolio.longTermCount}
+          dayTradeReflections={dayTradeReflections}
+          onSaveDayTradeReflection={onSaveDayTradeReflection}
+          onDeleteDayTradeReflection={onDeleteDayTradeReflection}
         />
       ) : (
         <>

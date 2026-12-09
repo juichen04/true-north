@@ -26,6 +26,7 @@ import type {
   TimeBlockKind,
 } from '../types/lifeos';
 import {
+  TIME_BLOCK_KIND_STYLES as KIND_STYLES,
   TOTAL_SLOTS,
   computeDailyTimeStats,
   computeDraggedSlotRange,
@@ -40,7 +41,7 @@ import { getTaipeiToday } from '../services/storageService';
 import { TimeBlockModal } from './TimeBlockModal';
 import { DatePickerField } from './ui/DatePickerField';
 
-const SLOT_HEIGHT = 40; // px per 30-min block
+const SLOT_HEIGHT = 56; // px per 30-min block
 const CATEGORIES: TimeBlockCategory[] = [
   '深度工作',
   '會議溝通',
@@ -889,43 +890,28 @@ export function TimeboxingView({
         onContextMenu={(e) => {
           if (dragState?.block.id === block.id) e.preventDefault();
         }}
-        title="點擊編輯，長按拖移，Cmd+C 複製"
+        title={`${block.title}｜${formatSlotRange(block.startSlot, block.endSlot)}｜點擊編輯，長按拖移，Cmd+C 複製`}
         style={{
           top: `${block.startSlot * SLOT_HEIGHT + 2}px`,
           height: `${span * SLOT_HEIGHT - 4}px`,
         }}
-        className={`group absolute inset-x-1.5 z-20 flex flex-col justify-between overflow-hidden rounded-lg border px-2.5 py-1.5 select-none transition-colors ${
+        className={`group absolute inset-x-1.5 z-20 flex flex-col justify-between overflow-hidden rounded-lg border px-2.5 py-1 select-none transition-colors ${
           isBeingDragged
-            ? 'opacity-45 ring-2 ring-blue-500 shadow-lg cursor-grabbing touch-none z-30'
+            ? `opacity-45 ring-2 ${KIND_STYLES[block.kind].dragRing} shadow-lg cursor-grabbing touch-none z-30`
             : 'cursor-grab'
-        } ${
-          isPlan
-            ? 'border-blue-300 bg-blue-50/95 text-slate-900 hover:border-blue-500 dark:border-blue-800/80 dark:bg-blue-950/60 dark:text-zinc-100'
-            : 'border-emerald-300 bg-emerald-50/95 text-slate-900 hover:border-emerald-500 dark:border-emerald-800/80 dark:bg-emerald-950/60 dark:text-zinc-100'
-        }`}
+        } ${KIND_STYLES[block.kind].card}`}
       >
         <div className="flex items-start justify-between gap-2 min-w-0">
           <button
             type="button"
+            aria-label={`${isPlan ? '計畫' : '紀錄'}：${block.title}，${slotToTime(block.startSlot)} 到 ${slotToTime(block.endSlot)}`}
             onClick={() => {
               if (suppressClickRef.current) return;
               openEditModal(block);
             }}
             className="flex-1 min-w-0 text-left focus-visible:outline-2 focus-visible:outline-blue-600"
           >
-            <div className="flex items-center gap-1.5 text-[11px] leading-tight">
-              <span
-                className={`font-semibold whitespace-nowrap ${
-                  isPlan
-                    ? 'text-blue-700 dark:text-blue-300'
-                    : 'text-emerald-700 dark:text-emerald-300'
-                }`}
-              >
-                {isPlan ? '計畫' : '紀錄'}
-              </span>
-              <span className="text-slate-400 dark:text-zinc-500" aria-hidden="true">
-                ·
-              </span>
+            <div className="flex items-center gap-1.5 text-[11px] leading-snug">
               <span className="font-mono tabular-nums text-slate-600 dark:text-zinc-300 whitespace-nowrap">
                 {formatSlotRange(block.startSlot, block.endSlot)}
               </span>
@@ -941,8 +927,8 @@ export function TimeboxingView({
               )}
             </div>
             <div
-              className={`font-medium truncate text-slate-900 dark:text-zinc-50 ${
-                isCompact ? 'text-xs leading-tight mt-0.5' : 'text-sm mt-0.5'
+              className={`font-medium leading-snug text-slate-900 dark:text-zinc-50 mt-0.5 ${
+                isCompact ? 'text-xs truncate' : 'text-sm line-clamp-2'
               }`}
             >
               {block.title}
@@ -958,7 +944,7 @@ export function TimeboxingView({
                 onClick={() => handleCopyPlanToLog(block)}
                 title="複製至實際紀錄"
                 aria-label={`將「${block.title}」轉為實際紀錄`}
-                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 dark:text-emerald-300 dark:hover:bg-emerald-900/60 whitespace-nowrap"
+                className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium whitespace-nowrap ${KIND_STYLES.log.quickButton}`}
               >
                 <ArrowRight className="h-3 w-3" aria-hidden="true" />
                 <span>紀錄</span>
@@ -999,12 +985,10 @@ export function TimeboxingView({
           top: `${dragState.targetStartSlot * SLOT_HEIGHT + 2}px`,
           height: `${span * SLOT_HEIGHT - 4}px`,
         }}
-        className={`pointer-events-none absolute inset-x-1.5 z-30 flex items-center justify-between rounded-lg border-2 border-dashed px-3 py-1 text-xs font-medium shadow-sm ${
+        className={`pointer-events-none absolute inset-x-1.5 z-30 flex items-center justify-between rounded-lg border-2 border-dashed px-3 py-1 text-xs leading-snug font-medium shadow-sm ${
           dragState.hasOverlap
-            ? 'border-rose-500 bg-rose-100/90 text-rose-700'
-            : trackKind === 'plan'
-            ? 'border-blue-500 bg-blue-100/90 text-blue-800'
-            : 'border-emerald-500 bg-emerald-100/90 text-emerald-800'
+            ? 'border-rose-500 bg-rose-100 text-rose-700'
+            : KIND_STYLES[trackKind].ghost
         }`}
       >
         <span className="truncate">{dragState.block.title}</span>
@@ -1041,12 +1025,10 @@ export function TimeboxingView({
           top: `${pastePreview.startSlot * SLOT_HEIGHT + 2}px`,
           height: `${span * SLOT_HEIGHT - 4}px`,
         }}
-        className={`pointer-events-none absolute inset-x-1.5 z-30 flex items-center justify-between rounded-lg border-2 border-dashed px-3 py-1 text-xs font-medium shadow-sm ${
+        className={`pointer-events-none absolute inset-x-1.5 z-30 flex items-center justify-between rounded-lg border-2 border-dashed px-3 py-1 text-xs leading-snug font-medium shadow-sm ${
           pastePreview.hasOverlap
-            ? 'border-rose-500 bg-rose-100/90 text-rose-700'
-            : trackKind === 'plan'
-            ? 'border-blue-500 bg-blue-100/90 text-blue-800'
-            : 'border-emerald-500 bg-emerald-100/90 text-emerald-800'
+            ? 'border-rose-500 bg-rose-100 text-rose-700'
+            : KIND_STYLES[trackKind].ghost
         }`}
       >
         <span className="truncate">貼上：{copiedBlock.title}</span>
@@ -1117,7 +1099,7 @@ export function TimeboxingView({
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             今日計畫時數
           </div>
-          <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-blue-700 dark:text-blue-400">
+          <div className={`mt-0.5 text-xl font-semibold font-mono tabular-nums ${KIND_STYLES.plan.statText}`}>
             {dayStats.planHours.toFixed(1)} 小時
           </div>
         </div>
@@ -1125,7 +1107,7 @@ export function TimeboxingView({
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             今日實際紀錄
           </div>
-          <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+          <div className={`mt-0.5 text-xl font-semibold font-mono tabular-nums ${KIND_STYLES.log.statText}`}>
             {dayStats.logHours.toFixed(1)} 小時
           </div>
         </div>
@@ -1427,11 +1409,7 @@ export function TimeboxingView({
           {copiedBlock && (
             <div className="flex items-center justify-end border-b border-slate-200 bg-white px-5 py-2.5 dark:border-zinc-800 dark:bg-zinc-950">
               <div
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium max-w-[260px] ${
-                  copiedBlock.kind === 'plan'
-                    ? 'border-blue-300 bg-blue-50 text-blue-800'
-                    : 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                }`}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium max-w-[260px] ${KIND_STYLES[copiedBlock.kind].copiedBadge}`}
               >
                 <span className="truncate">
                   已複製：{copiedBlock.title}（
@@ -1460,10 +1438,10 @@ export function TimeboxingView({
             <div className="px-3 py-2 text-center border-r border-slate-200 dark:border-zinc-800">
               時間
             </div>
-            <div className="px-4 py-2 border-r border-slate-200 dark:border-zinc-800 text-blue-700 dark:text-blue-300">
+            <div className={`px-4 py-2 border-r border-slate-200 dark:border-zinc-800 ${KIND_STYLES.plan.columnHeader}`}>
               計畫中
             </div>
-            <div className="px-4 py-2 text-emerald-700 dark:text-emerald-300">
+            <div className={`px-4 py-2 ${KIND_STYLES.log.columnHeader}`}>
               已完成紀錄
             </div>
           </div>
@@ -1529,13 +1507,13 @@ export function TimeboxingView({
                       onClick={() => openCreateModal('plan', slot)}
                       aria-label={`新增 ${timeLabel} 計畫行程`}
                       style={{ height: `${SLOT_HEIGHT}px` }}
-                      className={`group w-full flex items-center justify-end px-3 text-left border-b transition-colors hover:bg-blue-50/40 dark:hover:bg-blue-950/25 ${
+                      className={`group w-full flex items-center justify-end px-3 text-left border-b transition-colors ${KIND_STYLES.plan.slotHoverBg} ${
                         isHour
                           ? 'border-slate-200 dark:border-zinc-800'
                           : 'border-slate-100 border-dashed dark:border-zinc-900'
                       }`}
                     >
-                      <span className="opacity-0 group-hover:opacity-100 text-[11px] font-medium text-blue-700 dark:text-blue-400 transition-opacity">
+                      <span className={`opacity-0 group-hover:opacity-100 text-[11px] font-medium ${KIND_STYLES.plan.slotHoverText} transition-opacity`}>
                         + 新增 {timeLabel} 計畫
                       </span>
                     </button>
@@ -1564,13 +1542,13 @@ export function TimeboxingView({
                       onClick={() => openCreateModal('log', slot)}
                       aria-label={`新增 ${timeLabel} 實際紀錄`}
                       style={{ height: `${SLOT_HEIGHT}px` }}
-                      className={`group w-full flex items-center justify-end px-3 text-left border-b transition-colors hover:bg-emerald-50/40 dark:hover:bg-emerald-950/25 ${
+                      className={`group w-full flex items-center justify-end px-3 text-left border-b transition-colors ${KIND_STYLES.log.slotHoverBg} ${
                         isHour
                           ? 'border-slate-200 dark:border-zinc-800'
                           : 'border-slate-100 border-dashed dark:border-zinc-900'
                       }`}
                     >
-                      <span className="opacity-0 group-hover:opacity-100 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 transition-opacity">
+                      <span className={`opacity-0 group-hover:opacity-100 text-[11px] font-medium ${KIND_STYLES.log.slotHoverText} transition-opacity`}>
                         + 補登 {timeLabel} 紀錄
                       </span>
                     </button>

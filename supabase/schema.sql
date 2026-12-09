@@ -137,6 +137,20 @@ CREATE TABLE IF NOT EXISTS public.stock_settings (
   PRIMARY KEY (user_id, symbol)
 );
 
+-- 1.11 當沖反思 (daytrade_reflections)
+CREATE TABLE IF NOT EXISTS public.daytrade_reflections (
+  user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
+  date DATE NOT NULL,
+  mood TEXT NOT NULL DEFAULT '平穩' CHECK (mood IN ('極佳', '平穩', '疲憊', '焦慮')),
+  discipline_score INTEGER NOT NULL DEFAULT 3 CHECK (discipline_score BETWEEN 1 AND 5),
+  why TEXT NOT NULL DEFAULT '',
+  symbol_notes JSONB NOT NULL DEFAULT '{}'::jsonb,
+  review TEXT NOT NULL DEFAULT '',
+  improvement TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, date)
+);
+
 -- ============================================================================
 -- 2. 安全補齊舊版資料庫缺少的欄位 (保留所有既有資料)
 -- ============================================================================
@@ -330,6 +344,17 @@ ALTER TABLE public.stock_settings ADD COLUMN IF NOT EXISTS symbol TEXT;
 ALTER TABLE public.stock_settings ADD COLUMN IF NOT EXISTS is_long_term BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE public.stock_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
+-- daytrade_reflections 補齊欄位
+ALTER TABLE public.daytrade_reflections ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
+ALTER TABLE public.daytrade_reflections ADD COLUMN IF NOT EXISTS date DATE;
+ALTER TABLE public.daytrade_reflections ADD COLUMN IF NOT EXISTS mood TEXT NOT NULL DEFAULT '平穩';
+ALTER TABLE public.daytrade_reflections ADD COLUMN IF NOT EXISTS discipline_score INTEGER NOT NULL DEFAULT 3;
+ALTER TABLE public.daytrade_reflections ADD COLUMN IF NOT EXISTS why TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.daytrade_reflections ADD COLUMN IF NOT EXISTS symbol_notes JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE public.daytrade_reflections ADD COLUMN IF NOT EXISTS review TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.daytrade_reflections ADD COLUMN IF NOT EXISTS improvement TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.daytrade_reflections ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
 -- ============================================================================
 -- 3. 建立常用查詢索引
 -- ============================================================================
@@ -340,6 +365,7 @@ CREATE INDEX IF NOT EXISTS idx_schedules_user_date ON public.schedules (user_id,
 CREATE INDEX IF NOT EXISTS idx_inbox_tasks_user ON public.inbox_tasks (user_id, completed);
 CREATE INDEX IF NOT EXISTS idx_stocks_user_date ON public.stocks (user_id, date DESC);
 CREATE INDEX IF NOT EXISTS idx_reflections_user_date ON public.reflections (user_id, date DESC);
+CREATE INDEX IF NOT EXISTS idx_daytrade_reflections_user_date ON public.daytrade_reflections (user_id, date DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_feeds_token ON public.calendar_feeds (token);
 CREATE INDEX IF NOT EXISTS idx_categories_user_kind_sort ON public.categories (user_id, kind, sort_order, created_at);
 
@@ -357,6 +383,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.stock_prices,
   public.stock_settings,
   public.reflections,
+  public.daytrade_reflections,
   public.calendar_feeds,
   public.categories
 TO authenticated;
@@ -370,6 +397,7 @@ GRANT ALL ON TABLE
   public.stock_prices,
   public.stock_settings,
   public.reflections,
+  public.daytrade_reflections,
   public.calendar_feeds,
   public.categories
 TO service_role;
@@ -385,6 +413,7 @@ ALTER TABLE public.stocks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stock_prices ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stock_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.reflections ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daytrade_reflections ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.calendar_feeds ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.categories ENABLE ROW LEVEL SECURITY;
 
@@ -478,6 +507,28 @@ CREATE POLICY "stock_settings_update_own" ON public.stock_settings
   WITH CHECK (auth.uid() = user_id);
 
 CREATE POLICY "stock_settings_delete_own" ON public.stock_settings
+  FOR DELETE TO authenticated
+  USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "daytrade_reflections_select_own" ON public.daytrade_reflections;
+DROP POLICY IF EXISTS "daytrade_reflections_insert_own" ON public.daytrade_reflections;
+DROP POLICY IF EXISTS "daytrade_reflections_update_own" ON public.daytrade_reflections;
+DROP POLICY IF EXISTS "daytrade_reflections_delete_own" ON public.daytrade_reflections;
+
+CREATE POLICY "daytrade_reflections_select_own" ON public.daytrade_reflections
+  FOR SELECT TO authenticated
+  USING (auth.uid() = user_id);
+
+CREATE POLICY "daytrade_reflections_insert_own" ON public.daytrade_reflections
+  FOR INSERT TO authenticated
+  WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "daytrade_reflections_update_own" ON public.daytrade_reflections
+  FOR UPDATE TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "daytrade_reflections_delete_own" ON public.daytrade_reflections
   FOR DELETE TO authenticated
   USING (auth.uid() = user_id);
 

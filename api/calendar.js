@@ -176,7 +176,7 @@ export function buildIcsFromSchedules(schedules, options = {}) {
     'METHOD:PUBLISH',
     `X-WR-CALNAME:${escapeIcsText(calendarName)}`,
     'X-WR-TIMEZONE:Asia/Taipei',
-    'X-APPLE-CALENDAR-COLOR:#2563EB',
+    `X-APPLE-CALENDAR-COLOR:${filter === 'log' ? '#F97316' : '#2563EB'}`,
     'REFRESH-INTERVAL;VALUE=DURATION:PT15M',
     'X-PUBLISHED-TTL:PT15M',
     'BEGIN:VTIMEZONE',
@@ -211,10 +211,8 @@ export function buildIcsFromSchedules(schedules, options = {}) {
       fallbackEndMinutes
     );
 
-    const prefix = kind === 'plan' ? '[計畫]' : '[紀錄]';
     const title = block.title || '未命名時間箱';
     const desc = [
-      `狀態：${kind === 'plan' ? '計畫中' : '已完成紀錄'}`,
       `分類：${block.category || '一般'}`,
       block.description ? `備註：${block.description}` : '',
     ]
@@ -227,7 +225,7 @@ export function buildIcsFromSchedules(schedules, options = {}) {
       `DTSTAMP:${dtstamp}`,
       `DTSTART;TZID=Asia/Taipei:${dtStart}`,
       `DTEND;TZID=Asia/Taipei:${dtEnd}`,
-      `SUMMARY:${escapeIcsText(`${prefix} ${title}`)}`,
+      `SUMMARY:${escapeIcsText(title)}`,
       `DESCRIPTION:${escapeIcsText(desc)}`,
       `CATEGORIES:${escapeIcsText(block.category || 'True North')}`,
       `STATUS:${kind === 'log' ? 'CONFIRMED' : 'TENTATIVE'}`,

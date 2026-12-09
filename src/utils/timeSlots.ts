@@ -2,6 +2,54 @@ import type { TimeBlock, TimeBlockKind } from '../types/lifeos';
 
 export const TOTAL_SLOTS = 48; // 00:00 to 23:30 (30-min increments)
 
+export const TIME_BLOCK_KIND_STYLES: Record<
+  TimeBlockKind,
+  {
+    card: string;
+    dragRing: string;
+    ghost: string;
+    copiedBadge: string;
+    quickButton: string;
+    statText: string;
+    columnHeader: string;
+    slotHoverBg: string;
+    slotHoverText: string;
+    modalToggleActive: string;
+    modalActionButton: string;
+  }
+> = {
+  plan: {
+    card: 'border-blue-300 bg-blue-50 text-slate-900 hover:border-blue-500 dark:border-blue-800/80 dark:bg-blue-950 dark:text-zinc-100',
+    dragRing: 'ring-blue-500',
+    ghost: 'border-blue-500 bg-blue-100 text-blue-800',
+    copiedBadge: 'border-blue-300 bg-blue-50 text-blue-800',
+    quickButton:
+      'text-blue-700 hover:bg-blue-100 dark:text-blue-300 dark:hover:bg-blue-900/60',
+    statText: 'text-blue-700 dark:text-blue-400',
+    columnHeader: 'text-blue-700 dark:text-blue-300',
+    slotHoverBg: 'hover:bg-blue-50/40 dark:hover:bg-blue-950/25',
+    slotHoverText: 'text-blue-700 dark:text-blue-400',
+    modalToggleActive: 'bg-blue-600 text-white',
+    modalActionButton:
+      'text-blue-700 hover:bg-blue-50 dark:text-blue-300 dark:hover:bg-blue-950/40',
+  },
+  log: {
+    card: 'border-orange-300 bg-orange-50 text-slate-900 hover:border-orange-500 dark:border-orange-800/80 dark:bg-orange-950 dark:text-zinc-100',
+    dragRing: 'ring-orange-500',
+    ghost: 'border-orange-500 bg-orange-100 text-orange-800',
+    copiedBadge: 'border-orange-500 bg-orange-100 text-orange-800',
+    quickButton:
+      'text-orange-700 hover:bg-orange-100 dark:text-orange-300 dark:hover:bg-orange-900/60',
+    statText: 'text-orange-700 dark:text-orange-300',
+    columnHeader: 'text-orange-700 dark:text-orange-300',
+    slotHoverBg: 'hover:bg-orange-50/40 dark:hover:bg-orange-950/25',
+    slotHoverText: 'text-orange-700 dark:text-orange-300',
+    modalToggleActive: 'bg-orange-600 text-white',
+    modalActionButton:
+      'text-orange-700 hover:bg-orange-50 dark:text-orange-300 dark:hover:bg-orange-950/40',
+  },
+};
+
 /**
  * Converts a slot index (0..48) to HH:mm string (00:00 .. 24:00).
  */
@@ -110,7 +158,7 @@ export function computeDraggedSlotRange(
   slotHeight: number,
   durationSlots: number
 ): { startSlot: number; endSlot: number } {
-  const safeHeight = slotHeight > 0 ? slotHeight : 40;
+  const safeHeight = slotHeight > 0 ? slotHeight : 56;
   const span = Math.max(1, Math.min(TOTAL_SLOTS, Math.round(durationSlots)));
   const maxStart = TOTAL_SLOTS - span;
   const rawStart = Math.round(offsetY / safeHeight);

@@ -26,6 +26,7 @@ import type {
   CategoryKind,
   CopiedTimeBlock,
   DailyReflection,
+  DayTradeReflection,
   FinanceCategory,
   InboxTask,
   LifeOSData,
@@ -1073,6 +1074,42 @@ export default function App() {
     });
   };
 
+  // --- Day Trade Reflection Handlers ---
+  const handleSaveDayTradeReflection = (reflection: DayTradeReflection) => {
+    setData((prev) => ({
+      ...prev,
+      dayTradeReflections: {
+        ...(prev.dayTradeReflections ?? {}),
+        [reflection.date]: reflection,
+      },
+    }));
+
+    runCloudWrite(async () => {
+      await storageService.upsertDayTradeReflection(
+        reflection,
+        sessionUser?.id ?? null
+      );
+    });
+  };
+
+  const handleDeleteDayTradeReflection = (date: string) => {
+    setData((prev) => {
+      const nextMap = { ...(prev.dayTradeReflections ?? {}) };
+      delete nextMap[date];
+      return {
+        ...prev,
+        dayTradeReflections: nextMap,
+      };
+    });
+
+    runCloudWrite(async () => {
+      await storageService.deleteDayTradeReflection(
+        date,
+        sessionUser?.id ?? null
+      );
+    });
+  };
+
   // Auth Gate when Supabase is configured and user is not logged in
   if (isCloudEnabled && !authChecked) {
     return (
@@ -1197,6 +1234,7 @@ export default function App() {
                 trades={data.stockTrades}
                 stockPrices={data.stockPrices}
                 stockSettings={data.stockSettings ?? []}
+                dayTradeReflections={data.dayTradeReflections ?? {}}
                 accounts={data.accounts}
                 transactions={data.transactions}
                 onAddTrade={handleAddStockTrade}
@@ -1204,6 +1242,8 @@ export default function App() {
                 onDeleteTrade={handleDeleteStockTrade}
                 onUpdatePrice={handleUpdateStockPrice}
                 onToggleLongTerm={handleToggleStockLongTerm}
+                onSaveDayTradeReflection={handleSaveDayTradeReflection}
+                onDeleteDayTradeReflection={handleDeleteDayTradeReflection}
               />
             )}
 

@@ -114,13 +114,26 @@ export interface StockHolding {
   isLongTerm: boolean;
 }
 
+export type ReflectionMood = '極佳' | '平穩' | '疲憊' | '焦慮';
+
 export interface DailyReflection {
   date: string; // YYYY-MM-DD (primary key)
-  mood: '極佳' | '平穩' | '疲憊' | '焦慮';
+  mood: ReflectionMood;
   focusScore: number; // 1..5
   highlights: string;
   timeReview: string;
   tomorrowMit: string;
+  updatedAt: string;
+}
+
+export interface DayTradeReflection {
+  date: string; // YYYY-MM-DD (primary key)
+  mood: ReflectionMood;
+  disciplineScore: number; // 1..5
+  why: string;
+  symbolNotes: Record<string, string>;
+  review: string;
+  improvement: string;
   updatedAt: string;
 }
 
@@ -135,4 +148,5 @@ export interface LifeOSData {
   stockPrices: Record<string, number>;
   stockSettings?: StockSetting[];
   reflections: Record<string, DailyReflection>;
+  dayTradeReflections?: Record<string, DayTradeReflection>;
 }
