@@ -44,15 +44,46 @@ export const PROTECTED_FALLBACK_EXPENSE = '其他';
 export const PROTECTED_FALLBACK_INCOME = '其他收入';
 
 export const EXPENSE_CHART_COLORS = [
-  '#2563EB', // Blue
-  '#059669', // Emerald
-  '#D97706', // Amber
-  '#DC2626', // Crimson
-  '#7C3AED', // Violet
-  '#0891B2', // Cyan
-  '#EA580C', // Orange
-  '#475569', // Slate
+  '#2563EB', // Royal Blue
+  '#E11D48', // Crimson Rose
+  '#10B981', // Emerald Green
+  '#F59E0B', // Golden Amber
+  '#7C3AED', // Deep Violet
+  '#06B6D4', // Bright Cyan
+  '#EA580C', // Vivid Orange
+  '#65A30D', // Lime Olive
+  '#DB2777', // Magenta Pink
+  '#0F766E', // Deep Teal
+  '#854D0E', // Warm Brown
+  '#4F46E5', // Indigo
+  '#DC2626', // Pure Red
+  '#0284C7', // Sky Blue
+  '#A21CAF', // Fuchsia Purple
+  '#334155', // Charcoal Slate
 ];
+
+const DEFAULT_CATEGORY_COLOR_MAP: Record<string, string> = {
+  // Default expense categories (distinct hues)
+  吃: EXPENSE_CHART_COLORS[1],
+  喝: EXPENSE_CHART_COLORS[5],
+  交通: EXPENSE_CHART_COLORS[0],
+  購物: EXPENSE_CHART_COLORS[3],
+  居住: EXPENSE_CHART_COLORS[4],
+  娛樂: EXPENSE_CHART_COLORS[2],
+  投資手續費: EXPENSE_CHART_COLORS[6],
+  軟體訂閱: EXPENSE_CHART_COLORS[11],
+  醫療健康: EXPENSE_CHART_COLORS[7],
+  其他: EXPENSE_CHART_COLORS[15],
+  // Default income categories (distinct hues)
+  薪資收入: EXPENSE_CHART_COLORS[0],
+  獎金紅利: EXPENSE_CHART_COLORS[3],
+  股息配息: EXPENSE_CHART_COLORS[2],
+  接案收入: EXPENSE_CHART_COLORS[4],
+  退款回饋: EXPENSE_CHART_COLORS[6],
+  其他收入: EXPENSE_CHART_COLORS[5],
+  // Investment transaction category
+  投資交易: EXPENSE_CHART_COLORS[8],
+};
 
 export interface ExpenseCategorySlice {
   category: string;
@@ -62,8 +93,13 @@ export interface ExpenseCategorySlice {
   color: string;
 }
 
+export type CategoryChartSlice = ExpenseCategorySlice;
+
 export function getCategoryChartColor(categoryName: string): string {
   const normalized = (categoryName || '').trim() || PROTECTED_FALLBACK_EXPENSE;
+  const preset = DEFAULT_CATEGORY_COLOR_MAP[normalized];
+  if (preset) return preset;
+
   let hash = 2166136261;
   for (let i = 0; i < normalized.length; i += 1) {
     hash ^= normalized.charCodeAt(i);
@@ -142,7 +178,7 @@ export function validateCategoryName(
   rawName: string,
   existingCategories: FinanceCategory[],
   excludeId?: string
-): { valid: true; name: string } | { valid: false; message: string } {
+): { valid: boolean; name?: string; message?: string } {
   const trimmed = rawName.trim();
   if (!trimmed) {
     return { valid: false, message: '分類名稱不可為空白' };
@@ -176,9 +212,10 @@ export function addCategoryLocal(
   createdAt = new Date().toISOString()
 ): { categories: FinanceCategory[]; created: FinanceCategory } {
   const check = validateCategoryName(kind, rawName, categories);
-  if (!check.valid) {
-    throw new Error(check.message);
+  if (check.valid === false) {
+    throw new Error(check.message ?? '分類名稱格式不正確');
   }
+  const validName = check.name ?? rawName.trim();
   const sameKind = getSortedCategoriesByKind(categories, kind);
   const nextSortOrder =
     sameKind.length > 0
@@ -187,7 +224,7 @@ export function addCategoryLocal(
   const created: FinanceCategory = {
     id,
     kind,
-    name: check.name,
+    name: validName,
     sortOrder: nextSortOrder,
     createdAt,
   };
@@ -222,12 +259,12 @@ export function renameCategoryWithTransactionsLocal(
     categories,
     target.id
   );
-  if (!check.valid) {
-    throw new Error(check.message);
+  if (check.valid === false) {
+    throw new Error(check.message ?? '分類名稱格式不正確');
   }
 
   const oldName = target.name;
-  const newName = check.name;
+  const newName = check.name ?? nextRawName.trim();
   if (oldName === newName) {
     return {
       categories,
@@ -569,6 +606,85 @@ export function computeFinanceSummary(
 }
 
 /**
+ * Assigns distinct colors to a list of category names deterministically (independent of amounts/ranking).
+ */
+function buildDistinctCategoryColorMap(categories: string[]): Map<string, string> {
+  const map = new Map<string, string>();
+  const usedColors = new Set<string>();
+  const sortedNames = categories.slice().sort((a, b) => a.localeCompare(b, 'zh-Hant'));
+
+  for (const name of sortedNames) {
+    const preferred = getCategoryChartColor(name);
+    if (!usedColors.has(preferred)) {
+      map.set(name, preferred);
+      usedColors.add(preferred);
+      continue;
+    }
+
+    const baseIdx = EXPENSE_CHART_COLORS.indexOf(preferred);
+    let assigned = preferred;
+    for (let step = 1; step < EXPENSE_CHART_COLORS.length; step += 1) {
+      const candidate =
+        EXPENSE_CHART_COLORS[(Math.max(0, baseIdx) + step) % EXPENSE_CHART_COLORS.length];
+      if (!usedColors.has(candidate)) {
+        assigned = candidate;
+        break;
+      }
+    }
+    map.set(name, assigned);
+    usedColors.add(assigned);
+  }
+
+  return map;
+}
+
+/**
+ * Aggregates expense-only or income-only transactions for the selected YYYY-MM month by category.
+ * Automatically excludes 'transfer', '初始餘額', and '餘額校正' transactions.
+ */
+export function computeCategoryBreakdown(
+  transactions: Transaction[],
+  monthPrefix: string,
+  kind: CategoryKind
+): {
+  slices: CategoryChartSlice[];
+  totalAmount: number;
+} {
+  const categoryTotals = new Map<string, { amount: number; count: number }>();
+  const fallbackCategory = getFallbackCategoryName(kind);
+  let totalAmount = 0;
+
+  for (const tx of transactions) {
+    if (tx.type !== kind) continue;
+    if (!tx.date.startsWith(monthPrefix)) continue;
+    if (isBalanceSystemCategory(tx.category)) continue;
+    if (!Number.isFinite(tx.amount) || tx.amount <= 0) continue;
+
+    const category = (tx.category || '').trim() || fallbackCategory;
+    const existing = categoryTotals.get(category) ?? { amount: 0, count: 0 };
+    existing.amount += tx.amount;
+    existing.count += 1;
+    categoryTotals.set(category, existing);
+    totalAmount += tx.amount;
+  }
+
+  const colorMap = buildDistinctCategoryColorMap(Array.from(categoryTotals.keys()));
+  const sorted = Array.from(categoryTotals.entries()).sort(
+    (a, b) => b[1].amount - a[1].amount
+  );
+
+  const slices: CategoryChartSlice[] = sorted.map(([category, info]) => ({
+    category,
+    amount: info.amount,
+    count: info.count,
+    percentage: totalAmount > 0 ? (info.amount / totalAmount) * 100 : 0,
+    color: colorMap.get(category) ?? getCategoryChartColor(category),
+  }));
+
+  return { slices, totalAmount };
+}
+
+/**
  * Aggregates expense-only transactions for the selected YYYY-MM month by category.
  * Automatically excludes 'income', 'transfer', '初始餘額', and '餘額校正' transactions.
  */
@@ -579,36 +695,31 @@ export function computeExpenseBreakdown(
   slices: ExpenseCategorySlice[];
   totalExpense: number;
 } {
-  const categoryTotals = new Map<string, { amount: number; count: number }>();
-  let totalExpense = 0;
-
-  for (const tx of transactions) {
-    if (tx.type !== 'expense') continue;
-    if (!tx.date.startsWith(monthPrefix)) continue;
-    if (isBalanceSystemCategory(tx.category)) continue;
-    if (!Number.isFinite(tx.amount) || tx.amount <= 0) continue;
-
-    const category = (tx.category || '').trim() || '其他';
-    const existing = categoryTotals.get(category) ?? { amount: 0, count: 0 };
-    existing.amount += tx.amount;
-    existing.count += 1;
-    categoryTotals.set(category, existing);
-    totalExpense += tx.amount;
-  }
-
-  const sorted = Array.from(categoryTotals.entries()).sort(
-    (a, b) => b[1].amount - a[1].amount
+  const { slices, totalAmount } = computeCategoryBreakdown(
+    transactions,
+    monthPrefix,
+    'expense'
   );
+  return { slices, totalExpense: totalAmount };
+}
 
-  const slices: ExpenseCategorySlice[] = sorted.map(([category, info]) => ({
-    category,
-    amount: info.amount,
-    count: info.count,
-    percentage: totalExpense > 0 ? (info.amount / totalExpense) * 100 : 0,
-    color: getCategoryChartColor(category),
-  }));
-
-  return { slices, totalExpense };
+/**
+ * Aggregates income-only transactions for the selected YYYY-MM month by category.
+ * Automatically excludes 'expense', 'transfer', '初始餘額', and '餘額校正' transactions.
+ */
+export function computeIncomeBreakdown(
+  transactions: Transaction[],
+  monthPrefix: string
+): {
+  slices: CategoryChartSlice[];
+  totalIncome: number;
+} {
+  const { slices, totalAmount } = computeCategoryBreakdown(
+    transactions,
+    monthPrefix,
+    'income'
+  );
+  return { slices, totalIncome: totalAmount };
 }
 
 /**

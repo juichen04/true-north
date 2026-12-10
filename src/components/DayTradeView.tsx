@@ -30,7 +30,11 @@ import {
   round2,
 } from '../utils/dayTradeMath';
 import { getDefaultDayTradeReflectionDate } from '../utils/dayTradeReflection';
-import { formatCurrency, formatMonthLabel } from '../utils/financeMath';
+import {
+  EXPENSE_CHART_COLORS,
+  formatCurrency,
+  formatMonthLabel,
+} from '../utils/financeMath';
 import { DayTradeReflectionSection } from './DayTradeReflectionSection';
 import { MonthPickerField } from './ui/MonthPickerField';
 
@@ -49,28 +53,6 @@ type PendingReflectionNav =
   | { kind: 'date'; date: string; scroll?: boolean };
 
 type DonutTab = 'profit' | 'loss';
-
-const PROFIT_RED_PALETTE = [
-  '#be123c',
-  '#e11d48',
-  '#f43f5e',
-  '#dc2626',
-  '#ef4444',
-  '#fb7185',
-  '#f87171',
-  '#fda4af',
-];
-
-const LOSS_GREEN_PALETTE = [
-  '#047857',
-  '#059669',
-  '#10b981',
-  '#16a34a',
-  '#22c55e',
-  '#34d399',
-  '#4ade80',
-  '#6ee7b7',
-];
 
 function getPnLTextColorClass(value: number): string {
   const rounded = Math.round(value);
@@ -236,7 +218,7 @@ export function DayTradeView({
       amount: s.totalPnL,
       percentage: total > 0 ? (s.totalPnL / total) * 100 : 0,
       dayCount: s.dayCount,
-      color: PROFIT_RED_PALETTE[idx % PROFIT_RED_PALETTE.length],
+      color: EXPENSE_CHART_COLORS[idx % EXPENSE_CHART_COLORS.length],
     }));
   }, [monthResult.bySymbol]);
 
@@ -255,7 +237,7 @@ export function DayTradeView({
         amount: absVal,
         percentage: total > 0 ? (absVal / total) * 100 : 0,
         dayCount: s.dayCount,
-        color: LOSS_GREEN_PALETTE[idx % LOSS_GREEN_PALETTE.length],
+        color: EXPENSE_CHART_COLORS[idx % EXPENSE_CHART_COLORS.length],
       };
     });
   }, [monthResult.bySymbol]);

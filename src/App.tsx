@@ -593,15 +593,10 @@ export default function App() {
         createdAt: oldTx?.createdAt || new Date().toISOString(),
       };
       setData((prev) => {
-        const shouldTouchBalance =
-          !isDeletedAccountTx && !isDeletedAccountTransaction(updatedLocal);
-        const afterUndo =
-          shouldTouchBalance && oldTx
-            ? applyTransactionToAccounts(prev.accounts, oldTx, -1)
-            : prev.accounts;
-        const afterApply = shouldTouchBalance
-          ? applyTransactionToAccounts(afterUndo, updatedLocal, 1)
-          : afterUndo;
+        const afterUndo = oldTx
+          ? applyTransactionToAccounts(prev.accounts, oldTx, -1)
+          : prev.accounts;
+        const afterApply = applyTransactionToAccounts(afterUndo, updatedLocal, 1);
         return {
           ...prev,
           accounts: afterApply,
@@ -613,12 +608,10 @@ export default function App() {
 
     runCloudWrite(async () => {
       const updated = await storageService.updateTransaction(id, enrichedTx, userId);
-      const freshAccounts = isDeletedAccountTx
-        ? data.accounts
-        : await storageService.fetchAccounts(userId);
+      const freshAccounts = await storageService.fetchAccounts(userId);
       setData((prev) => ({
         ...prev,
-        accounts: isDeletedAccountTx ? prev.accounts : freshAccounts,
+        accounts: freshAccounts,
         transactions: prev.transactions.map((t) => (t.id === id ? updated : t)),
       }));
     });
@@ -683,9 +676,10 @@ export default function App() {
   ): Promise<FinanceCategory> => {
     const currentCategories = ensureDefaultCategories(data.categories);
     const check = validateCategoryName(kind, rawName, currentCategories);
-    if (!check.valid) {
-      throw new Error(check.message);
+    if (check.valid === false) {
+      throw new Error(check.message ?? '分類名稱格式不正確');
     }
+    const validName = check.name ?? rawName.trim();
 
     const sameKind = getSortedCategoriesByKind(currentCategories, kind);
     const nextSortOrder =
@@ -700,7 +694,7 @@ export default function App() {
     try {
       const saved = await storageService.createCategory(
         kind,
-        check.name,
+        validName,
         nextSortOrder,
         sessionUser?.id ?? null
       );

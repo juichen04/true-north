@@ -27,6 +27,7 @@ import {
   clampFinanceMonth,
   computeExpenseBreakdown,
   computeFinanceSummary,
+  computeIncomeBreakdown,
   createBalanceAdjustmentPayload,
   ensureDefaultCategories,
   formatCurrency,
@@ -209,6 +210,11 @@ export function FinanceView({
 
   const expenseBreakdown = useMemo(
     () => computeExpenseBreakdown(transactions, monthFilter),
+    [transactions, monthFilter]
+  );
+
+  const incomeBreakdown = useMemo(
+    () => computeIncomeBreakdown(transactions, monthFilter),
     [transactions, monthFilter]
   );
 
@@ -753,16 +759,36 @@ export function FinanceView({
       <div className="flex-1 overflow-y-auto p-6 space-y-6 pb-24 lg:pb-8">
         {/* Expense Breakdown Donut Chart */}
         <ExpenseDonutCard
+          kind="expense"
           monthFilter={monthFilter}
           slices={expenseBreakdown.slices}
-          totalExpense={expenseBreakdown.totalExpense}
+          totalAmount={expenseBreakdown.totalExpense}
           transactions={transactions}
           accountNameMap={accountNameMap}
-          expenseCategories={expenseCategories}
-          selectedCategory={categoryFilter}
+          categories={expenseCategories}
+          selectedCategory={typeFilter === 'income' ? null : categoryFilter}
           onSelectCategory={(cat) => {
             setCategoryFilter(cat);
             setTypeFilter(cat ? 'expense' : 'all');
+          }}
+          onBatchUpdateCategory={onBatchUpdateCategory}
+          onBatchDeleteTransactions={onBatchDeleteTransactions}
+          onDeleteTransaction={onDeleteTransaction}
+        />
+
+        {/* Income Breakdown Donut Chart */}
+        <ExpenseDonutCard
+          kind="income"
+          monthFilter={monthFilter}
+          slices={incomeBreakdown.slices}
+          totalAmount={incomeBreakdown.totalIncome}
+          transactions={transactions}
+          accountNameMap={accountNameMap}
+          categories={incomeCategories}
+          selectedCategory={typeFilter === 'expense' ? null : categoryFilter}
+          onSelectCategory={(cat) => {
+            setCategoryFilter(cat);
+            setTypeFilter(cat ? 'income' : 'all');
           }}
           onBatchUpdateCategory={onBatchUpdateCategory}
           onBatchDeleteTransactions={onBatchDeleteTransactions}

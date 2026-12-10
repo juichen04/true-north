@@ -29,9 +29,12 @@ import {
   applyTransactionToAccounts,
   BALANCE_ADJUSTMENT_CATEGORY,
   computeFinanceSummary,
+  computeIncomeBreakdown,
   computeStockPortfolio,
   createBalanceAdjustmentPayload,
   createDefaultCategories,
+  DEFAULT_EXPENSE_CATEGORY_NAMES,
+  DEFAULT_INCOME_CATEGORY_NAMES,
   createInitialBalancePayload,
   createLinkedStockTransactionPayload,
   deleteAccountWithModeLocal,
@@ -1882,6 +1885,63 @@ test('deleteAccountWithModeLocal keep preserves transactions with accountName sn
   assert.equal(parsedT2.toAccountName, '國泰活存');
 });
 
+test('editing transfer amount after deleting counterparty account (keep mode) updates surviving account balance accurately', () => {
+  // 1. 初始帳戶與轉帳：從 台新儲蓄 ($20,000) 轉帳 $3,000（手續費 $15）到 國泰活存 ($10,000)
+  const initialAccounts: Account[] = [
+    { id: 'savings', name: '台新儲蓄', type: '銀行活存', balance: 20000, currency: 'TWD' },
+    { id: 'bank', name: '國泰活存', type: '銀行活存', balance: 10000, currency: 'TWD' },
+  ];
+  const initialTransfer: Transaction = {
+    id: 'tx-transfer-1',
+    date: '2026-12-09',
+    type: 'transfer',
+    amount: 3000,
+    fee: 15,
+    accountId: 'savings',
+    accountName: '台新儲蓄',
+    toAccountId: 'bank',
+    toAccountName: '國泰活存',
+    category: '帳戶互轉',
+    createdAt: '2026-12-09T01:00:00Z',
+  };
+
+  const afterTransferAccounts = applyTransactionToAccounts(initialAccounts, initialTransfer, 1);
+  assert.equal(afterTransferAccounts.find((a) => a.id === 'savings')!.balance, 16985);
+  assert.equal(afterTransferAccounts.find((a) => a.id === 'bank')!.balance, 13000);
+
+  // 2. 刪除對方帳戶「國泰活存」（保留紀錄）：toAccountId 變為 null，來源帳戶餘額不變 ($16,985)
+  const kept = deleteAccountWithModeLocal(afterTransferAccounts, [initialTransfer], 'bank', 'keep');
+  assert.equal(kept.accounts.length, 1);
+  assert.equal(kept.accounts[0].balance, 16985);
+  const keptTx = kept.transactions[0];
+  assert.equal(keptTx.accountId, 'savings');
+  assert.equal(keptTx.toAccountId, null);
+  assert.equal(keptTx.toAccountName, '國泰活存');
+
+  // 3. 修改轉帳金額由 $3,000 改為 $5,000（手續費仍為 $15）：
+  //    撤銷舊交易（加回 $3,015）並套用新交易（扣除 $5,015），僅更新尚存的來源帳戶 => $20,000 - $5,015 = $14,985
+  const editedTx: Transaction = {
+    ...keptTx,
+    amount: 5000,
+  };
+  const afterUndo = applyTransactionToAccounts(kept.accounts, keptTx, -1);
+  const afterEdit = applyTransactionToAccounts(afterUndo, editedTx, 1);
+  assert.equal(afterEdit.find((a) => a.id === 'savings')!.balance, 14985);
+
+  // 4. 反向情境：若刪除來源帳戶（accountId 變為 null）、保留入帳帳戶「國泰活存」，修改金額 $3,000 -> $4,500
+  const keptSource = deleteAccountWithModeLocal(afterTransferAccounts, [initialTransfer], 'savings', 'keep');
+  const keptInTx = keptSource.transactions[0];
+  assert.equal(keptInTx.accountId, null);
+  assert.equal(keptInTx.toAccountId, 'bank');
+  const editedInTx: Transaction = { ...keptInTx, amount: 4500 };
+  const afterInEdit = applyTransactionToAccounts(
+    applyTransactionToAccounts(keptSource.accounts, keptInTx, -1),
+    editedInTx,
+    1
+  );
+  assert.equal(afterInEdit.find((a) => a.id === 'bank')!.balance, 14500);
+});
+
 test('computePasteRange handles normal paste, end-of-day clamping, overlap rejection, no-hover fallback, cross-track, and cross-date', () => {
   const blocks: TimeBlock[] = [
     {
@@ -3498,3 +3558,34 @@ test('buildImportPreviewRows falls back to built-in keywords without history and
   assert.equal(disabledHist[1].category, '生活用品');
   assert.equal(disabledHist[3].category, '送禮');
 });
+
+test('computeIncomeBreakdown aggregates income categories, excludes system/expense/transfer, and keeps pie colors highly distinct', () => {
+  const txs: Transaction[] = [
+    { id: 'i1', date: '2026-12-05', type: 'income', amount: 65000, accountId: 'a1', category: '薪資收入', createdAt: '' },
+    { id: 'i2', date: '2026-12-10', type: 'income', amount: 15000, accountId: 'a1', category: '股息配息', createdAt: '' },
+    { id: 'i3', date: '2026-12-12', type: 'income', amount: 20000, accountId: 'a1', category: '獎金紅利', createdAt: '' },
+    { id: 'i4', date: '2026-12-15', type: 'income', amount: 5000, accountId: 'a1', category: '', createdAt: '' }, // fallback 其他收入
+    { id: 'i-init', date: '2026-12-01', type: 'income', amount: 100000, accountId: 'a1', category: INITIAL_BALANCE_CATEGORY, createdAt: '' },
+    { id: 'i-adj', date: '2026-12-02', type: 'income', amount: 500, accountId: 'a1', category: BALANCE_ADJUSTMENT_CATEGORY, createdAt: '' },
+    { id: 'e1', date: '2026-12-03', type: 'expense', amount: 1200, accountId: 'a1', category: '吃', createdAt: '' },
+    { id: 't1', date: '2026-12-04', type: 'transfer', amount: 3000, accountId: 'a1', toAccountId: 'a2', category: '帳戶互轉', createdAt: '' },
+    { id: 'prev', date: '2026-11-28', type: 'income', amount: 90000, accountId: 'a1', category: '薪資收入', createdAt: '' },
+  ];
+
+  const incomeBd = computeIncomeBreakdown(txs, '2026-12');
+  assert.equal(incomeBd.totalIncome, 105000);
+  assert.deepEqual(
+    incomeBd.slices.map((s) => s.category),
+    ['薪資收入', '獎金紅利', '股息配息', '其他收入']
+  );
+  assert.equal(incomeBd.slices[0].percentage, (65000 / 105000) * 100);
+  assert.equal(new Set(incomeBd.slices.map((s) => s.color)).size, 4);
+
+  // All 10 default expense categories and all 6 default income categories each have unique colors
+  const expenseColors = DEFAULT_EXPENSE_CATEGORY_NAMES.map((c) => getCategoryChartColor(c));
+  assert.equal(new Set(expenseColors).size, DEFAULT_EXPENSE_CATEGORY_NAMES.length);
+
+  const incomeColors = DEFAULT_INCOME_CATEGORY_NAMES.map((c) => getCategoryChartColor(c));
+  assert.equal(new Set(incomeColors).size, DEFAULT_INCOME_CATEGORY_NAMES.length);
+});
+

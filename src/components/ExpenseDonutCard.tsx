@@ -8,21 +8,25 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
-import type { Transaction } from '../types/lifeos';
+import type { CategoryKind, Transaction } from '../types/lifeos';
 import {
   formatCurrency,
   formatMonthLabel,
+  getFallbackCategoryName,
   isBalanceSystemCategory,
   type ExpenseCategorySlice,
 } from '../utils/financeMath';
 
 interface ExpenseDonutCardProps {
+  kind?: CategoryKind;
   monthFilter: string;
   slices: ExpenseCategorySlice[];
-  totalExpense: number;
+  totalExpense?: number;
+  totalAmount?: number;
   transactions: Transaction[];
   accountNameMap: Map<string, string>;
-  expenseCategories: string[];
+  expenseCategories?: string[];
+  categories?: string[];
   selectedCategory?: string | null;
   onSelectCategory?: (category: string | null) => void;
   onBatchUpdateCategory?: (ids: string[], newCategory: string) => void;
@@ -31,12 +35,15 @@ interface ExpenseDonutCardProps {
 }
 
 export function ExpenseDonutCard({
+  kind = 'expense',
   monthFilter,
   slices,
   totalExpense,
+  totalAmount,
   transactions,
   accountNameMap,
   expenseCategories,
+  categories,
   selectedCategory,
   onSelectCategory,
   onBatchUpdateCategory,
@@ -49,6 +56,16 @@ export function ExpenseDonutCard({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [targetCategory, setTargetCategory] = useState<string>('');
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+
+  const isIncome = kind === 'income';
+  const kindLabel = isIncome ? '收入' : '支出';
+  const otherKindLabel = isIncome ? '支出' : '收入';
+  const fallbackCategory = getFallbackCategoryName(kind);
+  const resolvedTotal = totalAmount ?? totalExpense ?? 0;
+  const resolvedCategories = useMemo(
+    () => categories ?? expenseCategories ?? [],
+    [categories, expenseCategories]
+  );
 
   const activeSlice =
     slices.find((s) => s.category === (hoveredCategory || selectedCategory)) ??
@@ -63,17 +80,17 @@ export function ExpenseDonutCard({
     if (!detailCategory) return [];
     return transactions
       .filter((tx) => {
-        if (tx.type !== 'expense') return false;
+        if (tx.type !== kind) return false;
         if (!tx.date.startsWith(monthFilter)) return false;
         if (isBalanceSystemCategory(tx.category)) return false;
-        const cat = (tx.category || '').trim() || '其他';
+        const cat = (tx.category || '').trim() || fallbackCategory;
         return cat === detailCategory;
       })
       .sort((a, b) => {
         if (a.date !== b.date) return b.date.localeCompare(a.date);
         return b.createdAt.localeCompare(a.createdAt);
       });
-  }, [transactions, monthFilter, detailCategory]);
+  }, [transactions, kind, monthFilter, fallbackCategory, detailCategory]);
 
   const detailTotal = useMemo(
     () => detailTransactions.reduce((sum, tx) => sum + tx.amount, 0),
@@ -82,11 +99,11 @@ export function ExpenseDonutCard({
 
   const transferOptions = useMemo(() => {
     const merged = new Set([
-      ...expenseCategories,
+      ...resolvedCategories,
       ...slices.map((s) => s.category),
     ]);
     return Array.from(merged).filter((cat) => cat !== detailCategory);
-  }, [expenseCategories, slices, detailCategory]);
+  }, [resolvedCategories, slices, detailCategory]);
 
   useEffect(() => {
     setIsEditMode(false);
@@ -155,16 +172,16 @@ export function ExpenseDonutCard({
 
   return (
     <section
-      aria-label="當月支出分類分析"
+      aria-label={`當月${kindLabel}分類分析`}
       className="rounded-xl border border-slate-200 bg-white p-5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-200">
         <div>
           <h2 className="text-base font-semibold text-slate-900">
-            當月支出分類分析
+            當月{kindLabel}分類分析
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            {formatMonthLabel(monthFilter)} · 僅統計支出項目（已排除帳戶互轉、收入與餘額調整）· 點擊分類可檢視明細與備註
+            {formatMonthLabel(monthFilter)} · 僅統計{kindLabel}項目（已排除帳戶互轉、{otherKindLabel}與餘額調整）· 點擊分類可檢視明細與備註
           </p>
         </div>
 
@@ -188,10 +205,10 @@ export function ExpenseDonutCard({
             aria-hidden="true"
           />
           <p className="text-sm font-medium text-slate-600">
-            {formatMonthLabel(monthFilter)} 尚無支出紀錄
+            {formatMonthLabel(monthFilter)} 尚無{kindLabel}紀錄
           </p>
           <p className="text-xs text-slate-400 mt-1">
-            新增或匯入該月份的支出交易後，系統將自動繪製分類圓餅圖
+            新增或匯入該月份的{kindLabel}交易後，系統將自動繪製分類圓餅圖
           </p>
         </div>
       ) : (
@@ -208,7 +225,7 @@ export function ExpenseDonutCard({
                   cy="50%"
                   innerRadius="58%"
                   outerRadius="86%"
-                  paddingAngle={2}
+                  paddingAngle={slices.length > 1 ? 2 : 0}
                   stroke="#ffffff"
                   strokeWidth={2}
                   onMouseEnter={(_, idx) => {
@@ -263,10 +280,10 @@ export function ExpenseDonutCard({
             {/* Center Metric Overlay */}
             <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-6">
               <span className="text-xs text-slate-400 truncate max-w-[120px]">
-                {activeSlice ? activeSlice.category : '當月總支出'}
+                {activeSlice ? activeSlice.category : `當月總${kindLabel}`}
               </span>
               <span className="mt-0.5 text-lg font-semibold font-mono tabular-nums text-slate-900">
-                {formatCurrency(activeSlice ? activeSlice.amount : totalExpense)}
+                {formatCurrency(activeSlice ? activeSlice.amount : resolvedTotal)}
               </span>
               {activeSlice && (
                 <span className="text-xs font-mono tabular-nums text-slate-500">
@@ -288,7 +305,7 @@ export function ExpenseDonutCard({
                   onMouseEnter={() => setHoveredCategory(slice.category)}
                   onMouseLeave={() => setHoveredCategory(null)}
                   onClick={() => setDetailCategory(slice.category)}
-                  aria-label={`檢視「${slice.category}」支出詳細紀錄`}
+                  aria-label={`檢視「${slice.category}」${kindLabel}詳細紀錄`}
                   className={`group w-full flex items-center justify-between gap-3 px-3 py-2.5 text-left transition-colors rounded-lg ${
                     isSelected
                       ? 'bg-slate-100'
@@ -336,7 +353,7 @@ export function ExpenseDonutCard({
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
           role="dialog"
           aria-modal="true"
-          aria-labelledby="category-detail-title"
+          aria-labelledby={`category-detail-title-${kind}`}
           onClick={() => setDetailCategory(null)}
         >
           <div
@@ -355,10 +372,10 @@ export function ExpenseDonutCard({
                 />
                 <div className="min-w-0">
                   <h3
-                    id="category-detail-title"
+                    id={`category-detail-title-${kind}`}
                     className="text-base font-semibold text-slate-900 truncate"
                   >
-                    「{detailCategory}」支出詳細記錄
+                    「{detailCategory}」{kindLabel}詳細記錄
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
                     {formatMonthLabel(monthFilter)} · 共 {detailTransactions.length}{' '}
@@ -455,7 +472,7 @@ export function ExpenseDonutCard({
               {detailTransactions.length === 0 ? (
                 <div className="p-10 text-center text-sm text-slate-500">
                   「{detailCategory}」在 {formatMonthLabel(monthFilter)}{' '}
-                  已無支出明細記錄。
+                  已無{kindLabel}明細記錄。
                 </div>
               ) : (
                 <table className="w-full text-left border-collapse">
@@ -528,8 +545,14 @@ export function ExpenseDonutCard({
                               </span>
                             )}
                           </td>
-                          <td className="px-5 py-3 text-right font-mono tabular-nums font-medium text-rose-600 whitespace-nowrap">
-                            -{formatCurrency(tx.amount)}
+                          <td
+                            className={`px-5 py-3 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
+                              isIncome ? 'text-emerald-600' : 'text-rose-600'
+                            }`}
+                          >
+                            {isIncome
+                              ? formatCurrency(tx.amount, true)
+                              : `-${formatCurrency(tx.amount)}`}
                           </td>
                           <td className="px-4 py-3 text-center whitespace-nowrap">
                             {isEditMode ? (

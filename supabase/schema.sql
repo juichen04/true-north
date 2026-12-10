@@ -574,17 +574,6 @@ SECURITY INVOKER
 SET search_path = public, pg_temp
 AS $$
 BEGIN
-  -- UPDATE 時若帳戶被刪除並保留紀錄（account_id 從非空變成 NULL、轉帳目標變 NULL 或原帳戶已為 NULL），
-  -- 整筆交易不再對任何帳戶餘額做加減，避免誤動到轉帳另一邊的帳戶
-  IF TG_OP = 'UPDATE' AND (
-    (OLD.account_id IS NOT NULL AND NEW.account_id IS NULL)
-    OR (OLD.to_account_id IS NOT NULL AND NEW.to_account_id IS NULL)
-    OR OLD.account_id IS NULL
-    OR (OLD.type = 'transfer' AND OLD.to_account_id IS NULL)
-  ) THEN
-    RETURN NEW;
-  END IF;
-
   -- UPDATE 時若影響餘額的欄位皆未變更（例如僅修改分類或帳戶名稱快照），直接跳過更新
   IF TG_OP = 'UPDATE'
      AND OLD.type IS NOT DISTINCT FROM NEW.type
@@ -596,20 +585,26 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  -- DELETE 或 UPDATE：先反向撤銷舊交易對帳戶餘額的影響（嚴格限定同一 user_id）
+  -- DELETE 或 UPDATE：先反向撤銷舊交易中仍有帳戶（非 NULL）那一側對餘額的影響（嚴格限定同一 user_id）
   IF TG_OP = 'DELETE' OR TG_OP = 'UPDATE' THEN
     IF OLD.type = 'income' THEN
-      UPDATE public.accounts
-      SET balance = COALESCE(balance, 0) - COALESCE(OLD.amount, 0)
-      WHERE id = OLD.account_id AND user_id = OLD.user_id;
+      IF OLD.account_id IS NOT NULL THEN
+        UPDATE public.accounts
+        SET balance = COALESCE(balance, 0) - COALESCE(OLD.amount, 0)
+        WHERE id = OLD.account_id AND user_id = OLD.user_id;
+      END IF;
     ELSIF OLD.type = 'expense' THEN
-      UPDATE public.accounts
-      SET balance = COALESCE(balance, 0) + COALESCE(OLD.amount, 0)
-      WHERE id = OLD.account_id AND user_id = OLD.user_id;
+      IF OLD.account_id IS NOT NULL THEN
+        UPDATE public.accounts
+        SET balance = COALESCE(balance, 0) + COALESCE(OLD.amount, 0)
+        WHERE id = OLD.account_id AND user_id = OLD.user_id;
+      END IF;
     ELSIF OLD.type = 'transfer' THEN
-      UPDATE public.accounts
-      SET balance = COALESCE(balance, 0) + (COALESCE(OLD.amount, 0) + COALESCE(OLD.fee, 0))
-      WHERE id = OLD.account_id AND user_id = OLD.user_id;
+      IF OLD.account_id IS NOT NULL THEN
+        UPDATE public.accounts
+        SET balance = COALESCE(balance, 0) + (COALESCE(OLD.amount, 0) + COALESCE(OLD.fee, 0))
+        WHERE id = OLD.account_id AND user_id = OLD.user_id;
+      END IF;
 
       IF OLD.to_account_id IS NOT NULL THEN
         UPDATE public.accounts
@@ -619,20 +614,26 @@ BEGIN
     END IF;
   END IF;
 
-  -- INSERT 或 UPDATE：再套用新交易對帳戶餘額的影響（嚴格限定同一 user_id）
+  -- INSERT 或 UPDATE：再套用新交易中仍有帳戶（非 NULL）那一側對餘額的影響（嚴格限定同一 user_id）
   IF TG_OP = 'INSERT' OR TG_OP = 'UPDATE' THEN
     IF NEW.type = 'income' THEN
-      UPDATE public.accounts
-      SET balance = COALESCE(balance, 0) + COALESCE(NEW.amount, 0)
-      WHERE id = NEW.account_id AND user_id = NEW.user_id;
+      IF NEW.account_id IS NOT NULL THEN
+        UPDATE public.accounts
+        SET balance = COALESCE(balance, 0) + COALESCE(NEW.amount, 0)
+        WHERE id = NEW.account_id AND user_id = NEW.user_id;
+      END IF;
     ELSIF NEW.type = 'expense' THEN
-      UPDATE public.accounts
-      SET balance = COALESCE(balance, 0) - COALESCE(NEW.amount, 0)
-      WHERE id = NEW.account_id AND user_id = NEW.user_id;
+      IF NEW.account_id IS NOT NULL THEN
+        UPDATE public.accounts
+        SET balance = COALESCE(balance, 0) - COALESCE(NEW.amount, 0)
+        WHERE id = NEW.account_id AND user_id = NEW.user_id;
+      END IF;
     ELSIF NEW.type = 'transfer' THEN
-      UPDATE public.accounts
-      SET balance = COALESCE(balance, 0) - (COALESCE(NEW.amount, 0) + COALESCE(NEW.fee, 0))
-      WHERE id = NEW.account_id AND user_id = NEW.user_id;
+      IF NEW.account_id IS NOT NULL THEN
+        UPDATE public.accounts
+        SET balance = COALESCE(balance, 0) - (COALESCE(NEW.amount, 0) + COALESCE(NEW.fee, 0))
+        WHERE id = NEW.account_id AND user_id = NEW.user_id;
+      END IF;
 
       IF NEW.to_account_id IS NOT NULL THEN
         UPDATE public.accounts
