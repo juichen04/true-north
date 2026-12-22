@@ -18,6 +18,7 @@ import type {
   AccountType,
   CategoryKind,
   FinanceCategory,
+  StockTrade,
   Transaction,
   TransactionType,
 } from '../types/lifeos';
@@ -25,6 +26,7 @@ import {
   BALANCE_ADJUSTMENT_CATEGORY,
   buildAvailableMonths,
   clampFinanceMonth,
+  computeDayTradeExclusions,
   computeExpenseBreakdown,
   computeFinanceSummaryByCurrency,
   computeIncomeBreakdown,
@@ -34,6 +36,7 @@ import {
   formatMoney,
   formatMonthLabel,
   getCurrencyLabelOrder,
+  getDayTradeExcludedAmount,
   getFallbackCategoryName,
   getSortedCategoriesByKind,
   isDeletedAccountTransaction,
@@ -65,6 +68,7 @@ const ADD_CATEGORY_OPTION_VALUE = '__ADD_CATEGORY__';
 interface FinanceViewProps {
   accounts: Account[];
   transactions: Transaction[];
+  stockTrades?: StockTrade[];
   categories: FinanceCategory[];
   onSaveAccount: (account: Omit<Account, 'id'> & { id?: string }) => void;
   onDeleteAccount: (id: string, mode: 'purge' | 'keep') => void | Promise<void>;
@@ -91,6 +95,7 @@ interface FinanceViewProps {
 export function FinanceView({
   accounts,
   transactions,
+  stockTrades = [],
   categories,
   onSaveAccount,
   onDeleteAccount,
@@ -223,9 +228,20 @@ export function FinanceView({
     return map;
   }, [accounts]);
 
+  const dayTradeExclusions = useMemo(
+    () => computeDayTradeExclusions(stockTrades),
+    [stockTrades]
+  );
+
   const summariesByCurrency = useMemo(
-    () => computeFinanceSummaryByCurrency(accounts, transactions, monthFilter),
-    [accounts, transactions, monthFilter]
+    () =>
+      computeFinanceSummaryByCurrency(
+        accounts,
+        transactions,
+        monthFilter,
+        dayTradeExclusions
+      ),
+    [accounts, transactions, monthFilter, dayTradeExclusions]
   );
 
   const chartCurrencies = useMemo(() => {
@@ -254,9 +270,16 @@ export function FinanceView({
         transactions,
         monthFilter,
         activeChartCurrency,
-        accountCurrencyMap
+        accountCurrencyMap,
+        dayTradeExclusions
       ),
-    [transactions, monthFilter, activeChartCurrency, accountCurrencyMap]
+    [
+      transactions,
+      monthFilter,
+      activeChartCurrency,
+      accountCurrencyMap,
+      dayTradeExclusions,
+    ]
   );
 
   const incomeBreakdown = useMemo(
@@ -265,9 +288,16 @@ export function FinanceView({
         transactions,
         monthFilter,
         activeChartCurrency,
-        accountCurrencyMap
+        accountCurrencyMap,
+        dayTradeExclusions
       ),
-    [transactions, monthFilter, activeChartCurrency, accountCurrencyMap]
+    [
+      transactions,
+      monthFilter,
+      activeChartCurrency,
+      accountCurrencyMap,
+      dayTradeExclusions,
+    ]
   );
 
   // Preview adjustment transaction inside Account Modal when editing current balance
@@ -864,7 +894,7 @@ export function FinanceView({
             </div>
             <div className="px-6 py-3.5 border-b lg:border-b-0 lg:border-r border-slate-200">
               <div className="text-xs text-slate-500">
-                {formatMonthLabel(monthFilter)} · {group.currency} 總收入
+                {formatMonthLabel(monthFilter)} · {group.currency} 總收入（不含當沖交易）
               </div>
               <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-emerald-600">
                 {formatMoney(group.monthlyIncome, group.currency, true)}
@@ -872,7 +902,7 @@ export function FinanceView({
             </div>
             <div className="px-6 py-3.5 border-r border-slate-200">
               <div className="text-xs text-slate-500">
-                {formatMonthLabel(monthFilter)} · {group.currency} 總支出（含手續費）
+                {formatMonthLabel(monthFilter)} · {group.currency} 總支出（含手續費，不含當沖交易）
               </div>
               <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-rose-600">
                 -{formatMoney(group.monthlyExpense, group.currency)}
@@ -939,6 +969,7 @@ export function FinanceView({
           transactions={transactions}
           accountNameMap={accountNameMap}
           accountCurrencyMap={accountCurrencyMap}
+          dayTradeExclusions={dayTradeExclusions}
           categories={expenseCategories}
           selectedCategory={typeFilter === 'income' ? null : categoryFilter}
           onSelectCategory={(cat) => {
@@ -960,6 +991,7 @@ export function FinanceView({
           transactions={transactions}
           accountNameMap={accountNameMap}
           accountCurrencyMap={accountCurrencyMap}
+          dayTradeExclusions={dayTradeExclusions}
           categories={incomeCategories}
           selectedCategory={typeFilter === 'expense' ? null : categoryFilter}
           onSelectCategory={(cat) => {
@@ -1156,6 +1188,10 @@ export function FinanceView({
                       tx.toAmount != null &&
                       Number.isFinite(tx.toAmount) &&
                       (fromCurrency !== toCurrency || tx.toAmount !== tx.amount);
+                    const dayTradeExcludedAmount = getDayTradeExcludedAmount(
+                      tx,
+                      dayTradeExclusions
+                    );
 
                     return (
                       <tr key={tx.id} className="hover:bg-slate-50/70">
@@ -1178,8 +1214,15 @@ export function FinanceView({
                           )}
                         </td>
                         <td className="px-4 py-3">
-                          <div className="font-medium text-slate-900">
-                            {tx.category}
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="font-medium text-slate-900">
+                              {tx.category}
+                            </span>
+                            {dayTradeExcludedAmount > 0 && (
+                              <span className="text-[11px] font-normal text-slate-500">
+                                含當沖 {formatMoney(dayTradeExcludedAmount, fromCurrency)}，未計入統計
+                              </span>
+                            )}
                           </div>
                           {tx.note && (
                             <div className="text-xs text-slate-500">

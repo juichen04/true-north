@@ -31,6 +31,7 @@ import {
   BALANCE_ADJUSTMENT_CATEGORY,
   buildStockPriceKey,
   compareStockTradesChronologically,
+  computeDayTradeExclusions,
   computeFinanceSummary,
   computeFinanceSummaryByCurrency,
   computeIncomeBreakdown,
@@ -51,6 +52,8 @@ import {
   formatMoney,
   formatStockFeeTaxInput,
   getCategoryChartColor,
+  getDayTradeExcludedAmount,
+  getEffectiveTransactionAmount,
   getMarketDefaults,
   getSortedCategoriesByKind,
   INITIAL_BALANCE_CATEGORY,
@@ -4082,3 +4085,275 @@ test('compareStockTradesChronologically sorts regular before night and honors tr
   assert.equal(legacyPortfolio.holdings[0].currency, 'TWD');
   assert.equal(legacyPortfolio.holdings[0].totalInvested, 95080);
 });
+
+test('computeDayTradeExclusions and finance statistics exclude day-trade portions while preserving balances, regular trades, dividends, and system exclusions', () => {
+  const baseAccounts: Account[] = [
+    { id: 'sec', name: '交割帳戶', type: '銀行活存', balance: 500000, currency: 'TWD' },
+    { id: 'usd-sec', name: '美股帳戶', type: '銀行活存', balance: 10000, currency: 'USD' },
+  ];
+
+  // 1) Buy only (no sell on same day) => fully counted as expense
+  const buyOnly: StockTrade = {
+    id: 'st-buy-only',
+    symbol: '0050',
+    name: '元大台灣50',
+    date: '2026-12-01',
+    side: 'buy',
+    shares: 1000,
+    price: 180,
+    fee: 0,
+    tax: 0,
+    market: 'TW',
+    currency: 'TWD',
+    createdAt: '2026-12-01T01:00:00Z',
+  };
+
+  // 2) Same-day buy 3000, sell 1000 => buy excluded ratio 1000/3000, sell excluded ratio 1
+  const partialBuy: StockTrade = {
+    id: 'st-part-buy',
+    symbol: '2330',
+    name: '台積電',
+    date: '2026-12-02',
+    side: 'buy',
+    shares: 3000,
+    price: 100,
+    fee: 0,
+    tax: 0,
+    market: 'TW',
+    currency: 'TWD',
+    createdAt: '2026-12-02T01:00:00Z',
+  };
+  const partialSell: StockTrade = {
+    id: 'st-part-sell',
+    symbol: '2330',
+    name: '台積電',
+    date: '2026-12-02',
+    side: 'sell',
+    shares: 1000,
+    price: 105,
+    fee: 0,
+    tax: 0,
+    market: 'TW',
+    currency: 'TWD',
+    createdAt: '2026-12-02T02:00:00Z',
+  };
+
+  // 3) Same-day equal buy & sell => both excluded ratio 1 (not counted in sum or count)
+  const fullDtBuy: StockTrade = {
+    id: 'st-dt-buy',
+    symbol: '2603',
+    name: '長榮',
+    date: '2026-12-03',
+    side: 'buy',
+    shares: 1000,
+    price: 200,
+    fee: 0,
+    tax: 0,
+    market: 'TW',
+    currency: 'TWD',
+    createdAt: '2026-12-03T01:00:00Z',
+  };
+  const fullDtSell: StockTrade = {
+    id: 'st-dt-sell',
+    symbol: '2603',
+    name: '長榮',
+    date: '2026-12-03',
+    side: 'sell',
+    shares: 1000,
+    price: 210,
+    fee: 0,
+    tax: 0,
+    market: 'TW',
+    currency: 'TWD',
+    createdAt: '2026-12-03T02:00:00Z',
+  };
+
+  // 4) Cross-day buy & sell (swing / non-day-trade) => both fully counted
+  const swingBuy: StockTrade = {
+    id: 'st-swing-buy',
+    symbol: '2454',
+    name: '聯發科',
+    date: '2026-12-04',
+    side: 'buy',
+    shares: 100,
+    price: 1000,
+    fee: 0,
+    tax: 0,
+    market: 'TW',
+    currency: 'TWD',
+    createdAt: '2026-12-04T01:00:00Z',
+  };
+  const swingSell: StockTrade = {
+    id: 'st-swing-sell',
+    symbol: '2454',
+    name: '聯發科',
+    date: '2026-12-08',
+    side: 'sell',
+    shares: 100,
+    price: 1100,
+    fee: 0,
+    tax: 0,
+    market: 'TW',
+    currency: 'TWD',
+    createdAt: '2026-12-08T01:00:00Z',
+  };
+
+  // 5) Cash dividend => always counted as income
+  const dividend: StockTrade = {
+    id: 'st-div',
+    symbol: '0050',
+    name: '元大台灣50',
+    date: '2026-12-09',
+    side: 'dividend',
+    shares: 1000,
+    price: 2,
+    fee: 0,
+    tax: 0,
+    market: 'TW',
+    currency: 'TWD',
+    createdAt: '2026-12-09T01:00:00Z',
+  };
+
+  // 6) Same date + symbol in different currency should NOT pair (matches computeDayTradePnL)
+  const crossCurBuy: StockTrade = {
+    id: 'st-cur-twd',
+    symbol: 'TEST',
+    name: 'Test TWD',
+    date: '2026-12-10',
+    side: 'buy',
+    shares: 100,
+    price: 10,
+    fee: 0,
+    tax: 0,
+    market: 'TW',
+    currency: 'TWD',
+    createdAt: '2026-12-10T01:00:00Z',
+  };
+  const crossCurSell: StockTrade = {
+    id: 'st-cur-usd',
+    symbol: 'TEST',
+    name: 'Test USD',
+    date: '2026-12-10',
+    side: 'sell',
+    shares: 100,
+    price: 10,
+    fee: 0,
+    tax: 0,
+    market: 'US',
+    currency: 'USD',
+    createdAt: '2026-12-10T02:00:00Z',
+  };
+
+  const allTrades = [
+    buyOnly,
+    partialBuy,
+    partialSell,
+    fullDtBuy,
+    fullDtSell,
+    swingBuy,
+    swingSell,
+    dividend,
+    crossCurBuy,
+    crossCurSell,
+  ];
+  const exclusions = computeDayTradeExclusions(allTrades);
+  const dtResult = computeDayTradePnL(allTrades, '2026-12');
+
+  // Matched items in computeDayTradePnL match exactly the buckets in exclusions
+  assert.equal(dtResult.days.length, 2); // 2026-12-02 (2330) and 2026-12-03 (2603)
+  assert.equal(exclusions.has('st-buy-only'), false);
+  assert.equal(exclusions.get('st-part-buy'), 1000 / 3000);
+  assert.equal(exclusions.get('st-part-sell'), 1);
+  assert.equal(exclusions.get('st-dt-buy'), 1);
+  assert.equal(exclusions.get('st-dt-sell'), 1);
+  assert.equal(exclusions.has('st-swing-buy'), false);
+  assert.equal(exclusions.has('st-swing-sell'), false);
+  assert.equal(exclusions.has('st-div'), false);
+  assert.equal(exclusions.has('st-cur-twd'), false);
+  assert.equal(exclusions.has('st-cur-usd'), false);
+
+  const txs: Transaction[] = [
+    { id: 'tx-buy-only', date: '2026-12-03', type: 'expense', amount: 180000, accountId: 'sec', stockTradeId: 'st-buy-only', category: STOCK_TRADE_CATEGORY, createdAt: '' },
+    { id: 'tx-part-buy', date: '2026-12-04', type: 'expense', amount: 300000, accountId: 'sec', stockTradeId: 'st-part-buy', category: STOCK_TRADE_CATEGORY, createdAt: '' },
+    { id: 'tx-part-sell', date: '2026-12-04', type: 'income', amount: 105000, accountId: 'sec', stockTradeId: 'st-part-sell', category: STOCK_TRADE_CATEGORY, createdAt: '' },
+    { id: 'tx-dt-buy', date: '2026-12-05', type: 'expense', amount: 200000, accountId: 'sec', stockTradeId: 'st-dt-buy', category: STOCK_TRADE_CATEGORY, createdAt: '' },
+    { id: 'tx-dt-sell', date: '2026-12-05', type: 'income', amount: 210000, accountId: 'sec', stockTradeId: 'st-dt-sell', category: STOCK_TRADE_CATEGORY, createdAt: '' },
+    { id: 'tx-swing-buy', date: '2026-12-08', type: 'expense', amount: 100000, accountId: 'sec', stockTradeId: 'st-swing-buy', category: STOCK_TRADE_CATEGORY, createdAt: '' },
+    { id: 'tx-swing-sell', date: '2026-12-10', type: 'income', amount: 110000, accountId: 'sec', stockTradeId: 'st-swing-sell', category: STOCK_TRADE_CATEGORY, createdAt: '' },
+    { id: 'tx-div', date: '2026-12-09', type: 'income', amount: 2000, accountId: 'sec', stockTradeId: 'st-div', category: '股息配息', createdAt: '' },
+    { id: 'tx-init', date: '2026-12-01', type: 'income', amount: 500000, accountId: 'sec', category: INITIAL_BALANCE_CATEGORY, createdAt: '' },
+    { id: 'tx-adj', date: '2026-12-02', type: 'expense', amount: 1234, accountId: 'sec', category: BALANCE_ADJUSTMENT_CATEGORY, createdAt: '' },
+    { id: 'tx-food', date: '2026-12-11', type: 'expense', amount: 500, accountId: 'sec', category: '吃', createdAt: '' },
+  ];
+
+  // Verify helper amounts for partial & full exclusions
+  assert.equal(getDayTradeExcludedAmount(txs[1], exclusions), 100000);
+  assert.equal(getEffectiveTransactionAmount(txs[1], exclusions), 200000);
+  assert.equal(getEffectiveTransactionAmount(txs[2], exclusions), 0);
+
+  // Expected TWD monthly expense:
+  //   tx-buy-only 180000 + tx-part-buy (300000 * 2/3 = 200000) + tx-swing-buy 100000 + tx-food 500 = 480500
+  //   (tx-dt-buy 200000 and tx-adj 1234 excluded)
+  // Expected TWD monthly income:
+  //   tx-swing-sell 110000 + tx-div 2000 = 112000
+  //   (tx-part-sell 105000, tx-dt-sell 210000, tx-init 500000 excluded)
+  const summary = computeFinanceSummary(baseAccounts, txs, '2026-12', exclusions);
+  assert.equal(summary.monthlyExpense, 480500);
+  assert.equal(summary.monthlyIncome, 112000);
+  assert.equal(summary.monthlyNet, 112000 - 480500);
+
+  const curMap = new Map(baseAccounts.map((a) => [a.id, a.currency]));
+  const byCur = computeFinanceSummaryByCurrency(baseAccounts, txs, '2026-12', exclusions);
+  assert.equal(byCur[0].currency, 'TWD');
+  assert.equal(byCur[0].monthlyExpense, 480500);
+  assert.equal(byCur[0].monthlyIncome, 112000);
+
+  const expenseBd = computeExpenseBreakdown(txs, '2026-12', 'TWD', curMap, exclusions);
+  assert.equal(expenseBd.totalExpense, 480500);
+  const invExpSlice = expenseBd.slices.find((s) => s.category === STOCK_TRADE_CATEGORY);
+  assert.ok(invExpSlice);
+  assert.equal(invExpSlice.amount, 480000); // 180000 + 200000 + 100000
+  assert.equal(invExpSlice.count, 3); // tx-dt-buy (effective 0) not counted
+
+  const incomeBd = computeIncomeBreakdown(txs, '2026-12', 'TWD', curMap, exclusions);
+  assert.equal(incomeBd.totalIncome, 112000);
+  const invIncSlice = incomeBd.slices.find((s) => s.category === STOCK_TRADE_CATEGORY);
+  assert.ok(invIncSlice);
+  assert.equal(invIncSlice.amount, 110000);
+  assert.equal(invIncSlice.count, 1); // tx-part-sell & tx-dt-sell (effective 0) not counted
+
+  // Fully matched same-day-only set yields empty investment slices
+  const pureDtExcl = computeDayTradeExclusions([fullDtBuy, fullDtSell]);
+  const pureDtTxs: Transaction[] = [
+    { id: 'p-b', date: '2026-12-03', type: 'expense', amount: 200000, accountId: 'sec', stockTradeId: 'st-dt-buy', category: STOCK_TRADE_CATEGORY, createdAt: '' },
+    { id: 'p-s', date: '2026-12-03', type: 'income', amount: 210000, accountId: 'sec', stockTradeId: 'st-dt-sell', category: STOCK_TRADE_CATEGORY, createdAt: '' },
+  ];
+  assert.equal(computeExpenseBreakdown(pureDtTxs, '2026-12', 'TWD', curMap, pureDtExcl).slices.length, 0);
+  assert.equal(computeIncomeBreakdown(pureDtTxs, '2026-12', 'TWD', curMap, pureDtExcl).slices.length, 0);
+
+  // Account balances remain completely untouched by day-trade statistical exclusion
+  const accountsAfterTxs = applyTransactionsBatchToAccounts(baseAccounts, txs, 1);
+  const expectedRawBalance =
+    500000 -
+    180000 -
+    300000 +
+    105000 -
+    200000 +
+    210000 -
+    100000 +
+    110000 +
+    2000 +
+    500000 -
+    1234 -
+    500;
+  assert.equal(accountsAfterTxs.find((a) => a.id === 'sec')!.balance, expectedRawBalance);
+  assert.equal(
+    computeFinanceSummary(accountsAfterTxs, txs, '2026-12', exclusions).netWorth,
+    expectedRawBalance + 10000
+  );
+  assert.equal(
+    computeFinanceSummary(accountsAfterTxs, txs, '2026-12').netWorth,
+    expectedRawBalance + 10000
+  );
+});
+

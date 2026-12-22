@@ -13,6 +13,8 @@ import {
   DEFAULT_CURRENCY,
   formatMoney,
   formatMonthLabel,
+  getDayTradeExcludedAmount,
+  getEffectiveTransactionAmount,
   getFallbackCategoryName,
   isBalanceSystemCategory,
   normalizeCurrencyCode,
@@ -30,6 +32,7 @@ interface ExpenseDonutCardProps {
   transactions: Transaction[];
   accountNameMap: Map<string, string>;
   accountCurrencyMap?: Map<string, string>;
+  dayTradeExclusions?: ReadonlyMap<string, number>;
   expenseCategories?: string[];
   categories?: string[];
   selectedCategory?: string | null;
@@ -49,6 +52,7 @@ export function ExpenseDonutCard({
   transactions,
   accountNameMap,
   accountCurrencyMap,
+  dayTradeExclusions,
   expenseCategories,
   categories,
   selectedCategory,
@@ -118,6 +122,17 @@ export function ExpenseDonutCard({
     () => detailTransactions.reduce((sum, tx) => sum + tx.amount, 0),
     [detailTransactions]
   );
+
+  const detailEffectiveTotal = useMemo(
+    () =>
+      detailTransactions.reduce(
+        (sum, tx) => sum + getEffectiveTransactionAmount(tx, dayTradeExclusions),
+        0
+      ),
+    [detailTransactions, dayTradeExclusions]
+  );
+
+  const detailExcludedTotal = Math.max(0, detailTotal - detailEffectiveTotal);
 
   const transferOptions = useMemo(() => {
     const merged = new Set([
@@ -203,7 +218,7 @@ export function ExpenseDonutCard({
             當月{kindLabel}分類分析（{resolvedCurrency}）
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            {formatMonthLabel(monthFilter)} · {resolvedCurrency} · 僅統計{kindLabel}項目（已排除帳戶互轉、{otherKindLabel}與餘額調整）· 點擊分類可檢視明細與備註
+            {formatMonthLabel(monthFilter)} · {resolvedCurrency} · 僅統計{kindLabel}項目（已排除帳戶互轉、{otherKindLabel}、餘額調整與當沖交易）· 點擊分類可檢視明細與備註
           </p>
         </div>
 
@@ -402,6 +417,9 @@ export function ExpenseDonutCard({
                   <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
                     {formatMonthLabel(monthFilter)} · {resolvedCurrency} · 共 {detailTransactions.length}{' '}
                     筆 · 合計 {formatMoney(detailTotal, resolvedCurrency)}
+                    {detailExcludedTotal > 1e-9 && (
+                      <> · 統計計入 {formatMoney(detailEffectiveTotal, resolvedCurrency)}</>
+                    )}
                   </p>
                 </div>
               </div>
@@ -535,6 +553,10 @@ export function ExpenseDonutCard({
                   <tbody className="divide-y divide-slate-100 text-sm">
                     {detailTransactions.map((tx) => {
                       const isChecked = selectedIds.includes(tx.id);
+                      const excludedAmount = getDayTradeExcludedAmount(
+                        tx,
+                        dayTradeExclusions
+                      );
                       return (
                         <tr
                           key={tx.id}
@@ -559,12 +581,19 @@ export function ExpenseDonutCard({
                             )}
                           </td>
                           <td className="px-4 py-3 text-sm text-slate-900 break-words">
-                            {tx.note ? (
-                              tx.note
-                            ) : (
-                              <span className="text-xs text-slate-400">
-                                （無備註）
-                              </span>
+                            <div>
+                              {tx.note ? (
+                                tx.note
+                              ) : (
+                                <span className="text-xs text-slate-400">
+                                  （無備註）
+                                </span>
+                              )}
+                            </div>
+                            {excludedAmount > 0 && (
+                              <div className="mt-0.5 text-[11px] font-normal text-slate-500">
+                                含當沖 {formatMoney(excludedAmount, resolvedCurrency)}，未計入統計
+                              </div>
                             )}
                           </td>
                           <td
@@ -615,6 +644,14 @@ export function ExpenseDonutCard({
                 <strong className="text-slate-900">
                   {formatMoney(detailTotal, resolvedCurrency)}
                 </strong>
+                {detailExcludedTotal > 1e-9 && (
+                  <>
+                    {' '}· 統計計入{' '}
+                    <strong className="text-slate-900">
+                      {formatMoney(detailEffectiveTotal, resolvedCurrency)}
+                    </strong>
+                  </>
+                )}
               </span>
               <button
                 type="button"

@@ -1221,6 +1221,7 @@ export default function App() {
               <FinanceView
                 accounts={data.accounts}
                 transactions={data.transactions}
+                stockTrades={data.stockTrades}
                 categories={data.categories ?? []}
                 onSaveAccount={handleSaveAccount}
                 onDeleteAccount={handleDeleteAccount}

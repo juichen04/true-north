@@ -707,13 +707,117 @@ export function isBalanceSystemCategory(category?: string | null): boolean {
 }
 
 /**
+ * Computes per-stock-trade day-trade exclusion ratios using the exact same
+ * grouping and matching rules as dayTradeMath.ts computeDayTradePnL:
+ * - Only considers 'buy' and 'sell' trades with valid date, symbol, positive finite shares and price.
+ * - Groups by (date, normalized symbol, normalized currency).
+ * - Matched shares M = min(B, S); skips groups where M <= 0.
+ * - Returns Map<stockTradeId, excludedRatio> where buy trades get M / B and sell trades get M / S.
+ */
+export function computeDayTradeExclusions(
+  stockTrades: StockTrade[]
+): Map<string, number> {
+  interface DaySymbolTradeBucket {
+    buyShares: number;
+    sellShares: number;
+    buyIds: string[];
+    sellIds: string[];
+  }
+
+  const buckets = new Map<string, DaySymbolTradeBucket>();
+
+  for (const t of stockTrades) {
+    if (t.side !== 'buy' && t.side !== 'sell') continue;
+    if (!t.date || !t.symbol) continue;
+    if (
+      !Number.isFinite(t.shares) ||
+      !Number.isFinite(t.price) ||
+      t.shares <= 0 ||
+      t.price <= 0
+    ) {
+      continue;
+    }
+
+    const sym = t.symbol.trim().toUpperCase();
+    const cur = normalizeCurrencyCode(t.currency);
+    const key = `${t.date}\u0000${sym}\u0000${cur}`;
+    const bucket = buckets.get(key) ?? {
+      buyShares: 0,
+      sellShares: 0,
+      buyIds: [],
+      sellIds: [],
+    };
+
+    if (t.side === 'buy') {
+      bucket.buyShares += t.shares;
+      if (t.id) bucket.buyIds.push(t.id);
+    } else {
+      bucket.sellShares += t.shares;
+      if (t.id) bucket.sellIds.push(t.id);
+    }
+
+    buckets.set(key, bucket);
+  }
+
+  const exclusions = new Map<string, number>();
+
+  for (const b of buckets.values()) {
+    const matchedShares = Math.min(b.buyShares, b.sellShares);
+    if (matchedShares <= 0) continue;
+
+    const buyRatio = matchedShares / b.buyShares;
+    const sellRatio = matchedShares / b.sellShares;
+
+    for (const id of b.buyIds) {
+      exclusions.set(id, buyRatio);
+    }
+    for (const id of b.sellIds) {
+      exclusions.set(id, sellRatio);
+    }
+  }
+
+  return exclusions;
+}
+
+/**
+ * Returns the effective cashflow statistics amount after subtracting any day-trade portion.
+ */
+export function getEffectiveTransactionAmount(
+  tx: Pick<Transaction, 'amount' | 'stockTradeId'>,
+  dayTradeExclusions?: ReadonlyMap<string, number>
+): number {
+  if (!dayTradeExclusions || !tx.stockTradeId) return tx.amount;
+  const ratio = dayTradeExclusions.get(tx.stockTradeId);
+  if (ratio == null || !Number.isFinite(ratio) || ratio <= 0) return tx.amount;
+  const clamped = Math.min(1, ratio);
+  if (clamped >= 1) return 0;
+  const effective = roundMoney2(tx.amount * (1 - clamped));
+  return effective <= 1e-9 ? 0 : effective;
+}
+
+/**
+ * Returns the excluded day-trade portion of a transaction's amount (0 if not excluded).
+ */
+export function getDayTradeExcludedAmount(
+  tx: Pick<Transaction, 'amount' | 'stockTradeId'>,
+  dayTradeExclusions?: ReadonlyMap<string, number>
+): number {
+  if (!dayTradeExclusions || !tx.stockTradeId) return 0;
+  const ratio = dayTradeExclusions.get(tx.stockTradeId);
+  if (ratio == null || !Number.isFinite(ratio) || ratio <= 0) return 0;
+  const effective = getEffectiveTransactionAmount(tx, dayTradeExclusions);
+  return Math.max(0, roundMoney2(tx.amount - effective));
+}
+
+/**
  * Computes total net worth (sum of account balances, never credit limits) and monthly cashflow totals
- * (including transfer fees, excluding opening balance and balance adjustment transactions).
+ * (including transfer fees, excluding opening balance, balance adjustment, and day-trade portions).
  */
 export function computeFinanceSummary(
   accounts: Account[],
   transactions: Transaction[],
-  monthPrefix: string // e.g. '2026-11'
+  monthPrefix: string, // e.g. '2026-11'
+  dayTradeExclusions?: ReadonlyMap<string, number>
 ) {
   const netWorth = accounts.reduce((sum, acc) => sum + acc.balance, 0);
 
@@ -724,9 +828,11 @@ export function computeFinanceSummary(
     if (!tx.date.startsWith(monthPrefix)) continue;
     if (isBalanceSystemCategory(tx.category)) continue;
     if (tx.type === 'income') {
-      monthlyIncome += tx.amount;
+      const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions);
+      if (effectiveAmount > 0) monthlyIncome += effectiveAmount;
     } else if (tx.type === 'expense') {
-      monthlyExpense += tx.amount;
+      const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions);
+      if (effectiveAmount > 0) monthlyExpense += effectiveAmount;
     } else if (tx.type === 'transfer' && tx.fee && tx.fee > 0) {
       monthlyExpense += tx.fee;
     }
@@ -758,12 +864,13 @@ export function resolveTransactionCurrency(
 
 /**
  * Computes net worth and monthly cashflow totals grouped strictly by account currency
- * without cross-currency summing.
+ * without cross-currency summing (excluding opening balance, balance adjustment, and day-trade portions).
  */
 export function computeFinanceSummaryByCurrency(
   accounts: Account[],
   transactions: Transaction[],
-  monthPrefix: string
+  monthPrefix: string,
+  dayTradeExclusions?: ReadonlyMap<string, number>
 ): CurrencyFinanceSummary[] {
   const accountCurrencyMap = new Map<string, string>();
   const buckets = new Map<string, CurrencyFinanceSummary>();
@@ -797,9 +904,11 @@ export function computeFinanceSummaryByCurrency(
     const code = resolveTransactionCurrency(tx, accountCurrencyMap);
     const bucket = ensureBucket(code);
     if (tx.type === 'income') {
-      bucket.monthlyIncome += tx.amount;
+      const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions);
+      if (effectiveAmount > 0) bucket.monthlyIncome += effectiveAmount;
     } else if (tx.type === 'expense') {
-      bucket.monthlyExpense += tx.amount;
+      const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions);
+      if (effectiveAmount > 0) bucket.monthlyExpense += effectiveAmount;
     } else if (tx.type === 'transfer' && tx.fee && tx.fee > 0) {
       bucket.monthlyExpense += tx.fee;
     }
@@ -857,14 +966,15 @@ function buildDistinctCategoryColorMap(categories: string[]): Map<string, string
 
 /**
  * Aggregates expense-only or income-only transactions for the selected YYYY-MM month by category.
- * Automatically excludes 'transfer', '初始餘額', and '餘額校正' transactions.
+ * Automatically excludes 'transfer', '初始餘額', '餘額校正', and day-trade portions.
  */
 export function computeCategoryBreakdown(
   transactions: Transaction[],
   monthPrefix: string,
   kind: CategoryKind,
   currencyFilter?: string,
-  accountCurrencyMap?: Map<string, string>
+  accountCurrencyMap?: Map<string, string>,
+  dayTradeExclusions?: ReadonlyMap<string, number>
 ): {
   slices: CategoryChartSlice[];
   totalAmount: number;
@@ -887,12 +997,15 @@ export function computeCategoryBreakdown(
       }
     }
 
+    const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions);
+    if (!Number.isFinite(effectiveAmount) || effectiveAmount <= 0) continue;
+
     const category = (tx.category || '').trim() || fallbackCategory;
     const existing = categoryTotals.get(category) ?? { amount: 0, count: 0 };
-    existing.amount += tx.amount;
+    existing.amount += effectiveAmount;
     existing.count += 1;
     categoryTotals.set(category, existing);
-    totalAmount += tx.amount;
+    totalAmount += effectiveAmount;
   }
 
   const colorMap = buildDistinctCategoryColorMap(Array.from(categoryTotals.keys()));
@@ -913,13 +1026,14 @@ export function computeCategoryBreakdown(
 
 /**
  * Aggregates expense-only transactions for the selected YYYY-MM month by category.
- * Automatically excludes 'income', 'transfer', '初始餘額', and '餘額校正' transactions.
+ * Automatically excludes 'income', 'transfer', '初始餘額', '餘額校正', and day-trade portions.
  */
 export function computeExpenseBreakdown(
   transactions: Transaction[],
   monthPrefix: string,
   currencyFilter?: string,
-  accountCurrencyMap?: Map<string, string>
+  accountCurrencyMap?: Map<string, string>,
+  dayTradeExclusions?: ReadonlyMap<string, number>
 ): {
   slices: ExpenseCategorySlice[];
   totalExpense: number;
@@ -929,20 +1043,22 @@ export function computeExpenseBreakdown(
     monthPrefix,
     'expense',
     currencyFilter,
-    accountCurrencyMap
+    accountCurrencyMap,
+    dayTradeExclusions
   );
   return { slices, totalExpense: totalAmount };
 }
 
 /**
  * Aggregates income-only transactions for the selected YYYY-MM month by category.
- * Automatically excludes 'expense', 'transfer', '初始餘額', and '餘額校正' transactions.
+ * Automatically excludes 'expense', 'transfer', '初始餘額', '餘額校正', and day-trade portions.
  */
 export function computeIncomeBreakdown(
   transactions: Transaction[],
   monthPrefix: string,
   currencyFilter?: string,
-  accountCurrencyMap?: Map<string, string>
+  accountCurrencyMap?: Map<string, string>,
+  dayTradeExclusions?: ReadonlyMap<string, number>
 ): {
   slices: CategoryChartSlice[];
   totalIncome: number;
@@ -952,7 +1068,8 @@ export function computeIncomeBreakdown(
     monthPrefix,
     'income',
     currencyFilter,
-    accountCurrencyMap
+    accountCurrencyMap,
+    dayTradeExclusions
   );
   return { slices, totalIncome: totalAmount };
 }
