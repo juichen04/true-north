@@ -20,6 +20,7 @@ import {
   buildDayTradeAvailableMonths,
   buildMonthlyDayTradeBars,
   computeDayTradePnL,
+  computeDayTradePnLByCurrency,
   formatDayTradeIntCurrency,
 } from './dayTradeMath';
 import {
@@ -28,10 +29,14 @@ import {
   applyTransactionsBatchToAccounts,
   applyTransactionToAccounts,
   BALANCE_ADJUSTMENT_CATEGORY,
+  buildStockPriceKey,
+  compareStockTradesChronologically,
   computeFinanceSummary,
+  computeFinanceSummaryByCurrency,
   computeIncomeBreakdown,
   computeSettlementDate,
   computeStockPortfolio,
+  computeStockPortfolioByCurrency,
   createBalanceAdjustmentPayload,
   createDefaultCategories,
   DEFAULT_EXPENSE_CATEGORY_NAMES,
@@ -43,19 +48,25 @@ import {
   deleteStockTradeWithLinkedLocal,
   ensureDefaultCategories,
   formatCurrency,
+  formatMoney,
   formatStockFeeTaxInput,
   getCategoryChartColor,
+  getMarketDefaults,
   getSortedCategoriesByKind,
   INITIAL_BALANCE_CATEGORY,
   isDeletedAccountTransaction,
+  isJpNonLotWarning,
+  isValidCurrencyCode,
   parseOptionalStockFee,
   parseStockFeeAndTax,
   renameCategoryWithTransactionsLocal,
   reorderCategoryLocal,
+  roundMoney2,
   STOCK_FEE_TAX_FORMAT_ERROR,
   STOCK_TRADE_CATEGORY,
   updateStockTradeWithLinkedLocal,
   validateCategoryName,
+  validateStockShares,
   validateStockTradesChronology,
   validateStockUnitPrice,
 } from './financeMath';
@@ -3705,3 +3716,369 @@ test('computeIncomeBreakdown aggregates income categories, excludes system/expen
   assert.equal(new Set(incomeColors).size, DEFAULT_INCOME_CATEGORY_NAMES.length);
 });
 
+test('formatMoney formats TWD, USD, JPY, HKD, CNY, EUR, and custom currencies accurately', () => {
+  assert.equal(formatMoney(12500, 'TWD'), '$12,500');
+  assert.equal(formatMoney(12500, 'TWD', true), '+$12,500');
+  assert.equal(formatMoney(-420.6, 'TWD'), '-$421');
+
+  assert.equal(formatMoney(1250, 'USD'), 'US$1,250');
+  assert.equal(formatMoney(125.5, 'USD'), 'US$125.50');
+  assert.equal(formatMoney(98.76, 'USD', true), '+US$98.76');
+  assert.equal(formatMoney(-12.3, 'USD'), '-US$12.30');
+
+  assert.equal(formatMoney(35000, 'JPY'), '¥35,000');
+  assert.equal(formatMoney(-1200.4, 'JPY'), '-¥1,200');
+  assert.equal(formatMoney(500, 'JPY', true), '+¥500');
+
+  assert.equal(formatMoney(880, 'HKD'), 'HKD 880');
+  assert.equal(formatMoney(880.5, 'CNY', true), '+CNY 880.50');
+  assert.equal(formatMoney(-42.25, 'EUR'), '-EUR 42.25');
+  assert.equal(formatMoney(100, 'sgd'), 'SGD 100');
+
+  assert.equal(isValidCurrencyCode('USD'), true);
+  assert.equal(isValidCurrencyCode('sgd'), true);
+  assert.equal(isValidCurrencyCode('US'), false);
+  assert.equal(isValidCurrencyCode('12A'), false);
+
+  assert.equal(formatCurrency(12500), formatMoney(12500, 'TWD'));
+  assert.equal(formatDayTradeIntCurrency(12.5, 'USD'), '+US$12.50');
+  assert.equal(formatDayTradeIntCurrency(500, 'JPY'), '+¥500');
+});
+
+test('finance, stock, and day-trade summaries group strictly by currency without cross-currency summing', () => {
+  const accounts: Account[] = [
+    { id: 'tw1', name: '台幣活存', type: '銀行活存', balance: 100000, currency: 'TWD' },
+    { id: 'us1', name: '美金帳戶', type: '銀行活存', balance: 2000, currency: 'USD' },
+    { id: 'jp1', name: '日圓帳戶', type: '現金', balance: 50000, currency: 'JPY' },
+  ];
+  const txs: Transaction[] = [
+    { id: 't1', date: '2026-12-01', type: 'income', amount: 50000, accountId: 'tw1', category: '薪資收入', createdAt: '' },
+    { id: 't2', date: '2026-12-02', type: 'expense', amount: 1000, accountId: 'tw1', category: '吃', createdAt: '' },
+    { id: 't3', date: '2026-12-03', type: 'income', amount: 300, accountId: 'us1', category: '股息配息', createdAt: '' },
+    { id: 't4', date: '2026-12-04', type: 'expense', amount: 45.5, accountId: 'us1', category: '軟體訂閱', createdAt: '' },
+    { id: 't5', date: '2026-12-05', type: 'expense', amount: 3500, accountId: 'jp1', category: '吃', createdAt: '' },
+  ];
+
+  const finGroups = computeFinanceSummaryByCurrency(accounts, txs, '2026-12');
+  assert.deepEqual(finGroups.map((g) => g.currency), ['TWD', 'USD', 'JPY']);
+  assert.deepEqual(finGroups[0], {
+    currency: 'TWD',
+    netWorth: 100000,
+    monthlyIncome: 50000,
+    monthlyExpense: 1000,
+    monthlyNet: 49000,
+  });
+  assert.deepEqual(finGroups[1], {
+    currency: 'USD',
+    netWorth: 2000,
+    monthlyIncome: 300,
+    monthlyExpense: 45.5,
+    monthlyNet: 254.5,
+  });
+  assert.deepEqual(finGroups[2], {
+    currency: 'JPY',
+    netWorth: 50000,
+    monthlyIncome: 0,
+    monthlyExpense: 3500,
+    monthlyNet: -3500,
+  });
+
+  // Donut breakdown filters strictly by currency when accountCurrencyMap is supplied
+  const curMap = new Map(accounts.map((a) => [a.id, a.currency]));
+  const twIncome = computeIncomeBreakdown(txs, '2026-12', 'TWD', curMap);
+  assert.equal(twIncome.totalIncome, 50000);
+  const usIncome = computeIncomeBreakdown(txs, '2026-12', 'USD', curMap);
+  assert.equal(usIncome.totalIncome, 300);
+
+  // Stock portfolio & day-trade grouped strictly by currency
+  const multiTrades: StockTrade[] = [
+    {
+      id: 'tw-b',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-12-10',
+      side: 'buy',
+      shares: 100,
+      price: 1000,
+      fee: 100,
+      tax: 0,
+      market: 'TW',
+      currency: 'TWD',
+      createdAt: '2026-12-10T01:00:00Z',
+    },
+    {
+      id: 'tw-s',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-12-10',
+      side: 'sell',
+      shares: 100,
+      price: 1010,
+      fee: 100,
+      tax: 150,
+      market: 'TW',
+      currency: 'TWD',
+      createdAt: '2026-12-10T02:00:00Z',
+    },
+    {
+      id: 'us-b',
+      symbol: 'AAPL',
+      name: 'Apple',
+      date: '2026-12-10',
+      side: 'buy',
+      shares: 2,
+      price: 200,
+      fee: 1,
+      tax: 0,
+      market: 'US',
+      currency: 'USD',
+      createdAt: '2026-12-10T03:00:00Z',
+    },
+    {
+      id: 'us-s',
+      symbol: 'AAPL',
+      name: 'Apple',
+      date: '2026-12-10',
+      side: 'sell',
+      shares: 1,
+      price: 210,
+      fee: 1,
+      tax: 0,
+      market: 'US',
+      currency: 'USD',
+      createdAt: '2026-12-10T04:00:00Z',
+    },
+  ];
+
+  const stockGroups = computeStockPortfolioByCurrency(multiTrades, {
+    [buildStockPriceKey('AAPL', 'USD')]: 220,
+  });
+  assert.deepEqual(stockGroups.groups.map((g) => g.currency), ['TWD', 'USD']);
+  assert.equal(stockGroups.groups[0].totalRealizedPnL, 650); // (101000-250)-(100000+100)
+  assert.equal(stockGroups.groups[0].totalInvested, 0);
+  // AAPL remaining 1 share: avgCost = 401/2 = 200.5; marketValue = 220; unrealized = 19.5; realized = (210-1)-200.5 = 8.5
+  assert.equal(stockGroups.groups[1].totalInvested, 200.5);
+  assert.equal(stockGroups.groups[1].totalMarketValue, 220);
+  assert.equal(stockGroups.groups[1].totalUnrealizedPnL, 19.5);
+  assert.equal(stockGroups.groups[1].totalRealizedPnL, 8.5);
+
+  const dtGroups = computeDayTradePnLByCurrency(multiTrades, '2026-12');
+  assert.deepEqual(dtGroups.currencies, ['TWD', 'USD']);
+  assert.equal(dtGroups.byCurrency.TWD.summary.netPnL, 650);
+  // AAPL day trade matched 1 share: (210-200) - (1 * 1/2) - 1 = 8.5
+  assert.equal(dtGroups.byCurrency.USD.summary.netPnL, 8.5);
+});
+
+test('cross-currency transfers credit toAmount and reverse cleanly, and same-currency transfers need no fxRate', () => {
+  const accounts: Account[] = [
+    { id: 'usd', name: '美金戶', type: '銀行活存', balance: 1000, currency: 'USD' },
+    { id: 'twd', name: '台幣戶', type: '銀行活存', balance: 50000, currency: 'TWD' },
+    { id: 'twd2', name: '台幣戶2', type: '銀行活存', balance: 10000, currency: 'TWD' },
+  ];
+
+  // Cross-currency transfer USD -> TWD at 32.155
+  const amount = 100;
+  const fxRate = 32.155;
+  const toAmount = roundMoney2(amount * fxRate);
+  assert.equal(toAmount, 3215.5);
+
+  const crossTx: Transaction = {
+    id: 'fx-1',
+    date: '2026-12-12',
+    type: 'transfer',
+    amount,
+    toAmount,
+    fxRate,
+    fee: 2,
+    accountId: 'usd',
+    toAccountId: 'twd',
+    category: '帳戶互轉',
+    createdAt: '',
+  };
+
+  const afterCross = applyTransactionsBatchToAccounts(accounts, [crossTx], 1);
+  assert.equal(afterCross.find((a) => a.id === 'usd')!.balance, 898); // 1000 - (100 + 2)
+  assert.equal(afterCross.find((a) => a.id === 'twd')!.balance, 53215.5);
+
+  const revertedCross = applyTransactionsBatchToAccounts(afterCross, [crossTx], -1);
+  assert.equal(revertedCross.find((a) => a.id === 'usd')!.balance, 1000);
+  assert.equal(revertedCross.find((a) => a.id === 'twd')!.balance, 50000);
+
+  // Same-currency transfer needs no toAmount or fxRate
+  const sameTx: Transaction = {
+    id: 'same-1',
+    date: '2026-12-13',
+    type: 'transfer',
+    amount: 3000,
+    fee: 15,
+    accountId: 'twd',
+    toAccountId: 'twd2',
+    category: '帳戶互轉',
+    createdAt: '',
+  };
+  const afterSame = applyTransactionToAccounts(accounts, sameTx, 1);
+  assert.equal(afterSame.find((a) => a.id === 'twd')!.balance, 46985);
+  assert.equal(afterSame.find((a) => a.id === 'twd2')!.balance, 13000);
+});
+
+test('US fractional shares, TW integer validation, JP lot warning, and market defaults work correctly', () => {
+  assert.deepEqual(getMarketDefaults('TW'), { currency: 'TWD', settleDays: 2 });
+  assert.deepEqual(getMarketDefaults('US'), { currency: 'USD', settleDays: 1 });
+  assert.deepEqual(getMarketDefaults('JP'), { currency: 'JPY', settleDays: 2 });
+
+  assert.equal(validateStockShares('0.5', 'TW').valid, false);
+  assert.deepEqual(validateStockShares('150', 'TW'), { valid: true, shares: 150 });
+  assert.deepEqual(validateStockShares('0.5', 'US'), { valid: true, shares: 0.5 });
+  assert.deepEqual(validateStockShares('1.25', 'JP'), { valid: true, shares: 1.25 });
+  assert.equal(validateStockShares('0', 'US').valid, false);
+
+  assert.equal(isJpNonLotWarning('JP', 50), true);
+  assert.equal(isJpNonLotWarning('JP', 150), true);
+  assert.equal(isJpNonLotWarning('JP', 100), false);
+  assert.equal(isJpNonLotWarning('JP', 300), false);
+  assert.equal(isJpNonLotWarning('US', 0.5), false);
+  assert.equal(isJpNonLotWarning('TW', 50), false);
+
+  const fracTrades: StockTrade[] = [
+    {
+      id: 'f1',
+      symbol: 'NVDA',
+      name: 'NVIDIA',
+      date: '2026-12-01',
+      side: 'buy',
+      shares: 1.25,
+      price: 120,
+      fee: 0.5,
+      tax: 0,
+      market: 'US',
+      currency: 'USD',
+      settleDays: 1,
+      createdAt: '2026-12-01T14:30:00Z',
+    },
+    {
+      id: 'f2',
+      symbol: 'NVDA',
+      name: 'NVIDIA',
+      date: '2026-12-05',
+      side: 'sell',
+      shares: 0.5,
+      price: 140,
+      fee: 0.2,
+      tax: 0,
+      market: 'US',
+      currency: 'USD',
+      settleDays: 1,
+      createdAt: '2026-12-05T14:30:00Z',
+    },
+  ];
+  const res = computeStockPortfolio(fracTrades, { [buildStockPriceKey('NVDA', 'USD')]: 150 });
+  assert.equal(res.holdings.length, 1);
+  // buyCost = 1.25*120 + 0.5 = 150.5; avgCost = 150.5/1.25 = 120.4
+  // sell 0.5: costBasisSold = 60.2; netProceeds = 70 - 0.2 = 69.8; realized = 9.6
+  // remaining: 0.75 shares, totalCost = 90.3; marketValue = 112.5; unrealized = 22.2
+  assert.equal(roundMoney2(res.holdings[0].shares), 0.75);
+  assert.equal(roundMoney2(res.holdings[0].avgCost), 120.4);
+  assert.equal(roundMoney2(res.holdings[0].totalInvested), 90.3);
+  assert.equal(roundMoney2(res.holdings[0].marketValue), 112.5);
+  assert.equal(roundMoney2(res.holdings[0].unrealizedPnL), 22.2);
+  assert.equal(roundMoney2(res.totalRealizedPnL), 9.6);
+});
+
+test('createLinkedStockTransactionPayload converts cross-currency trades rounded to 2 decimals and rejects missing fxRate', () => {
+  // Missing fxRate on USD trade -> TWD account returns null
+  assert.equal(
+    createLinkedStockTransactionPayload(
+      {
+        symbol: 'AAPL',
+        name: 'Apple',
+        date: '2026-12-01',
+        side: 'buy',
+        shares: 1.5,
+        price: 200.1,
+        fee: 1,
+        tax: 0,
+        currency: 'USD',
+        settleDays: 1,
+      },
+      'twd-sec',
+      'TWD'
+    ),
+    null
+  );
+
+  // fxRate <= 0 returns null
+  assert.equal(
+    createLinkedStockTransactionPayload(
+      {
+        symbol: 'AAPL',
+        name: 'Apple',
+        date: '2026-12-01',
+        side: 'buy',
+        shares: 1,
+        price: 200,
+        fee: 1,
+        tax: 0,
+        currency: 'USD',
+        fxRate: 0,
+        settleDays: 1,
+      },
+      'twd-sec',
+      'TWD'
+    ),
+    null
+  );
+
+  // Valid cross-currency FX conversion: (1.5 * 200.1 + 1) * 32.125 = 301.15 * 32.125 = 9674.44375 -> 9674.44
+  const linkedBuy = createLinkedStockTransactionPayload(
+    {
+      symbol: 'AAPL',
+      name: 'Apple',
+      date: '2026-12-01',
+      side: 'buy',
+      shares: 1.5,
+      price: 200.1,
+      fee: 1,
+      tax: 0,
+      currency: 'USD',
+      fxRate: 32.125,
+      settleDays: 1,
+    },
+    'twd-sec',
+    'TWD'
+  );
+  assert.ok(linkedBuy);
+  assert.equal(linkedBuy.amount, 9674.44);
+  assert.equal(linkedBuy.date, '2026-12-02');
+});
+
+test('compareStockTradesChronologically sorts regular before night and honors tradeTime on the same day, and legacy records default cleanly', () => {
+  const sameDay = [
+    { id: 'n2', date: '2026-12-10', session: 'night' as const, tradeTime: '22:30', createdAt: '2026-12-10T01:00:00Z' },
+    { id: 'r-notime', date: '2026-12-10', session: 'regular' as const, tradeTime: undefined, createdAt: '2026-12-10T02:00:00Z' },
+    { id: 'r2', date: '2026-12-10', session: 'regular' as const, tradeTime: '13:15', createdAt: '2026-12-10T03:00:00Z' },
+    { id: 'n1', date: '2026-12-10', session: 'night' as const, tradeTime: '20:00', createdAt: '2026-12-10T04:00:00Z' },
+    { id: 'r1', date: '2026-12-10', session: 'regular' as const, tradeTime: '09:05', createdAt: '2026-12-10T05:00:00Z' },
+  ];
+  const orderedIds = sameDay.slice().sort(compareStockTradesChronologically).map((t) => t.id);
+  assert.deepEqual(orderedIds, ['r1', 'r2', 'r-notime', 'n1', 'n2']);
+
+  // Legacy stock trades missing market/currency/fxRate/session/tradeTime default to TW/TWD/1/regular
+  const legacyTrade: StockTrade = {
+    id: 'leg-1',
+    symbol: '2330',
+    name: '台積電',
+    date: '2025-11-01',
+    side: 'buy',
+    shares: 100,
+    price: 950,
+    fee: 80,
+    tax: 0,
+    createdAt: '2025-11-01T09:00:00Z',
+  };
+  const legacyPortfolio = computeStockPortfolioByCurrency([legacyTrade], {});
+  assert.equal(legacyPortfolio.groups.length, 1);
+  assert.equal(legacyPortfolio.groups[0].currency, 'TWD');
+  assert.equal(legacyPortfolio.holdings[0].market, 'TW');
+  assert.equal(legacyPortfolio.holdings[0].currency, 'TWD');
+  assert.equal(legacyPortfolio.holdings[0].totalInvested, 95080);
+});

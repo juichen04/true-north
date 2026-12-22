@@ -10,21 +10,26 @@ import { useEffect, useMemo, useState } from 'react';
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
 import type { CategoryKind, Transaction } from '../types/lifeos';
 import {
-  formatCurrency,
+  DEFAULT_CURRENCY,
+  formatMoney,
   formatMonthLabel,
   getFallbackCategoryName,
   isBalanceSystemCategory,
+  normalizeCurrencyCode,
+  resolveTransactionCurrency,
   type ExpenseCategorySlice,
 } from '../utils/financeMath';
 
 interface ExpenseDonutCardProps {
   kind?: CategoryKind;
+  currency?: string;
   monthFilter: string;
   slices: ExpenseCategorySlice[];
   totalExpense?: number;
   totalAmount?: number;
   transactions: Transaction[];
   accountNameMap: Map<string, string>;
+  accountCurrencyMap?: Map<string, string>;
   expenseCategories?: string[];
   categories?: string[];
   selectedCategory?: string | null;
@@ -36,12 +41,14 @@ interface ExpenseDonutCardProps {
 
 export function ExpenseDonutCard({
   kind = 'expense',
+  currency = DEFAULT_CURRENCY,
   monthFilter,
   slices,
   totalExpense,
   totalAmount,
   transactions,
   accountNameMap,
+  accountCurrencyMap,
   expenseCategories,
   categories,
   selectedCategory,
@@ -60,6 +67,7 @@ export function ExpenseDonutCard({
   const isIncome = kind === 'income';
   const kindLabel = isIncome ? '收入' : '支出';
   const otherKindLabel = isIncome ? '支出' : '收入';
+  const resolvedCurrency = normalizeCurrencyCode(currency);
   const fallbackCategory = getFallbackCategoryName(kind);
   const resolvedTotal = totalAmount ?? totalExpense ?? 0;
   const resolvedCategories = useMemo(
@@ -83,6 +91,12 @@ export function ExpenseDonutCard({
         if (tx.type !== kind) return false;
         if (!tx.date.startsWith(monthFilter)) return false;
         if (isBalanceSystemCategory(tx.category)) return false;
+        if (
+          accountCurrencyMap &&
+          resolveTransactionCurrency(tx, accountCurrencyMap) !== resolvedCurrency
+        ) {
+          return false;
+        }
         const cat = (tx.category || '').trim() || fallbackCategory;
         return cat === detailCategory;
       })
@@ -90,7 +104,15 @@ export function ExpenseDonutCard({
         if (a.date !== b.date) return b.date.localeCompare(a.date);
         return b.createdAt.localeCompare(a.createdAt);
       });
-  }, [transactions, kind, monthFilter, fallbackCategory, detailCategory]);
+  }, [
+    transactions,
+    kind,
+    monthFilter,
+    fallbackCategory,
+    detailCategory,
+    accountCurrencyMap,
+    resolvedCurrency,
+  ]);
 
   const detailTotal = useMemo(
     () => detailTransactions.reduce((sum, tx) => sum + tx.amount, 0),
@@ -178,10 +200,10 @@ export function ExpenseDonutCard({
       <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-200">
         <div>
           <h2 className="text-base font-semibold text-slate-900">
-            當月{kindLabel}分類分析
+            當月{kindLabel}分類分析（{resolvedCurrency}）
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            {formatMonthLabel(monthFilter)} · 僅統計{kindLabel}項目（已排除帳戶互轉、{otherKindLabel}與餘額調整）· 點擊分類可檢視明細與備註
+            {formatMonthLabel(monthFilter)} · {resolvedCurrency} · 僅統計{kindLabel}項目（已排除帳戶互轉、{otherKindLabel}與餘額調整）· 點擊分類可檢視明細與備註
           </p>
         </div>
 
@@ -260,7 +282,7 @@ export function ExpenseDonutCard({
                     const num = Number(value || 0);
                     const pct = props?.payload?.percentage ?? 0;
                     return [
-                      `${formatCurrency(num)} (${pct.toFixed(1)}%)`,
+                      `${formatMoney(num, resolvedCurrency)} (${pct.toFixed(1)}%)`,
                       props?.payload?.category ?? '',
                     ];
                   }}
@@ -283,7 +305,7 @@ export function ExpenseDonutCard({
                 {activeSlice ? activeSlice.category : `當月總${kindLabel}`}
               </span>
               <span className="mt-0.5 text-lg font-semibold font-mono tabular-nums text-slate-900">
-                {formatCurrency(activeSlice ? activeSlice.amount : resolvedTotal)}
+                {formatMoney(activeSlice ? activeSlice.amount : resolvedTotal, resolvedCurrency)}
               </span>
               {activeSlice && (
                 <span className="text-xs font-mono tabular-nums text-slate-500">
@@ -330,7 +352,7 @@ export function ExpenseDonutCard({
 
                   <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums">
                     <span className="text-sm font-semibold text-slate-900">
-                      {formatCurrency(slice.amount)}
+                      {formatMoney(slice.amount, resolvedCurrency)}
                     </span>
                     <span className="w-14 text-right text-xs text-slate-500">
                       {slice.percentage.toFixed(1)}%
@@ -378,8 +400,8 @@ export function ExpenseDonutCard({
                     「{detailCategory}」{kindLabel}詳細記錄
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-                    {formatMonthLabel(monthFilter)} · 共 {detailTransactions.length}{' '}
-                    筆 · 合計 {formatCurrency(detailTotal)}
+                    {formatMonthLabel(monthFilter)} · {resolvedCurrency} · 共 {detailTransactions.length}{' '}
+                    筆 · 合計 {formatMoney(detailTotal, resolvedCurrency)}
                   </p>
                 </div>
               </div>
@@ -551,8 +573,8 @@ export function ExpenseDonutCard({
                             }`}
                           >
                             {isIncome
-                              ? formatCurrency(tx.amount, true)
-                              : `-${formatCurrency(tx.amount)}`}
+                              ? formatMoney(tx.amount, resolvedCurrency, true)
+                              : `-${formatMoney(tx.amount, resolvedCurrency)}`}
                           </td>
                           <td className="px-4 py-3 text-center whitespace-nowrap">
                             {isEditMode ? (
@@ -591,7 +613,7 @@ export function ExpenseDonutCard({
               <span className="text-xs text-slate-500 font-mono tabular-nums">
                 小計：{detailTransactions.length} 筆 ·{' '}
                 <strong className="text-slate-900">
-                  {formatCurrency(detailTotal)}
+                  {formatMoney(detailTotal, resolvedCurrency)}
                 </strong>
               </span>
               <button

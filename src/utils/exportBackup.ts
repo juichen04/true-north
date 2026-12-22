@@ -168,7 +168,7 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
         parsedCreditLimit >= 0
           ? { creditLimit: parsedCreditLimit }
           : {}),
-        currency: String(item.currency || 'TWD'),
+        currency: String(item.currency || 'TWD').trim().toUpperCase() || 'TWD',
         note: String(item.note ?? ''),
       };
     });
@@ -196,11 +196,26 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
       const toAccountName =
         type === 'transfer' && item.toAccountName ? String(item.toAccountName) : undefined;
 
+      const rawToAmount =
+        type === 'transfer' && item.toAmount != null && item.toAmount !== ''
+          ? Number(item.toAmount)
+          : undefined;
+      const rawFxRate =
+        item.fxRate != null && item.fxRate !== ''
+          ? Number(item.fxRate)
+          : undefined;
+
       return {
         id: String(item.id || `imp-tx-${idx}`),
         date: String(item.date ?? '').slice(0, 10),
         type,
         amount: Number.isFinite(amount) ? amount : 0,
+        ...(rawToAmount !== undefined && Number.isFinite(rawToAmount) && rawToAmount > 0
+          ? { toAmount: rawToAmount }
+          : {}),
+        ...(rawFxRate !== undefined && Number.isFinite(rawFxRate) && rawFxRate > 0
+          ? { fxRate: rawFxRate }
+          : {}),
         fee: Math.max(0, Number(item.fee ?? 0) || 0),
         accountId,
         ...(accountName ? { accountName } : {}),
@@ -275,6 +290,21 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
       const rawSide = String(item.side ?? 'buy') as StockSide;
       const shares = Number(item.shares ?? 0);
       const price = Number(item.price ?? 0);
+      const rawMarket = String(item.market ?? 'TW').trim().toUpperCase();
+      const market: StockTrade['market'] =
+        rawMarket === 'US' || rawMarket === 'JP' || rawMarket === 'OTHER'
+          ? rawMarket
+          : 'TW';
+      const currency = String(item.currency ?? 'TWD').trim().toUpperCase() || 'TWD';
+      const rawFx = Number(item.fxRate ?? item.fx_rate ?? 1);
+      const fxRate = Number.isFinite(rawFx) && rawFx > 0 ? rawFx : 1;
+      const rawSession = String(item.session ?? 'regular').trim().toLowerCase();
+      const session: StockTrade['session'] = rawSession === 'night' ? 'night' : 'regular';
+      const rawTradeTime =
+        typeof (item.tradeTime ?? item.trade_time) === 'string' &&
+        String(item.tradeTime ?? item.trade_time).trim()
+          ? String(item.tradeTime ?? item.trade_time).trim().slice(0, 5)
+          : undefined;
       return {
         id: String(item.id || `imp-st-${idx}`),
         symbol: String(item.symbol ?? '').trim().toUpperCase(),
@@ -286,6 +316,11 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
         fee: Math.max(0, Number(item.fee ?? 0) || 0),
         tax: Math.max(0, Number(item.tax ?? 0) || 0),
         settleDays: Number(item.settleDays ?? item.settle_days) === 1 ? (1 as const) : (2 as const),
+        market,
+        currency,
+        fxRate,
+        ...(rawTradeTime ? { tradeTime: rawTradeTime } : {}),
+        session,
         note: String(item.note ?? ''),
         createdAt: String(item.createdAt || nowIso),
       };

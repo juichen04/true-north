@@ -1,9 +1,16 @@
 import type { StockTrade } from '../types/lifeos';
+import {
+  DEFAULT_CURRENCY,
+  formatMoney,
+  getCurrencyLabelOrder,
+  normalizeCurrencyCode,
+} from './financeMath';
 
 export interface DayTradeItem {
   date: string;
   symbol: string;
   name: string;
+  currency?: string;
   buyShares: number;
   sellShares: number;
   matchedShares: number;
@@ -49,15 +56,11 @@ export function round2(value: number): number {
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-export function formatDayTradeIntCurrency(value: number): string {
-  const rounded = Math.round(value);
-  const safe = Object.is(rounded, -0) ? 0 : rounded;
-  const absFormatted = Math.abs(safe).toLocaleString('zh-TW', {
-    maximumFractionDigits: 0,
-  });
-  if (safe > 0) return `+$${absFormatted}`;
-  if (safe < 0) return `-$${absFormatted}`;
-  return '$0';
+export function formatDayTradeIntCurrency(
+  value: number,
+  currency = DEFAULT_CURRENCY
+): string {
+  return formatMoney(value, currency, true);
 }
 
 export function formatDayTradeAvgPrice(value: number): string {
@@ -83,6 +86,7 @@ export function computeDayTradePnL(
     date: string;
     symbol: string;
     name: string;
+    currency: string;
     buyShares: number;
     buyGross: number;
     buyFee: number;
@@ -108,11 +112,13 @@ export function computeDayTradePnL(
     }
 
     const sym = t.symbol.trim().toUpperCase();
-    const key = `${t.date}\u0000${sym}`;
+    const cur = normalizeCurrencyCode(t.currency);
+    const key = `${t.date}\u0000${sym}\u0000${cur}`;
     const bucket = buckets.get(key) ?? {
       date: t.date,
       symbol: sym,
       name: t.name?.trim() || sym,
+      currency: cur,
       buyShares: 0,
       buyGross: 0,
       buyFee: 0,
@@ -163,6 +169,7 @@ export function computeDayTradePnL(
       date: b.date,
       symbol: b.symbol,
       name: b.name,
+      currency: b.currency,
       buyShares: b.buyShares,
       sellShares: b.sellShares,
       matchedShares,
@@ -250,6 +257,35 @@ export function computeDayTradePnL(
       winRate,
     },
   };
+}
+
+/**
+ * Computes day-trade P&L strictly grouped by trade currency without cross-currency summing.
+ */
+export function computeDayTradePnLByCurrency(
+  trades: StockTrade[],
+  monthFilter?: string
+): {
+  currencies: string[];
+  byCurrency: Record<string, DayTradePnLResult>;
+} {
+  const grouped = new Map<string, StockTrade[]>();
+  for (const t of trades) {
+    if (t.side !== 'buy' && t.side !== 'sell') continue;
+    const cur = normalizeCurrencyCode(t.currency);
+    const list = grouped.get(cur) ?? [];
+    list.push(t);
+    grouped.set(cur, list);
+  }
+
+  const currencies = getCurrencyLabelOrder(
+    grouped.size > 0 ? Array.from(grouped.keys()) : [DEFAULT_CURRENCY]
+  );
+  const byCurrency: Record<string, DayTradePnLResult> = {};
+  for (const code of currencies) {
+    byCurrency[code] = computeDayTradePnL(grouped.get(code) ?? [], monthFilter);
+  }
+  return { currencies, byCurrency };
 }
 
 /**

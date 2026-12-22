@@ -67,7 +67,9 @@ export interface Transaction {
   id: string;
   date: string; // YYYY-MM-DD
   type: TransactionType;
-  amount: number; // positive number
+  amount: number; // positive number (source amount for transfer)
+  toAmount?: number; // destination credited amount for cross-currency transfer
+  fxRate?: number; // exchange rate (1 source currency = fxRate destination currency)
   fee?: number; // transfer fee deducted from source account
   accountId: string | null; // primary account (or source account for transfer), null if deleted
   accountName?: string; // snapshot of primary/source account name
@@ -81,6 +83,10 @@ export interface Transaction {
 
 export type StockSide = 'buy' | 'sell' | 'dividend';
 
+export type StockMarket = 'TW' | 'US' | 'JP' | 'OTHER';
+
+export type StockSession = 'regular' | 'night';
+
 export interface StockTrade {
   id: string;
   symbol: string; // e.g. '2330'
@@ -92,6 +98,11 @@ export interface StockTrade {
   fee: number;
   tax: number;
   settleDays?: 1 | 2;
+  market?: StockMarket;
+  currency?: string;
+  fxRate?: number;
+  tradeTime?: string; // HH:MM or HH:MM:SS (optional)
+  session?: StockSession;
   note?: string;
   createdAt: string;
 }
@@ -104,6 +115,8 @@ export interface StockSetting {
 export interface StockHolding {
   symbol: string;
   name: string;
+  market: StockMarket;
+  currency: string;
   shares: number;
   avgCost: number;
   totalInvested: number;

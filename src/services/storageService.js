@@ -430,11 +430,19 @@ function isMissingColumnError(error, colName) {
 }
 
 function mapTransactionRow(row) {
+  const toAmountRaw = row.to_amount;
+  const fxRateRaw = row.fx_rate;
   return {
     id: row.id,
     date: row.date,
     type: row.type,
     amount: Number(row.amount),
+    ...(row.type === 'transfer' && toAmountRaw != null && Number.isFinite(Number(toAmountRaw))
+      ? { toAmount: Number(toAmountRaw) }
+      : {}),
+    ...(fxRateRaw != null && Number.isFinite(Number(fxRateRaw))
+      ? { fxRate: Number(fxRateRaw) }
+      : {}),
     fee: Number(row.fee ?? 0),
     accountId: row.account_id ?? null,
     accountName: row.account_name || undefined,
@@ -445,6 +453,43 @@ function mapTransactionRow(row) {
     toAccountName: row.to_account_name || undefined,
     stockTradeId: row.stock_trade_id ?? undefined,
     category: row.category,
+    note: row.note ?? '',
+    createdAt: row.created_at,
+  };
+}
+
+function mapStockRow(row) {
+  const rawMarket = String(row.market ?? 'TW').trim().toUpperCase();
+  const market =
+    rawMarket === 'US' || rawMarket === 'JP' || rawMarket === 'OTHER'
+      ? rawMarket
+      : 'TW';
+  const rawCurrency = String(row.currency ?? 'TWD').trim().toUpperCase() || 'TWD';
+  const rawFxRate = Number(row.fx_rate);
+  const fxRate = Number.isFinite(rawFxRate) && rawFxRate > 0 ? rawFxRate : 1;
+  const rawSession = String(row.session ?? 'regular').trim().toLowerCase();
+  const session = rawSession === 'night' ? 'night' : 'regular';
+  const rawTime =
+    typeof row.trade_time === 'string' && row.trade_time.trim()
+      ? row.trade_time.trim().slice(0, 5)
+      : undefined;
+
+  return {
+    id: row.id,
+    symbol: row.symbol,
+    name: row.name,
+    date: row.date,
+    side: row.side,
+    shares: Number(row.shares),
+    price: Number(row.price),
+    fee: Number(row.fee ?? 0),
+    tax: Number(row.tax ?? 0),
+    settleDays: Number(row.settle_days) === 1 ? 1 : 2,
+    market,
+    currency: rawCurrency,
+    fxRate,
+    ...(rawTime ? { tradeTime: rawTime } : {}),
+    session,
     note: row.note ?? '',
     createdAt: row.created_at,
   };
@@ -699,20 +744,7 @@ export const storageService = {
         completed: Boolean(row.completed),
         createdAt: row.created_at,
       })),
-      stockTrades: (stocksRes.data ?? []).map((row) => ({
-        id: row.id,
-        symbol: row.symbol,
-        name: row.name,
-        date: row.date,
-        side: row.side,
-        shares: Number(row.shares),
-        price: Number(row.price),
-        fee: Number(row.fee ?? 0),
-        tax: Number(row.tax ?? 0),
-        settleDays: Number(row.settle_days) === 1 ? 1 : 2,
-        note: row.note ?? '',
-        createdAt: row.created_at,
-      })),
+      stockTrades: (stocksRes.data ?? []).map(mapStockRow),
       stockPrices,
       stockSettings,
       reflections,
@@ -1185,6 +1217,14 @@ export const storageService = {
         user_id: userId,
         type: tx.type,
         amount: tx.amount,
+        to_amount:
+          tx.type === 'transfer' && tx.toAmount != null && Number.isFinite(Number(tx.toAmount))
+            ? Number(tx.toAmount)
+            : null,
+        fx_rate:
+          tx.fxRate != null && Number.isFinite(Number(tx.fxRate)) && Number(tx.fxRate) > 0
+            ? Number(tx.fxRate)
+            : 1,
         fee: tx.fee ?? 0,
         account_id: tx.accountId ?? null,
         account_name: tx.accountName || null,
@@ -1223,6 +1263,14 @@ export const storageService = {
       user_id: userId,
       type: tx.type,
       amount: tx.amount,
+      to_amount:
+        tx.type === 'transfer' && tx.toAmount != null && Number.isFinite(Number(tx.toAmount))
+          ? Number(tx.toAmount)
+          : null,
+      fx_rate:
+        tx.fxRate != null && Number.isFinite(Number(tx.fxRate)) && Number(tx.fxRate) > 0
+          ? Number(tx.fxRate)
+          : 1,
       fee: tx.fee ?? 0,
       account_id: tx.accountId ?? null,
       account_name: tx.accountName || null,
@@ -1266,6 +1314,14 @@ export const storageService = {
       date: tx.date,
       type: tx.type,
       amount: tx.amount,
+      to_amount:
+        tx.type === 'transfer' && tx.toAmount != null && Number.isFinite(Number(tx.toAmount))
+          ? Number(tx.toAmount)
+          : null,
+      fx_rate:
+        tx.fxRate != null && Number.isFinite(Number(tx.fxRate)) && Number(tx.fxRate) > 0
+          ? Number(tx.fxRate)
+          : 1,
       fee: tx.type === 'transfer' ? tx.fee ?? 0 : 0,
       account_id: tx.accountId ?? null,
       to_account_id: tx.type === 'transfer' ? tx.toAccountId ?? null : null,
@@ -1359,25 +1415,20 @@ export const storageService = {
         fee: trade.fee ?? 0,
         tax: trade.tax ?? 0,
         settle_days: Number(trade.settleDays) === 1 ? 1 : 2,
+        market: trade.market || 'TW',
+        currency: String(trade.currency || 'TWD').trim().toUpperCase() || 'TWD',
+        fx_rate:
+          trade.fxRate != null && Number.isFinite(Number(trade.fxRate)) && Number(trade.fxRate) > 0
+            ? Number(trade.fxRate)
+            : 1,
+        trade_time: trade.tradeTime ? String(trade.tradeTime).trim() : null,
+        session: trade.session === 'night' ? 'night' : 'regular',
         note: trade.note || '',
       })
       .select()
       .single();
     if (error) throw error;
-    return {
-      id: data.id,
-      symbol: data.symbol,
-      name: data.name,
-      date: data.date,
-      side: data.side,
-      shares: Number(data.shares),
-      price: Number(data.price),
-      fee: Number(data.fee ?? 0),
-      tax: Number(data.tax ?? 0),
-      settleDays: Number(data.settle_days) === 1 ? 1 : 2,
-      note: data.note ?? '',
-      createdAt: data.created_at,
-    };
+    return mapStockRow(data);
   },
 
   /**
@@ -1408,6 +1459,14 @@ export const storageService = {
         fee: trade.fee ?? 0,
         tax: trade.tax ?? 0,
         settle_days: Number(trade.settleDays) === 1 ? 1 : 2,
+        market: trade.market || 'TW',
+        currency: String(trade.currency || 'TWD').trim().toUpperCase() || 'TWD',
+        fx_rate:
+          trade.fxRate != null && Number.isFinite(Number(trade.fxRate)) && Number(trade.fxRate) > 0
+            ? Number(trade.fxRate)
+            : 1,
+        trade_time: trade.tradeTime ? String(trade.tradeTime).trim() : null,
+        session: trade.session === 'night' ? 'night' : 'regular',
         note: trade.note || '',
       })
       .eq('id', id)
@@ -1416,20 +1475,7 @@ export const storageService = {
       .single();
 
     if (error) throw error;
-    return {
-      id: data.id,
-      symbol: data.symbol,
-      name: data.name,
-      date: data.date,
-      side: data.side,
-      shares: Number(data.shares),
-      price: Number(data.price),
-      fee: Number(data.fee ?? 0),
-      tax: Number(data.tax ?? 0),
-      settleDays: Number(data.settle_days) === 1 ? 1 : 2,
-      note: data.note ?? '',
-      createdAt: data.created_at,
-    };
+    return mapStockRow(data);
   },
 
   /**
@@ -1817,7 +1863,11 @@ export const storageService = {
           txDeltaByAccId.set(tx.accountId, (txDeltaByAccId.get(tx.accountId) ?? 0) - (tx.amount + fee));
         }
         if (tx.toAccountId) {
-          txDeltaByAccId.set(tx.toAccountId, (txDeltaByAccId.get(tx.toAccountId) ?? 0) + tx.amount);
+          const destAmount =
+            tx.toAmount != null && Number.isFinite(Number(tx.toAmount))
+              ? Number(tx.toAmount)
+              : tx.amount;
+          txDeltaByAccId.set(tx.toAccountId, (txDeltaByAccId.get(tx.toAccountId) ?? 0) + destAmount);
         }
       }
     }
@@ -1885,6 +1935,14 @@ export const storageService = {
         fee: st.fee ?? 0,
         tax: st.tax ?? 0,
         settle_days: Number(st.settleDays) === 1 ? 1 : 2,
+        market: st.market || 'TW',
+        currency: String(st.currency || 'TWD').trim().toUpperCase() || 'TWD',
+        fx_rate:
+          st.fxRate != null && Number.isFinite(Number(st.fxRate)) && Number(st.fxRate) > 0
+            ? Number(st.fxRate)
+            : 1,
+        trade_time: st.tradeTime ? String(st.tradeTime).trim() : null,
+        session: st.session === 'night' ? 'night' : 'regular',
         note: st.note || '',
       };
     });
@@ -1907,6 +1965,14 @@ export const storageService = {
         user_id: userId,
         type: tx.type,
         amount: tx.amount,
+        to_amount:
+          tx.type === 'transfer' && tx.toAmount != null && Number.isFinite(Number(tx.toAmount))
+            ? Number(tx.toAmount)
+            : null,
+        fx_rate:
+          tx.fxRate != null && Number.isFinite(Number(tx.fxRate)) && Number(tx.fxRate) > 0
+            ? Number(tx.fxRate)
+            : 1,
         fee: tx.type === 'transfer' ? tx.fee ?? 0 : 0,
         account_id: mappedAccId,
         account_name: tx.accountName || null,

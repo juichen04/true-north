@@ -843,8 +843,15 @@ export default function App() {
       const userId = sessionUser?.id ?? null;
       const saved = await storageService.createStockTrade(trade, userId);
 
+      const linkedAccount = linkedAccountId
+        ? data.accounts.find((a) => a.id === linkedAccountId)
+        : undefined;
       const rawLinkedPayload = linkedAccountId
-        ? createLinkedStockTransactionPayload(saved, linkedAccountId)
+        ? createLinkedStockTransactionPayload(
+            saved,
+            linkedAccountId,
+            linkedAccount?.currency
+          )
         : null;
       const linkedPayload = rawLinkedPayload
         ? enrichTxAccountNames(rawLinkedPayload)
@@ -907,11 +914,15 @@ export default function App() {
       if (useCloud && userId) {
         let nextLinkedTx: Transaction | null = null;
         let removedLinkedId: string | null = null;
+        const linkedAccount = linkedAccountId
+          ? data.accounts.find((a) => a.id === linkedAccountId)
+          : undefined;
 
         if (existingLinkedTx && linkedAccountId) {
           const rawPayload = createLinkedStockTransactionPayload(
             updated,
-            linkedAccountId
+            linkedAccountId,
+            linkedAccount?.currency
           );
           const linkedPayload = rawPayload ? enrichTxAccountNames(rawPayload) : null;
           if (linkedPayload) {
@@ -930,7 +941,8 @@ export default function App() {
         } else if (!existingLinkedTx && linkedAccountId) {
           const rawPayload = createLinkedStockTransactionPayload(
             updated,
-            linkedAccountId
+            linkedAccountId,
+            linkedAccount?.currency
           );
           const linkedPayload = rawPayload ? enrichTxAccountNames(rawPayload) : null;
           if (linkedPayload) {
@@ -964,9 +976,11 @@ export default function App() {
       } else {
         let newLinkedTx: Transaction | null = null;
         if (!existingLinkedTx && linkedAccountId) {
+          const linkedAccount = data.accounts.find((a) => a.id === linkedAccountId);
           const linkedPayload = createLinkedStockTransactionPayload(
             updated,
-            linkedAccountId
+            linkedAccountId,
+            linkedAccount?.currency
           );
           if (linkedPayload) {
             newLinkedTx = await storageService.createTransaction(linkedPayload, null);

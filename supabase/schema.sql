@@ -37,6 +37,11 @@ CREATE TABLE IF NOT EXISTS public.stocks (
   fee NUMERIC NOT NULL DEFAULT 0 CHECK (fee >= 0),
   tax NUMERIC NOT NULL DEFAULT 0 CHECK (tax >= 0),
   settle_days INTEGER NOT NULL DEFAULT 2 CHECK (settle_days IN (1, 2)),
+  market TEXT NOT NULL DEFAULT 'TW' CHECK (market IN ('TW', 'US', 'JP', 'OTHER')),
+  currency TEXT NOT NULL DEFAULT 'TWD',
+  fx_rate NUMERIC NOT NULL DEFAULT 1 CHECK (fx_rate > 0),
+  trade_time TIME,
+  session TEXT NOT NULL DEFAULT 'regular' CHECK (session IN ('regular', 'night')),
   note TEXT DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -47,6 +52,8 @@ CREATE TABLE IF NOT EXISTS public.transactions (
   user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
   type TEXT NOT NULL CHECK (type IN ('expense', 'income', 'transfer')),
   amount NUMERIC NOT NULL CHECK (amount > 0),
+  to_amount NUMERIC CHECK (to_amount IS NULL OR to_amount > 0),
+  fx_rate NUMERIC DEFAULT 1 CHECK (fx_rate IS NULL OR fx_rate > 0),
   fee NUMERIC NOT NULL DEFAULT 0 CHECK (fee >= 0),
   account_id UUID REFERENCES public.accounts(id) ON DELETE SET NULL,
   account_name TEXT,
@@ -196,10 +203,17 @@ BEGIN
   END IF;
 END $$;
 
+ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'TWD';
+UPDATE public.accounts
+SET currency = 'TWD'
+WHERE currency IS NULL OR btrim(currency) = '';
+
 -- transactions 補齊欄位與帳戶刪除保留快照遷移
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS type TEXT;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS amount NUMERIC;
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS to_amount NUMERIC;
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS fx_rate NUMERIC DEFAULT 1;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS fee NUMERIC NOT NULL DEFAULT 0;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS account_id UUID;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS account_name TEXT;
@@ -210,6 +224,29 @@ ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS category TEXT;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS date DATE;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS note TEXT DEFAULT '';
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+DO $$
+DECLARE
+  r RECORD;
+BEGIN
+  FOR r IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'public.transactions'::regclass
+      AND contype = 'c'
+      AND (
+        pg_get_constraintdef(oid) ILIKE '%to_amount%'
+        OR pg_get_constraintdef(oid) ILIKE '%fx_rate%'
+      )
+  LOOP
+    EXECUTE format('ALTER TABLE public.transactions DROP CONSTRAINT %I', r.conname);
+  END LOOP;
+
+  ALTER TABLE public.transactions
+    ADD CONSTRAINT transactions_to_amount_check CHECK (to_amount IS NULL OR to_amount > 0);
+  ALTER TABLE public.transactions
+    ADD CONSTRAINT transactions_fx_rate_check CHECK (fx_rate IS NULL OR fx_rate > 0);
+END $$;
 
 ALTER TABLE public.transactions ALTER COLUMN account_id DROP NOT NULL;
 
@@ -290,6 +327,11 @@ ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS price NUMERIC;
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS fee NUMERIC NOT NULL DEFAULT 0;
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS tax NUMERIC NOT NULL DEFAULT 0;
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS settle_days INTEGER NOT NULL DEFAULT 2;
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS market TEXT NOT NULL DEFAULT 'TW';
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'TWD';
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS fx_rate NUMERIC NOT NULL DEFAULT 1;
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS trade_time TIME;
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS session TEXT NOT NULL DEFAULT 'regular';
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS note TEXT DEFAULT '';
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
@@ -297,8 +339,32 @@ UPDATE public.stocks
 SET settle_days = 2
 WHERE settle_days IS NULL OR settle_days NOT IN (1, 2);
 
+UPDATE public.stocks
+SET market = 'TW'
+WHERE market IS NULL OR market NOT IN ('TW', 'US', 'JP', 'OTHER');
+
+UPDATE public.stocks
+SET currency = 'TWD'
+WHERE currency IS NULL OR btrim(currency) = '';
+
+UPDATE public.stocks
+SET fx_rate = 1
+WHERE fx_rate IS NULL OR fx_rate <= 0;
+
+UPDATE public.stocks
+SET session = 'regular'
+WHERE session IS NULL OR session NOT IN ('regular', 'night');
+
 ALTER TABLE public.stocks ALTER COLUMN settle_days SET DEFAULT 2;
 ALTER TABLE public.stocks ALTER COLUMN settle_days SET NOT NULL;
+ALTER TABLE public.stocks ALTER COLUMN market SET DEFAULT 'TW';
+ALTER TABLE public.stocks ALTER COLUMN market SET NOT NULL;
+ALTER TABLE public.stocks ALTER COLUMN currency SET DEFAULT 'TWD';
+ALTER TABLE public.stocks ALTER COLUMN currency SET NOT NULL;
+ALTER TABLE public.stocks ALTER COLUMN fx_rate SET DEFAULT 1;
+ALTER TABLE public.stocks ALTER COLUMN fx_rate SET NOT NULL;
+ALTER TABLE public.stocks ALTER COLUMN session SET DEFAULT 'regular';
+ALTER TABLE public.stocks ALTER COLUMN session SET NOT NULL;
 
 -- 升級 stocks.side CHECK 約束以支援現金股利 ('dividend')
 DO $$
@@ -319,7 +385,7 @@ BEGIN
     ADD CONSTRAINT stocks_side_check CHECK (side IN ('buy', 'sell', 'dividend'));
 END $$;
 
--- 升級 stocks.settle_days CHECK 約束（限定 T+1 或 T+2）
+-- 升級 stocks.settle_days / market / fx_rate / session CHECK 約束
 DO $$
 DECLARE
   r RECORD;
@@ -329,13 +395,24 @@ BEGIN
     FROM pg_constraint
     WHERE conrelid = 'public.stocks'::regclass
       AND contype = 'c'
-      AND pg_get_constraintdef(oid) ILIKE '%settle_days%'
+      AND (
+        pg_get_constraintdef(oid) ILIKE '%settle_days%'
+        OR pg_get_constraintdef(oid) ILIKE '%market%'
+        OR pg_get_constraintdef(oid) ILIKE '%fx_rate%'
+        OR pg_get_constraintdef(oid) ILIKE '%session%'
+      )
   LOOP
     EXECUTE format('ALTER TABLE public.stocks DROP CONSTRAINT %I', r.conname);
   END LOOP;
 
   ALTER TABLE public.stocks
     ADD CONSTRAINT stocks_settle_days_check CHECK (settle_days IN (1, 2));
+  ALTER TABLE public.stocks
+    ADD CONSTRAINT stocks_market_check CHECK (market IN ('TW', 'US', 'JP', 'OTHER'));
+  ALTER TABLE public.stocks
+    ADD CONSTRAINT stocks_fx_rate_check CHECK (fx_rate > 0);
+  ALTER TABLE public.stocks
+    ADD CONSTRAINT stocks_session_check CHECK (session IN ('regular', 'night'));
 END $$;
 
 -- stock_prices 補齊欄位
@@ -606,6 +683,7 @@ BEGIN
   IF TG_OP = 'UPDATE'
      AND OLD.type IS NOT DISTINCT FROM NEW.type
      AND OLD.amount IS NOT DISTINCT FROM NEW.amount
+     AND OLD.to_amount IS NOT DISTINCT FROM NEW.to_amount
      AND OLD.fee IS NOT DISTINCT FROM NEW.fee
      AND OLD.account_id IS NOT DISTINCT FROM NEW.account_id
      AND OLD.to_account_id IS NOT DISTINCT FROM NEW.to_account_id
@@ -636,7 +714,7 @@ BEGIN
 
       IF OLD.to_account_id IS NOT NULL THEN
         UPDATE public.accounts
-        SET balance = COALESCE(balance, 0) - COALESCE(OLD.amount, 0)
+        SET balance = COALESCE(balance, 0) - COALESCE(OLD.to_amount, OLD.amount, 0)
         WHERE id = OLD.to_account_id AND user_id = OLD.user_id;
       END IF;
     END IF;
@@ -665,7 +743,7 @@ BEGIN
 
       IF NEW.to_account_id IS NOT NULL THEN
         UPDATE public.accounts
-        SET balance = COALESCE(balance, 0) + COALESCE(NEW.amount, 0)
+        SET balance = COALESCE(balance, 0) + COALESCE(NEW.to_amount, NEW.amount, 0)
         WHERE id = NEW.to_account_id AND user_id = NEW.user_id;
       END IF;
     END IF;

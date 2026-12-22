@@ -3,10 +3,142 @@ import type {
   CategoryKind,
   FinanceCategory,
   StockHolding,
+  StockMarket,
+  StockSession,
   StockSide,
   StockTrade,
   Transaction,
 } from '../types/lifeos';
+
+export const PRESET_CURRENCIES = ['TWD', 'USD', 'JPY', 'HKD', 'CNY', 'EUR'] as const;
+export const DEFAULT_CURRENCY = 'TWD';
+
+export const STOCK_MARKET_OPTIONS: ReadonlyArray<{
+  value: StockMarket;
+  label: string;
+  defaultCurrency: string;
+  defaultSettleDays: 1 | 2;
+}> = [
+  { value: 'TW', label: 'TW 台股', defaultCurrency: 'TWD', defaultSettleDays: 2 },
+  { value: 'US', label: 'US 美股', defaultCurrency: 'USD', defaultSettleDays: 1 },
+  { value: 'JP', label: 'JP 日股', defaultCurrency: 'JPY', defaultSettleDays: 2 },
+  { value: 'OTHER', label: 'OTHER 其他', defaultCurrency: 'TWD', defaultSettleDays: 2 },
+];
+
+export function normalizeCurrencyCode(raw?: string | null): string {
+  const cleaned = (raw ?? '').trim().toUpperCase();
+  return cleaned || DEFAULT_CURRENCY;
+}
+
+export function isValidCurrencyCode(raw?: string | null): boolean {
+  return /^[A-Z]{3}$/.test((raw ?? '').trim().toUpperCase());
+}
+
+export function normalizeStockMarket(raw?: string | null): StockMarket {
+  const upper = (raw ?? '').trim().toUpperCase();
+  if (upper === 'US' || upper === 'JP' || upper === 'OTHER') return upper;
+  return 'TW';
+}
+
+export function normalizeStockSession(raw?: string | null): StockSession {
+  return (raw ?? '').trim().toLowerCase() === 'night' ? 'night' : 'regular';
+}
+
+export function normalizeTradeTime(raw?: string | null): string | undefined {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return undefined;
+  const match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(trimmed);
+  if (!match) return undefined;
+  const hh = Number(match[1]);
+  const mm = Number(match[2]);
+  const ss = match[3] !== undefined ? Number(match[3]) : undefined;
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return undefined;
+  if (ss !== undefined && (ss < 0 || ss > 59)) return undefined;
+  const hStr = String(hh).padStart(2, '0');
+  const mStr = String(mm).padStart(2, '0');
+  if (ss !== undefined) {
+    return `${hStr}:${mStr}:${String(ss).padStart(2, '0')}`;
+  }
+  return `${hStr}:${mStr}`;
+}
+
+export function getMarketDefaults(market: StockMarket): {
+  currency: string;
+  settleDays: 1 | 2;
+} {
+  const found = STOCK_MARKET_OPTIONS.find((m) => m.value === market);
+  return {
+    currency: found?.defaultCurrency ?? DEFAULT_CURRENCY,
+    settleDays: found?.defaultSettleDays ?? 2,
+  };
+}
+
+export function roundMoney2(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const rounded = Math.round((value + Number.EPSILON) * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+export function compareStockTradesChronologically(
+  a: Pick<StockTrade, 'date' | 'session' | 'tradeTime' | 'createdAt'>,
+  b: Pick<StockTrade, 'date' | 'session' | 'tradeTime' | 'createdAt'>
+): number {
+  if (a.date !== b.date) return a.date.localeCompare(b.date);
+  const sessA = normalizeStockSession(a.session) === 'night' ? 1 : 0;
+  const sessB = normalizeStockSession(b.session) === 'night' ? 1 : 0;
+  if (sessA !== sessB) return sessA - sessB;
+
+  const timeA = normalizeTradeTime(a.tradeTime);
+  const timeB = normalizeTradeTime(b.tradeTime);
+  if (timeA && timeB) {
+    const paddedA = timeA.length === 5 ? `${timeA}:00` : timeA;
+    const paddedB = timeB.length === 5 ? `${timeB}:00` : timeB;
+    if (paddedA !== paddedB) return paddedA.localeCompare(paddedB);
+  } else if (timeA && !timeB) {
+    return -1;
+  } else if (!timeA && timeB) {
+    return 1;
+  }
+
+  return (a.createdAt || '').localeCompare(b.createdAt || '');
+}
+
+export function validateStockShares(
+  rawShares: string | number,
+  market: StockMarket = 'TW'
+): { valid: true; shares: number } | { valid: false; message: string } {
+  const text = typeof rawShares === 'number' ? String(rawShares) : rawShares.trim();
+  const num = Number(text);
+  if (!text || !Number.isFinite(num) || num <= 0) {
+    return { valid: false, message: '股數必須大於 0' };
+  }
+  if (market === 'TW' && !Number.isInteger(num)) {
+    return { valid: false, message: '台股股數必須為整數（支援零股 1～999 股）' };
+  }
+  return { valid: true, shares: num };
+}
+
+export function isJpNonLotWarning(market: StockMarket, shares: number): boolean {
+  if (market !== 'JP') return false;
+  if (!Number.isFinite(shares) || shares <= 0) return false;
+  const remainder = Math.abs(shares % 100);
+  return remainder > 1e-9 && Math.abs(100 - remainder) > 1e-9;
+}
+
+export function buildStockPriceKey(symbol: string, currency?: string): string {
+  const sym = symbol.trim().toUpperCase();
+  const cur = normalizeCurrencyCode(currency);
+  return cur === DEFAULT_CURRENCY ? sym : `${sym}:${cur}`;
+}
+
+export function getCurrencyLabelOrder(currencies: string[]): string[] {
+  const unique = Array.from(new Set(currencies.map(normalizeCurrencyCode)));
+  const rank = (code: string) => {
+    const idx = (PRESET_CURRENCIES as readonly string[]).indexOf(code);
+    return idx >= 0 ? idx : PRESET_CURRENCIES.length;
+  };
+  return unique.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+}
 
 export const MIN_FINANCE_MONTH = '2025-06';
 export const BALANCE_ADJUSTMENT_CATEGORY = '餘額校正';
@@ -394,7 +526,7 @@ export function reorderCategoryLocal(
  */
 export function applyTransactionToAccounts(
   accounts: Account[],
-  tx: Pick<Transaction, 'type' | 'amount' | 'fee' | 'accountId' | 'toAccountId'>,
+  tx: Pick<Transaction, 'type' | 'amount' | 'toAmount' | 'fee' | 'accountId' | 'toAccountId'>,
   direction: 1 | -1 = 1
 ): Account[] {
   return applyTransactionsBatchToAccounts(accounts, [tx], direction);
@@ -406,7 +538,7 @@ export function applyTransactionToAccounts(
 export function applyTransactionsBatchToAccounts(
   accounts: Account[],
   txList: Array<
-    Pick<Transaction, 'type' | 'amount' | 'fee' | 'accountId' | 'toAccountId'>
+    Pick<Transaction, 'type' | 'amount' | 'toAmount' | 'fee' | 'accountId' | 'toAccountId'>
   >,
   direction: 1 | -1 = 1
 ): Account[] {
@@ -426,8 +558,10 @@ export function applyTransactionsBatchToAccounts(
       addDelta(tx.accountId, -sign * tx.amount);
     } else if (tx.type === 'transfer') {
       const fee = tx.fee ?? 0;
+      const destAmount =
+        tx.toAmount != null && Number.isFinite(tx.toAmount) ? tx.toAmount : tx.amount;
       addDelta(tx.accountId, -sign * (tx.amount + fee));
-      addDelta(tx.toAccountId, sign * tx.amount);
+      addDelta(tx.toAccountId, sign * destAmount);
     }
   }
 
@@ -606,6 +740,88 @@ export function computeFinanceSummary(
   };
 }
 
+export interface CurrencyFinanceSummary {
+  currency: string;
+  netWorth: number;
+  monthlyIncome: number;
+  monthlyExpense: number;
+  monthlyNet: number;
+}
+
+export function resolveTransactionCurrency(
+  tx: Pick<Transaction, 'accountId'>,
+  accountCurrencyMap: Map<string, string>
+): string {
+  if (!tx.accountId) return DEFAULT_CURRENCY;
+  return normalizeCurrencyCode(accountCurrencyMap.get(tx.accountId));
+}
+
+/**
+ * Computes net worth and monthly cashflow totals grouped strictly by account currency
+ * without cross-currency summing.
+ */
+export function computeFinanceSummaryByCurrency(
+  accounts: Account[],
+  transactions: Transaction[],
+  monthPrefix: string
+): CurrencyFinanceSummary[] {
+  const accountCurrencyMap = new Map<string, string>();
+  const buckets = new Map<string, CurrencyFinanceSummary>();
+
+  const ensureBucket = (cur: string): CurrencyFinanceSummary => {
+    const code = normalizeCurrencyCode(cur);
+    let bucket = buckets.get(code);
+    if (!bucket) {
+      bucket = {
+        currency: code,
+        netWorth: 0,
+        monthlyIncome: 0,
+        monthlyExpense: 0,
+        monthlyNet: 0,
+      };
+      buckets.set(code, bucket);
+    }
+    return bucket;
+  };
+
+  for (const acc of accounts) {
+    const code = normalizeCurrencyCode(acc.currency);
+    accountCurrencyMap.set(acc.id, code);
+    const bucket = ensureBucket(code);
+    bucket.netWorth += acc.balance;
+  }
+
+  for (const tx of transactions) {
+    if (!tx.date.startsWith(monthPrefix)) continue;
+    if (isBalanceSystemCategory(tx.category)) continue;
+    const code = resolveTransactionCurrency(tx, accountCurrencyMap);
+    const bucket = ensureBucket(code);
+    if (tx.type === 'income') {
+      bucket.monthlyIncome += tx.amount;
+    } else if (tx.type === 'expense') {
+      bucket.monthlyExpense += tx.amount;
+    } else if (tx.type === 'transfer' && tx.fee && tx.fee > 0) {
+      bucket.monthlyExpense += tx.fee;
+    }
+  }
+
+  if (buckets.size === 0) {
+    ensureBucket(DEFAULT_CURRENCY);
+  }
+
+  const orderedCodes = getCurrencyLabelOrder(Array.from(buckets.keys()));
+  return orderedCodes.map((code) => {
+    const b = buckets.get(code)!;
+    return {
+      currency: b.currency,
+      netWorth: roundMoney2(b.netWorth),
+      monthlyIncome: roundMoney2(b.monthlyIncome),
+      monthlyExpense: roundMoney2(b.monthlyExpense),
+      monthlyNet: roundMoney2(b.monthlyIncome - b.monthlyExpense),
+    };
+  });
+}
+
 /**
  * Assigns distinct colors to a list of category names deterministically (independent of amounts/ranking).
  */
@@ -646,7 +862,9 @@ function buildDistinctCategoryColorMap(categories: string[]): Map<string, string
 export function computeCategoryBreakdown(
   transactions: Transaction[],
   monthPrefix: string,
-  kind: CategoryKind
+  kind: CategoryKind,
+  currencyFilter?: string,
+  accountCurrencyMap?: Map<string, string>
 ): {
   slices: CategoryChartSlice[];
   totalAmount: number;
@@ -654,12 +872,20 @@ export function computeCategoryBreakdown(
   const categoryTotals = new Map<string, { amount: number; count: number }>();
   const fallbackCategory = getFallbackCategoryName(kind);
   let totalAmount = 0;
+  const targetCurrency = currencyFilter
+    ? normalizeCurrencyCode(currencyFilter)
+    : undefined;
 
   for (const tx of transactions) {
     if (tx.type !== kind) continue;
     if (!tx.date.startsWith(monthPrefix)) continue;
     if (isBalanceSystemCategory(tx.category)) continue;
     if (!Number.isFinite(tx.amount) || tx.amount <= 0) continue;
+    if (targetCurrency && accountCurrencyMap) {
+      if (resolveTransactionCurrency(tx, accountCurrencyMap) !== targetCurrency) {
+        continue;
+      }
+    }
 
     const category = (tx.category || '').trim() || fallbackCategory;
     const existing = categoryTotals.get(category) ?? { amount: 0, count: 0 };
@@ -691,7 +917,9 @@ export function computeCategoryBreakdown(
  */
 export function computeExpenseBreakdown(
   transactions: Transaction[],
-  monthPrefix: string
+  monthPrefix: string,
+  currencyFilter?: string,
+  accountCurrencyMap?: Map<string, string>
 ): {
   slices: ExpenseCategorySlice[];
   totalExpense: number;
@@ -699,7 +927,9 @@ export function computeExpenseBreakdown(
   const { slices, totalAmount } = computeCategoryBreakdown(
     transactions,
     monthPrefix,
-    'expense'
+    'expense',
+    currencyFilter,
+    accountCurrencyMap
   );
   return { slices, totalExpense: totalAmount };
 }
@@ -710,7 +940,9 @@ export function computeExpenseBreakdown(
  */
 export function computeIncomeBreakdown(
   transactions: Transaction[],
-  monthPrefix: string
+  monthPrefix: string,
+  currencyFilter?: string,
+  accountCurrencyMap?: Map<string, string>
 ): {
   slices: CategoryChartSlice[];
   totalIncome: number;
@@ -718,7 +950,9 @@ export function computeIncomeBreakdown(
   const { slices, totalAmount } = computeCategoryBreakdown(
     transactions,
     monthPrefix,
-    'income'
+    'income',
+    currencyFilter,
+    accountCurrencyMap
   );
   return { slices, totalIncome: totalAmount };
 }
@@ -929,10 +1163,7 @@ export function validateStockTradesChronology(
   const sorted = trades
     .filter((t) => !targetSet || targetSet.has(t.symbol.trim().toUpperCase()))
     .slice()
-    .sort((a, b) => {
-      if (a.date !== b.date) return a.date.localeCompare(b.date);
-      return a.createdAt.localeCompare(b.createdAt);
-    });
+    .sort(compareStockTradesChronologically);
 
   const sharesMap = new Map<string, number>();
   for (const t of sorted) {
@@ -968,8 +1199,14 @@ export function createLinkedStockTransactionPayload(
   trade: Pick<
     StockTrade,
     'symbol' | 'name' | 'date' | 'side' | 'shares' | 'price' | 'fee' | 'tax'
-  > & { id?: string; settleDays?: 1 | 2 },
-  accountId: string
+  > & {
+    id?: string;
+    settleDays?: 1 | 2;
+    currency?: string;
+    fxRate?: number;
+  },
+  accountId: string,
+  accountCurrency?: string
 ): Omit<Transaction, 'id' | 'createdAt'> | null {
   if (!accountId) return null;
   const gross = trade.shares * trade.price;
@@ -980,8 +1217,24 @@ export function createLinkedStockTransactionPayload(
   const stockTradeField = trade.id ? { stockTradeId: trade.id } : {};
   const settlementDate = computeSettlementDate(trade.date, trade.settleDays ?? 2);
 
+  const tradeCur = normalizeCurrencyCode(trade.currency);
+  const accCur = accountCurrency ? normalizeCurrencyCode(accountCurrency) : tradeCur;
+  const isCrossCurrency = tradeCur !== accCur;
+  const rawFxRate = trade.fxRate;
+  const effectiveFxRate = isCrossCurrency
+    ? rawFxRate != null && Number.isFinite(rawFxRate) && rawFxRate > 0
+      ? rawFxRate
+      : null
+    : 1;
+
+  if (effectiveFxRate === null) return null;
+
+  const fxNoteSuffix = isCrossCurrency
+    ? `，${tradeCur} 匯率 ${effectiveFxRate} 兌 ${accCur}`
+    : '';
+
   if (trade.side === 'buy') {
-    const amount = Math.round((gross + fee + tax) * 100) / 100;
+    const amount = roundMoney2((gross + fee + tax) * effectiveFxRate);
     if (amount <= 0) return null;
     const costNote = tax > 0 ? `含手續費 ${fee}、稅 ${tax}` : `含手續費 ${fee}`;
     return {
@@ -992,12 +1245,12 @@ export function createLinkedStockTransactionPayload(
       accountId,
       ...stockTradeField,
       category: '投資交易',
-      note: `${label} 買入 ${trade.shares} 股 @ ${trade.price}（${costNote}）`,
+      note: `${label} 買入 ${trade.shares} 股 @ ${trade.price}（${costNote}${fxNoteSuffix}）`,
     };
   }
 
   if (trade.side === 'sell') {
-    const amount = Math.round((gross - fee - tax) * 100) / 100;
+    const amount = roundMoney2((gross - fee - tax) * effectiveFxRate);
     if (amount <= 0) return null;
     return {
       date: settlementDate,
@@ -1007,11 +1260,11 @@ export function createLinkedStockTransactionPayload(
       accountId,
       ...stockTradeField,
       category: '投資交易',
-      note: `${label} 賣出 ${trade.shares} 股 @ ${trade.price}（扣手續費 ${fee}、稅 ${tax}）`,
+      note: `${label} 賣出 ${trade.shares} 股 @ ${trade.price}（扣手續費 ${fee}、稅 ${tax}${fxNoteSuffix}）`,
     };
   }
 
-  const amount = Math.round((gross - fee - tax) * 100) / 100;
+  const amount = roundMoney2((gross - fee - tax) * effectiveFxRate);
   if (amount <= 0) return null;
   return {
     date: trade.date,
@@ -1021,7 +1274,7 @@ export function createLinkedStockTransactionPayload(
     accountId,
     ...stockTradeField,
     category: '股息配息',
-    note: `${label} 現金股利（${trade.shares} 股 × ${trade.price}）`,
+    note: `${label} 現金股利（${trade.shares} 股 × ${trade.price}${fxNoteSuffix}）`,
   };
 }
 
@@ -1069,9 +1322,11 @@ export function updateStockTradeWithLinkedLocal(
 
   // Case 1: Existing linked transaction + still linked => update in place (no duplicate)
   if (existingLinkedTx && linkedAccountId) {
+    const destAccount = state.accounts.find((a) => a.id === linkedAccountId);
     const nextPayload = createLinkedStockTransactionPayload(
       updatedTrade,
-      linkedAccountId
+      linkedAccountId,
+      destAccount?.currency
     );
     if (!nextPayload) {
       return {
@@ -1171,16 +1426,15 @@ export function computeStockPortfolio(
     Array.from(longTermSymbols, (s) => s.trim().toUpperCase()).filter(Boolean)
   );
 
-  const sorted = trades.slice().sort((a, b) => {
-    if (a.date !== b.date) return a.date.localeCompare(b.date);
-    return a.createdAt.localeCompare(b.createdAt);
-  });
+  const sorted = trades.slice().sort(compareStockTradesChronologically);
 
   const ledger = new Map<
     string,
     {
       symbol: string;
       name: string;
+      market: StockMarket;
+      currency: string;
       shares: number;
       totalCost: number;
       realizedPnL: number;
@@ -1191,10 +1445,15 @@ export function computeStockPortfolio(
   const warningSet = new Set<string>();
 
   for (const trade of sorted) {
-    const key = trade.symbol.trim().toUpperCase();
+    const sym = trade.symbol.trim().toUpperCase();
+    const cur = normalizeCurrencyCode(trade.currency);
+    const market = normalizeStockMarket(trade.market);
+    const key = `${sym}\u0000${cur}`;
     const existing = ledger.get(key) ?? {
-      symbol: key,
+      symbol: sym,
       name: trade.name,
+      market,
+      currency: cur,
       shares: 0,
       totalCost: 0,
       realizedPnL: 0,
@@ -1202,6 +1461,7 @@ export function computeStockPortfolio(
     };
 
     existing.name = trade.name || existing.name;
+    existing.market = market;
 
     if (trade.side === 'buy') {
       existing.lastPrice = trade.price;
@@ -1210,8 +1470,8 @@ export function computeStockPortfolio(
       existing.totalCost += buyCost;
     } else if (trade.side === 'sell') {
       existing.lastPrice = trade.price;
-      if (trade.shares > existing.shares) {
-        warningSet.add(`資料異常：${key} 賣出超過庫存`);
+      if (trade.shares > existing.shares + 1e-9) {
+        warningSet.add(`資料異常：${sym} 賣出超過庫存`);
       }
       const sellShares = Math.min(trade.shares, existing.shares);
       const avgCost = existing.shares > 0 ? existing.totalCost / existing.shares : 0;
@@ -1219,8 +1479,10 @@ export function computeStockPortfolio(
       const netProceeds =
         sellShares > 0 ? sellShares * trade.price - trade.fee - trade.tax : 0;
       existing.realizedPnL += netProceeds - costBasisSold;
-      existing.shares = Math.max(0, existing.shares - sellShares);
-      existing.totalCost = Math.max(0, existing.totalCost - costBasisSold);
+      const remainingShares = existing.shares - sellShares;
+      existing.shares = remainingShares <= 1e-9 ? 0 : remainingShares;
+      const remainingCost = existing.totalCost - costBasisSold;
+      existing.totalCost = existing.shares === 0 || remainingCost <= 1e-9 ? 0 : remainingCost;
     } else if (trade.side === 'dividend') {
       const netDividend = trade.shares * trade.price - trade.fee - trade.tax;
       existing.realizedPnL += netDividend;
@@ -1243,7 +1505,9 @@ export function computeStockPortfolio(
 
     const isLongTerm = normalizedLongTerm.has(pos.symbol);
     const avgCost = pos.totalCost / pos.shares;
-    const currentPrice = currentPrices[pos.symbol] ?? pos.lastPrice;
+    const priceKey = buildStockPriceKey(pos.symbol, pos.currency);
+    const currentPrice =
+      currentPrices[priceKey] ?? currentPrices[pos.symbol] ?? pos.lastPrice;
     const marketValue = isLongTerm ? pos.totalCost : pos.shares * currentPrice;
     const unrealizedPnL = isLongTerm ? 0 : marketValue - pos.totalCost;
     const unrealizedReturnPct =
@@ -1252,6 +1516,8 @@ export function computeStockPortfolio(
     holdings.push({
       symbol: pos.symbol,
       name: pos.name,
+      market: pos.market,
+      currency: pos.currency,
       shares: pos.shares,
       avgCost,
       totalInvested: pos.totalCost,
@@ -1292,13 +1558,143 @@ export function computeStockPortfolio(
   };
 }
 
+export interface CurrencyStockSummary {
+  currency: string;
+  totalInvested: number;
+  totalMarketValue: number;
+  totalUnrealizedPnL: number;
+  unrealizedInvested: number;
+  totalUnrealizedReturnPct: number;
+  longTermCount: number;
+  totalRealizedPnL: number;
+  totalReturn: number;
+}
+
 /**
- * Formats TWD currency cleanly without decimals unless fractional.
+ * Computes stock portfolio summaries strictly grouped by trade currency without cross-currency summing.
+ */
+export function computeStockPortfolioByCurrency(
+  trades: StockTrade[],
+  currentPrices: Record<string, number>,
+  longTermSymbols: Set<string> = new Set()
+): {
+  holdings: StockHolding[];
+  groups: CurrencyStockSummary[];
+  warnings: string[];
+} {
+  const byCur = new Map<string, StockTrade[]>();
+  for (const trade of trades) {
+    const cur = normalizeCurrencyCode(trade.currency);
+    const list = byCur.get(cur) ?? [];
+    list.push(trade);
+    byCur.set(cur, list);
+  }
+
+  if (byCur.size === 0) {
+    return {
+      holdings: [],
+      groups: [
+        {
+          currency: DEFAULT_CURRENCY,
+          totalInvested: 0,
+          totalMarketValue: 0,
+          totalUnrealizedPnL: 0,
+          unrealizedInvested: 0,
+          totalUnrealizedReturnPct: 0,
+          longTermCount: 0,
+          totalRealizedPnL: 0,
+          totalReturn: 0,
+        },
+      ],
+      warnings: [],
+    };
+  }
+
+  const orderedCodes = getCurrencyLabelOrder(Array.from(byCur.keys()));
+  const holdings: StockHolding[] = [];
+  const groups: CurrencyStockSummary[] = [];
+  const warningSet = new Set<string>();
+
+  for (const code of orderedCodes) {
+    const res = computeStockPortfolio(byCur.get(code)!, currentPrices, longTermSymbols);
+    holdings.push(...res.holdings);
+    for (const w of res.warnings) warningSet.add(w);
+    groups.push({
+      currency: code,
+      totalInvested: res.totalInvested,
+      totalMarketValue: res.totalMarketValue,
+      totalUnrealizedPnL: res.totalUnrealizedPnL,
+      unrealizedInvested: res.unrealizedInvested,
+      totalUnrealizedReturnPct: res.totalUnrealizedReturnPct,
+      longTermCount: res.longTermCount,
+      totalRealizedPnL: res.totalRealizedPnL,
+      totalReturn: res.totalReturn,
+    });
+  }
+
+  holdings.sort((a, b) => {
+    const rankA = orderedCodes.indexOf(a.currency);
+    const rankB = orderedCodes.indexOf(b.currency);
+    if (rankA !== rankB) return rankA - rankB;
+    return b.marketValue - a.marketValue;
+  });
+
+  return {
+    holdings,
+    groups,
+    warnings: Array.from(warningSet),
+  };
+}
+
+/**
+ * Centralized multi-currency amount formatter:
+ * - TWD => $12,500 (integer)
+ * - USD => US$12,500 or US$12.50 (up to 2 decimals)
+ * - JPY => ¥12,500 (integer)
+ * - Others => CODE 12,500 or CODE 12.50 (up to 2 decimals)
+ */
+export function formatMoney(
+  value: number,
+  currency = DEFAULT_CURRENCY,
+  showSign = false
+): string {
+  const code = normalizeCurrencyCode(currency);
+  const safeVal = Number.isFinite(value) ? value : 0;
+
+  let isNegative = false;
+  let isPositive = false;
+  let absFormatted = '0';
+
+  if (code === 'TWD' || code === 'JPY') {
+    const rounded = Math.round(safeVal);
+    const normalized = Object.is(rounded, -0) ? 0 : rounded;
+    isNegative = normalized < 0;
+    isPositive = normalized > 0;
+    absFormatted = Math.abs(normalized).toLocaleString('zh-TW', {
+      maximumFractionDigits: 0,
+    });
+  } else {
+    const rounded = roundMoney2(safeVal);
+    isNegative = rounded < 0;
+    isPositive = rounded > 0;
+    const abs = Math.abs(rounded);
+    const hasFraction = Math.abs(abs - Math.round(abs)) > 1e-9;
+    absFormatted = abs.toLocaleString('zh-TW', {
+      minimumFractionDigits: hasFraction ? 2 : 0,
+      maximumFractionDigits: 2,
+    });
+  }
+
+  const signPrefix = isNegative ? '-' : showSign && isPositive ? '+' : '';
+  if (code === 'TWD') return `${signPrefix}$${absFormatted}`;
+  if (code === 'USD') return `${signPrefix}US$${absFormatted}`;
+  if (code === 'JPY') return `${signPrefix}¥${absFormatted}`;
+  return `${signPrefix}${code} ${absFormatted}`;
+}
+
+/**
+ * Formats TWD currency cleanly without decimals (default wrapper around formatMoney).
  */
 export function formatCurrency(value: number, showSign = false): string {
-  const rounded = Math.round(value);
-  const absFormatted = Math.abs(rounded).toLocaleString('zh-TW');
-  if (rounded < 0) return `-$${absFormatted}`;
-  if (showSign && rounded > 0) return `+$${absFormatted}`;
-  return `$${absFormatted}`;
+  return formatMoney(value, 'TWD', showSign);
 }

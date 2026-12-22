@@ -26,7 +26,7 @@ import {
   getPendingDayTradeReflectionDates,
   isDayTradeReflectionBlank,
 } from '../utils/dayTradeReflection';
-import { formatMonthLabel } from '../utils/financeMath';
+import { DEFAULT_CURRENCY, formatMoney, formatMonthLabel } from '../utils/financeMath';
 
 const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
 
@@ -34,6 +34,7 @@ interface DayTradeReflectionSectionProps {
   month: string;
   today: string;
   selectedDate: string;
+  currency?: string;
   monthDays: DayTradeDaySummary[];
   reflections: Record<string, DayTradeReflection>;
   onRequestSelectDate: (date: string) => void;
@@ -55,6 +56,7 @@ export function DayTradeReflectionSection({
   month,
   today,
   selectedDate,
+  currency = DEFAULT_CURRENCY,
   monthDays,
   reflections,
   onRequestSelectDate,
@@ -271,7 +273,7 @@ export function DayTradeReflectionSection({
                     selectedDay.totalPnL
                   )}`}
                 >
-                  合計 {formatDayTradeIntCurrency(selectedDay.totalPnL)}
+                  合計 {formatDayTradeIntCurrency(selectedDay.totalPnL, currency)}
                 </span>
               ) : (
                 <span className="text-xs text-slate-400 dark:text-zinc-500">
@@ -322,14 +324,14 @@ export function DayTradeReflectionSection({
                           {formatDayTradeAvgPrice(item.avgSellPrice)}
                         </td>
                         <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-500 dark:text-zinc-400 whitespace-nowrap">
-                          ${Math.round(item.feesAndTax).toLocaleString('zh-TW')}
+                          {formatMoney(item.feesAndTax, currency)}
                         </td>
                         <td
                           className={`px-3 py-2 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${getPnLTextColorClass(
                             item.pnl
                           )}`}
                         >
-                          {formatDayTradeIntCurrency(item.pnl)}
+                          {formatDayTradeIntCurrency(item.pnl, currency)}
                         </td>
                       </tr>
                     ))}
@@ -445,7 +447,7 @@ export function DayTradeReflectionSection({
                         item.pnl
                       )}`}
                     >
-                      {formatDayTradeIntCurrency(item.pnl)}
+                      {formatDayTradeIntCurrency(item.pnl, currency)}
                     </span>
                   </div>
                   <textarea
@@ -647,7 +649,7 @@ export function DayTradeReflectionSection({
 
                 const titleParts = [cell.date];
                 if (cell.hasDayTrade && cell.pnl !== null) {
-                  titleParts.push(`損益 ${formatDayTradeIntCurrency(cell.pnl)}`);
+                  titleParts.push(`損益 ${formatDayTradeIntCurrency(cell.pnl, currency)}`);
                 } else {
                   titleParts.push('無當沖');
                 }
@@ -790,7 +792,7 @@ export function DayTradeReflectionSection({
                           day.totalPnL
                         )}`}
                       >
-                        {formatDayTradeIntCurrency(day.totalPnL)}
+                        {formatDayTradeIntCurrency(day.totalPnL, currency)}
                       </span>
                     </button>
                   );
@@ -847,7 +849,7 @@ export function DayTradeReflectionSection({
                               daySummary.totalPnL
                             )}`}
                           >
-                            {formatDayTradeIntCurrency(daySummary.totalPnL)}
+                            {formatDayTradeIntCurrency(daySummary.totalPnL, currency)}
                           </span>
                         ) : (
                           <span className="text-[11px] text-slate-400 dark:text-zinc-500">

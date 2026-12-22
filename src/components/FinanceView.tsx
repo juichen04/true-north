@@ -26,17 +26,24 @@ import {
   buildAvailableMonths,
   clampFinanceMonth,
   computeExpenseBreakdown,
-  computeFinanceSummary,
+  computeFinanceSummaryByCurrency,
   computeIncomeBreakdown,
   createBalanceAdjustmentPayload,
+  DEFAULT_CURRENCY,
   ensureDefaultCategories,
-  formatCurrency,
+  formatMoney,
   formatMonthLabel,
+  getCurrencyLabelOrder,
   getFallbackCategoryName,
   getSortedCategoriesByKind,
   isDeletedAccountTransaction,
   isProtectedFallbackCategory,
+  isValidCurrencyCode,
   MIN_FINANCE_MONTH,
+  normalizeCurrencyCode,
+  PRESET_CURRENCIES,
+  resolveTransactionCurrency,
+  roundMoney2,
 } from '../utils/financeMath';
 import { getTaipeiToday } from '../services/storageService';
 import { ExpenseDonutCard } from './ExpenseDonutCard';
@@ -52,6 +59,7 @@ const ACCOUNT_TYPES: AccountType[] = [
   '電子支付',
 ];
 
+const OTHER_CURRENCY_VALUE = '__OTHER__';
 const ADD_CATEGORY_OPTION_VALUE = '__ADD_CATEGORY__';
 
 interface FinanceViewProps {
@@ -127,6 +135,8 @@ export function FinanceView({
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
   const [accName, setAccName] = useState('');
   const [accType, setAccType] = useState<AccountType>('銀行活存');
+  const [accCurrencyPreset, setAccCurrencyPreset] = useState<string>(DEFAULT_CURRENCY);
+  const [accCustomCurrency, setAccCustomCurrency] = useState('');
   const [accBalance, setAccBalance] = useState('0');
   const [accCreditLimit, setAccCreditLimit] = useState('');
   const [accNote, setAccNote] = useState('');
@@ -168,11 +178,13 @@ export function FinanceView({
   const [txToAccountId, setTxToAccountId] = useState(
     accounts[1]?.id ?? accounts[0]?.id ?? ''
   );
+  const [txFxRate, setTxFxRate] = useState('');
   const [txCategory, setTxCategory] = useState(
     expenseCategories[0] ?? '其他'
   );
   const [txNote, setTxNote] = useState('');
   const [txError, setTxError] = useState('');
+  const [chartCurrency, setChartCurrency] = useState<string>(DEFAULT_CURRENCY);
 
   // Inline Add Category inside Transaction Modal
   const [inlineAddCatOpen, setInlineAddCatOpen] = useState(false);
@@ -203,19 +215,59 @@ export function FinanceView({
   // Import Wizard Modal
   const [importModalOpen, setImportModalOpen] = useState(false);
 
-  const summary = useMemo(
-    () => computeFinanceSummary(accounts, transactions, monthFilter),
+  const accountCurrencyMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const acc of accounts) {
+      map.set(acc.id, normalizeCurrencyCode(acc.currency));
+    }
+    return map;
+  }, [accounts]);
+
+  const summariesByCurrency = useMemo(
+    () => computeFinanceSummaryByCurrency(accounts, transactions, monthFilter),
     [accounts, transactions, monthFilter]
   );
 
+  const chartCurrencies = useMemo(() => {
+    const codes: string[] = [];
+    for (const acc of accounts) {
+      codes.push(normalizeCurrencyCode(acc.currency));
+    }
+    for (const tx of transactions) {
+      if (tx.date?.startsWith(monthFilter)) {
+        codes.push(resolveTransactionCurrency(tx, accountCurrencyMap));
+      }
+    }
+    if (codes.length === 0) return [DEFAULT_CURRENCY];
+    return getCurrencyLabelOrder(codes);
+  }, [accounts, transactions, monthFilter, accountCurrencyMap]);
+
+  const activeChartCurrency = chartCurrencies.includes(chartCurrency)
+    ? chartCurrency
+    : chartCurrencies.includes(DEFAULT_CURRENCY)
+    ? DEFAULT_CURRENCY
+    : chartCurrencies[0] ?? DEFAULT_CURRENCY;
+
   const expenseBreakdown = useMemo(
-    () => computeExpenseBreakdown(transactions, monthFilter),
-    [transactions, monthFilter]
+    () =>
+      computeExpenseBreakdown(
+        transactions,
+        monthFilter,
+        activeChartCurrency,
+        accountCurrencyMap
+      ),
+    [transactions, monthFilter, activeChartCurrency, accountCurrencyMap]
   );
 
   const incomeBreakdown = useMemo(
-    () => computeIncomeBreakdown(transactions, monthFilter),
-    [transactions, monthFilter]
+    () =>
+      computeIncomeBreakdown(
+        transactions,
+        monthFilter,
+        activeChartCurrency,
+        accountCurrencyMap
+      ),
+    [transactions, monthFilter, activeChartCurrency, accountCurrencyMap]
   );
 
   // Preview adjustment transaction inside Account Modal when editing current balance
@@ -237,6 +289,33 @@ export function FinanceView({
     for (const acc of accounts) map.set(acc.id, acc.name);
     return map;
   }, [accounts]);
+
+  const txSourceCurrency = useMemo(
+    () =>
+      txAccountId
+        ? normalizeCurrencyCode(accountCurrencyMap.get(txAccountId))
+        : DEFAULT_CURRENCY,
+    [txAccountId, accountCurrencyMap]
+  );
+  const txDestCurrency = useMemo(
+    () =>
+      txToAccountId
+        ? normalizeCurrencyCode(accountCurrencyMap.get(txToAccountId))
+        : txSourceCurrency,
+    [txToAccountId, accountCurrencyMap, txSourceCurrency]
+  );
+  const isCrossCurrencyTransfer =
+    txType === 'transfer' &&
+    Boolean(txAccountId && txToAccountId && txAccountId !== txToAccountId) &&
+    txSourceCurrency !== txDestCurrency;
+  const parsedTxFxRate = Number(txFxRate);
+  const previewTransferToAmount =
+    isCrossCurrencyTransfer &&
+    Number(txAmount) > 0 &&
+    Number.isFinite(parsedTxFxRate) &&
+    parsedTxFxRate > 0
+      ? roundMoney2(Number(txAmount) * parsedTxFxRate)
+      : null;
 
   const deletingRelatedCount = useMemo(() => {
     if (!deletingAccount) return 0;
@@ -281,6 +360,8 @@ export function FinanceView({
     setEditingAccount(null);
     setAccName('');
     setAccType('銀行活存');
+    setAccCurrencyPreset(DEFAULT_CURRENCY);
+    setAccCustomCurrency('');
     setAccBalance('0');
     setAccCreditLimit('');
     setAccNote('');
@@ -289,9 +370,13 @@ export function FinanceView({
   };
 
   const openEditAccountModal = (acc: Account) => {
+    const existingCur = normalizeCurrencyCode(acc.currency);
+    const isPreset = (PRESET_CURRENCIES as readonly string[]).includes(existingCur);
     setEditingAccount(acc);
     setAccName(acc.name);
     setAccType(acc.type);
+    setAccCurrencyPreset(isPreset ? existingCur : OTHER_CURRENCY_VALUE);
+    setAccCustomCurrency(isPreset ? '' : existingCur);
     setAccBalance(
       acc.type === '信用卡'
         ? acc.balance === 0
@@ -316,6 +401,16 @@ export function FinanceView({
       setAccError('請輸入帳戶名稱');
       return;
     }
+
+    const rawCurrency =
+      accCurrencyPreset === OTHER_CURRENCY_VALUE
+        ? accCustomCurrency.trim().toUpperCase()
+        : accCurrencyPreset;
+    if (!isValidCurrencyCode(rawCurrency)) {
+      setAccError('請輸入有效的三碼英文幣別代碼（例如 SGD、GBP）');
+      return;
+    }
+
     const parsedInput = Number(accBalance);
     if (Number.isNaN(parsedInput) || !Number.isFinite(parsedInput)) {
       setAccError(
@@ -348,7 +443,7 @@ export function FinanceView({
       type: accType,
       balance: bal,
       ...(accType === '信用卡' ? { creditLimit: parsedCreditLimit } : {}),
-      currency: 'TWD',
+      currency: rawCurrency,
       note: accNote.trim(),
     });
     setAccountModalOpen(false);
@@ -362,6 +457,7 @@ export function FinanceView({
     setTxFee('0');
     setTxAccountId(accounts[0]?.id ?? '');
     setTxToAccountId(accounts[1]?.id ?? accounts[0]?.id ?? '');
+    setTxFxRate('');
     setTxCategory(
       presetType === 'income'
         ? incomeCategories[0] ?? '其他收入'
@@ -430,6 +526,18 @@ export function FinanceView({
                 '')
         : accounts.find((a) => a.id !== tx.accountId)?.id ?? accounts[0]?.id ?? ''
     );
+    if (tx.fxRate != null && Number.isFinite(tx.fxRate) && tx.fxRate > 0) {
+      setTxFxRate(String(tx.fxRate));
+    } else if (
+      tx.type === 'transfer' &&
+      tx.toAmount != null &&
+      tx.amount > 0 &&
+      tx.toAmount !== tx.amount
+    ) {
+      setTxFxRate(String(roundMoney2(tx.toAmount / tx.amount)));
+    } else {
+      setTxFxRate('');
+    }
     setTxCategory(tx.category);
     setTxNote(tx.note ?? '');
     setTxError('');
@@ -556,6 +664,18 @@ export function FinanceView({
       }
     }
 
+    let computedToAmount: number | undefined;
+    let computedFxRate: number | undefined;
+    if (!isEditingDeletedAccountTx && txType === 'transfer' && isCrossCurrencyTransfer) {
+      const fx = Number(txFxRate);
+      if (!txFxRate.trim() || Number.isNaN(fx) || !Number.isFinite(fx) || fx <= 0) {
+        setTxError(`跨幣別轉帳必須填寫大於 0 的匯率（1 ${txSourceCurrency} 兌 ${txDestCurrency}）`);
+        return;
+      }
+      computedFxRate = fx;
+      computedToAmount = roundMoney2(amount * fx);
+    }
+
     const payload: Omit<Transaction, 'id' | 'createdAt'> =
       isEditingDeletedAccountTx && editingTx
         ? {
@@ -563,6 +683,14 @@ export function FinanceView({
             type: editingTx.type,
             amount,
             fee: editingTx.type === 'transfer' ? editingTx.fee ?? 0 : 0,
+            ...(editingTx.type === 'transfer' && editingTx.fxRate != null
+              ? {
+                  fxRate: editingTx.fxRate,
+                  toAmount: roundMoney2(amount * editingTx.fxRate),
+                }
+              : editingTx.type === 'transfer' && editingTx.toAmount != null
+              ? { toAmount: editingTx.toAmount }
+              : {}),
             accountId: editingTx.accountId,
             accountName: editingTx.accountName,
             toAccountId:
@@ -580,6 +708,9 @@ export function FinanceView({
             type: txType,
             amount,
             fee: txType === 'transfer' ? fee : 0,
+            ...(txType === 'transfer' && isCrossCurrencyTransfer
+              ? { toAmount: computedToAmount, fxRate: computedFxRate }
+              : {}),
             accountId: txAccountId,
             accountName: accountNameMap.get(txAccountId),
             toAccountId: txType === 'transfer' ? txToAccountId : undefined,
@@ -716,55 +847,98 @@ export function FinanceView({
         </div>
       </header>
 
-      {/* Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 border-b border-slate-200 bg-white">
-        <div className="px-6 py-3.5 border-r border-b lg:border-b-0 border-slate-200">
-          <div className="text-xs text-slate-500">
-            總淨資產（截至今日最新餘額）
-          </div>
-          <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-slate-900">
-            {formatCurrency(summary.netWorth)}
-          </div>
-        </div>
-        <div className="px-6 py-3.5 border-b lg:border-b-0 lg:border-r border-slate-200">
-          <div className="text-xs text-slate-500">
-            {formatMonthLabel(monthFilter)} · 總收入
-          </div>
-          <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-emerald-600">
-            {formatCurrency(summary.monthlyIncome, true)}
-          </div>
-        </div>
-        <div className="px-6 py-3.5 border-r border-slate-200">
-          <div className="text-xs text-slate-500">
-            {formatMonthLabel(monthFilter)} · 總支出（含手續費）
-          </div>
-          <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-rose-600">
-            -{formatCurrency(summary.monthlyExpense)}
-          </div>
-        </div>
-        <div className="px-6 py-3.5">
-          <div className="text-xs text-slate-500">
-            {formatMonthLabel(monthFilter)} · 淨收支結餘
-          </div>
+      {/* Summary Strip (Grouped Strictly by Currency) */}
+      <div className="divide-y divide-slate-200 border-b border-slate-200 bg-white">
+        {summariesByCurrency.map((group) => (
           <div
-            className={`mt-0.5 text-xl font-semibold font-mono tabular-nums ${
-              summary.monthlyNet >= 0 ? 'text-emerald-600' : 'text-rose-600'
-            }`}
+            key={group.currency}
+            className="grid grid-cols-2 lg:grid-cols-4"
           >
-            {formatCurrency(summary.monthlyNet, true)}
+            <div className="px-6 py-3.5 border-r border-b lg:border-b-0 border-slate-200">
+              <div className="text-xs text-slate-500">
+                {group.currency} 總淨資產（截至今日最新餘額）
+              </div>
+              <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-slate-900">
+                {formatMoney(group.netWorth, group.currency)}
+              </div>
+            </div>
+            <div className="px-6 py-3.5 border-b lg:border-b-0 lg:border-r border-slate-200">
+              <div className="text-xs text-slate-500">
+                {formatMonthLabel(monthFilter)} · {group.currency} 總收入
+              </div>
+              <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-emerald-600">
+                {formatMoney(group.monthlyIncome, group.currency, true)}
+              </div>
+            </div>
+            <div className="px-6 py-3.5 border-r border-slate-200">
+              <div className="text-xs text-slate-500">
+                {formatMonthLabel(monthFilter)} · {group.currency} 總支出（含手續費）
+              </div>
+              <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-rose-600">
+                -{formatMoney(group.monthlyExpense, group.currency)}
+              </div>
+            </div>
+            <div className="px-6 py-3.5">
+              <div className="text-xs text-slate-500">
+                {formatMonthLabel(monthFilter)} · {group.currency} 淨收支結餘
+              </div>
+              <div
+                className={`mt-0.5 text-xl font-semibold font-mono tabular-nums ${
+                  group.monthlyNet >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                }`}
+              >
+                {formatMoney(group.monthlyNet, group.currency, true)}
+              </div>
+            </div>
           </div>
-        </div>
+        ))}
       </div>
 
       <div className="flex-1 overflow-y-auto p-6 space-y-6 pb-24 lg:pb-8">
+        {/* Donut Chart Currency Tabs */}
+        {chartCurrencies.length > 1 && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-medium text-slate-600">
+              圓餅圖統計幣別（依幣別獨立顯示，不跨幣別加總）
+            </span>
+            <div
+              role="tablist"
+              aria-label="切換圓餅圖幣別"
+              className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 p-1"
+            >
+              {chartCurrencies.map((code) => (
+                <button
+                  key={code}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeChartCurrency === code}
+                  onClick={() => {
+                    setChartCurrency(code);
+                    setCategoryFilter(null);
+                  }}
+                  className={`px-3 py-1 rounded-md text-xs font-mono font-medium transition-colors whitespace-nowrap ${
+                    activeChartCurrency === code
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {code}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Expense Breakdown Donut Chart */}
         <ExpenseDonutCard
           kind="expense"
+          currency={activeChartCurrency}
           monthFilter={monthFilter}
           slices={expenseBreakdown.slices}
           totalAmount={expenseBreakdown.totalExpense}
           transactions={transactions}
           accountNameMap={accountNameMap}
+          accountCurrencyMap={accountCurrencyMap}
           categories={expenseCategories}
           selectedCategory={typeFilter === 'income' ? null : categoryFilter}
           onSelectCategory={(cat) => {
@@ -779,11 +953,13 @@ export function FinanceView({
         {/* Income Breakdown Donut Chart */}
         <ExpenseDonutCard
           kind="income"
+          currency={activeChartCurrency}
           monthFilter={monthFilter}
           slices={incomeBreakdown.slices}
           totalAmount={incomeBreakdown.totalIncome}
           transactions={transactions}
           accountNameMap={accountNameMap}
+          accountCurrencyMap={accountCurrencyMap}
           categories={incomeCategories}
           selectedCategory={typeFilter === 'expense' ? null : categoryFilter}
           onSelectCategory={(cat) => {
@@ -886,14 +1062,14 @@ export function FinanceView({
                             acc.balance < 0 ? 'text-rose-600' : 'text-slate-900'
                           }`}
                         >
-                          {formatCurrency(acc.balance === 0 ? 0 : -acc.balance)}
+                          {formatMoney(acc.balance === 0 ? 0 : -acc.balance, acc.currency)}
                         </div>
                       </div>
                       {acc.creditLimit != null && Number.isFinite(acc.creditLimit) && (
                         <div className="flex items-center justify-between text-xs text-slate-600">
                           <span>可用額度</span>
                           <span className="font-mono tabular-nums font-medium text-slate-900">
-                            {formatCurrency(acc.creditLimit + acc.balance)}
+                            {formatMoney(acc.creditLimit + acc.balance, acc.currency)}
                           </span>
                         </div>
                       )}
@@ -910,7 +1086,7 @@ export function FinanceView({
                           acc.balance >= 0 ? 'text-slate-900' : 'text-rose-600'
                         }`}
                       >
-                        {formatCurrency(acc.balance)}
+                        {formatMoney(acc.balance, acc.currency)}
                       </div>
                       {acc.note && (
                         <div className="mt-1 text-xs text-slate-400 truncate">
@@ -971,6 +1147,15 @@ export function FinanceView({
 
                     const isAdjustment =
                       tx.category === BALANCE_ADJUSTMENT_CATEGORY;
+                    const fromCurrency = resolveTransactionCurrency(tx, accountCurrencyMap);
+                    const toCurrency = tx.toAccountId
+                      ? normalizeCurrencyCode(accountCurrencyMap.get(tx.toAccountId))
+                      : fromCurrency;
+                    const showCrossTransfer =
+                      tx.type === 'transfer' &&
+                      tx.toAmount != null &&
+                      Number.isFinite(tx.toAmount) &&
+                      (fromCurrency !== toCurrency || tx.toAmount !== tx.amount);
 
                     return (
                       <tr key={tx.id} className="hover:bg-slate-50/70">
@@ -1022,7 +1207,7 @@ export function FinanceView({
                               </span>
                               {tx.fee && tx.fee > 0 ? (
                                 <span className="ml-1.5 font-mono text-slate-400">
-                                  （手續費 {formatCurrency(tx.fee)}）
+                                  （手續費 {formatMoney(tx.fee, fromCurrency)}）
                                 </span>
                               ) : null}
                             </span>
@@ -1046,14 +1231,24 @@ export function FinanceView({
                           }`}
                         >
                           {tx.type === 'income'
-                            ? isAdjustment
-                              ? `+${tx.amount}`
-                              : formatCurrency(tx.amount, true)
+                            ? formatMoney(tx.amount, fromCurrency, true)
                             : tx.type === 'expense'
-                            ? isAdjustment
-                              ? `-${tx.amount}`
-                              : `-${formatCurrency(tx.amount)}`
-                            : formatCurrency(tx.amount)}
+                            ? `-${formatMoney(tx.amount, fromCurrency)}`
+                            : showCrossTransfer
+                            ? (
+                              <div className="space-y-0.5">
+                                <div>
+                                  {formatMoney(tx.amount, fromCurrency)} →{' '}
+                                  {formatMoney(tx.toAmount!, toCurrency)}
+                                </div>
+                                {tx.fxRate != null && tx.fxRate > 0 && (
+                                  <div className="text-[11px] font-normal text-slate-500">
+                                    匯率 1:{tx.fxRate}
+                                  </div>
+                                )}
+                              </div>
+                            )
+                            : formatMoney(tx.amount, fromCurrency)}
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1">
@@ -1130,26 +1325,72 @@ export function FinanceView({
                 />
               </div>
 
-              <div>
-                <label
-                  htmlFor="acc-type"
-                  className="block text-xs font-medium text-slate-700 mb-1"
-                >
-                  帳戶類型
-                </label>
-                <select
-                  id="acc-type"
-                  value={accType}
-                  onChange={(e) => setAccType(e.target.value as AccountType)}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
-                >
-                  {ACCOUNT_TYPES.map((t) => (
-                    <option key={t} value={t}>
-                      {t}
-                    </option>
-                  ))}
-                </select>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="acc-type"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    帳戶類型
+                  </label>
+                  <select
+                    id="acc-type"
+                    value={accType}
+                    onChange={(e) => setAccType(e.target.value as AccountType)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                  >
+                    {ACCOUNT_TYPES.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="acc-currency"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    幣別
+                  </label>
+                  <select
+                    id="acc-currency"
+                    value={accCurrencyPreset}
+                    onChange={(e) => setAccCurrencyPreset(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
+                  >
+                    {PRESET_CURRENCIES.map((code) => (
+                      <option key={code} value={code}>
+                        {code}
+                      </option>
+                    ))}
+                    <option value={OTHER_CURRENCY_VALUE}>其他（手動輸入）</option>
+                  </select>
+                </div>
               </div>
+
+              {accCurrencyPreset === OTHER_CURRENCY_VALUE && (
+                <div>
+                  <label
+                    htmlFor="acc-currency-custom"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    自訂幣別代碼（三碼英文）
+                  </label>
+                  <input
+                    id="acc-currency-custom"
+                    type="text"
+                    maxLength={3}
+                    value={accCustomCurrency}
+                    onChange={(e) =>
+                      setAccCustomCurrency(e.target.value.toUpperCase())
+                    }
+                    placeholder="例如：SGD、GBP"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono uppercase text-slate-900"
+                  />
+                </div>
+              )}
 
               {accType === '信用卡' ? (
                 <>
@@ -1164,7 +1405,7 @@ export function FinanceView({
                       id="acc-credit-limit"
                       type="number"
                       min="0"
-                      step="1"
+                      step="any"
                       value={accCreditLimit}
                       onChange={(e) => setAccCreditLimit(e.target.value)}
                       placeholder="例如：100000"
@@ -1186,7 +1427,7 @@ export function FinanceView({
                       id="acc-balance"
                       type="number"
                       min="0"
-                      step="1"
+                      step="any"
                       value={accBalance}
                       onChange={(e) => setAccBalance(e.target.value)}
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
@@ -1207,7 +1448,7 @@ export function FinanceView({
                   <input
                     id="acc-balance"
                     type="number"
-                    step="1"
+                    step="any"
                     value={accBalance}
                     onChange={(e) => setAccBalance(e.target.value)}
                     className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900"
@@ -1325,7 +1566,7 @@ export function FinanceView({
                         : 'text-rose-600'
                     }`}
                   >
-                    {formatCurrency(deletingAccount.balance)}
+                    {formatMoney(deletingAccount.balance, deletingAccount.currency)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
@@ -1533,13 +1774,13 @@ export function FinanceView({
                     htmlFor="tx-amount"
                     className="block text-xs font-medium text-slate-700 mb-1"
                   >
-                    金額
+                    {txType === 'transfer' ? `金額（${txSourceCurrency}）` : '金額'}
                   </label>
                   <input
                     id="tx-amount"
                     type="number"
-                    min="1"
-                    step="1"
+                    min="0"
+                    step="any"
                     value={txAmount}
                     onChange={(e) => setTxAmount(e.target.value)}
                     placeholder="0"
@@ -1550,81 +1791,111 @@ export function FinanceView({
               </div>
 
               {txType === 'transfer' ? (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label
-                      htmlFor="tx-from"
-                      className="block text-xs font-medium text-slate-700 mb-1"
-                    >
-                      轉出帳戶
-                    </label>
-                    <select
-                      id="tx-from"
-                      disabled={isEditingDeletedAccountTx}
-                      value={txAccountId}
-                      onChange={(e) => setTxAccountId(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
-                    >
-                      {!accounts.some((a) => a.id === txAccountId) && (
-                        <option value={txAccountId}>
-                          {editingTx?.accountName
-                            ? `${editingTx.accountName}(已刪除)`
-                            : '已刪除帳戶'}
-                        </option>
-                      )}
-                      {accounts.map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {a.name}
-                        </option>
-                      ))}
-                    </select>
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label
+                        htmlFor="tx-from"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        轉出帳戶
+                      </label>
+                      <select
+                        id="tx-from"
+                        disabled={isEditingDeletedAccountTx}
+                        value={txAccountId}
+                        onChange={(e) => setTxAccountId(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
+                      >
+                        {!accounts.some((a) => a.id === txAccountId) && (
+                          <option value={txAccountId}>
+                            {editingTx?.accountName
+                              ? `${editingTx.accountName}(已刪除)`
+                              : '已刪除帳戶'}
+                          </option>
+                        )}
+                        {accounts.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name}（{normalizeCurrencyCode(a.currency)}）
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="tx-to"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        轉入帳戶
+                      </label>
+                      <select
+                        id="tx-to"
+                        disabled={isEditingDeletedAccountTx}
+                        value={txToAccountId}
+                        onChange={(e) => setTxToAccountId(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
+                      >
+                        {!accounts.some((a) => a.id === txToAccountId) && (
+                          <option value={txToAccountId}>
+                            {editingTx?.toAccountName
+                              ? `${editingTx.toAccountName}(已刪除)`
+                              : '已刪除帳戶'}
+                          </option>
+                        )}
+                        {accounts.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name}（{normalizeCurrencyCode(a.currency)}）
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="tx-fee"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        轉帳手續費（由 A 扣除）
+                      </label>
+                      <input
+                        id="tx-fee"
+                        type="number"
+                        min="0"
+                        step="any"
+                        disabled={isEditingDeletedAccountTx}
+                        value={txFee}
+                        onChange={(e) => setTxFee(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label
-                      htmlFor="tx-to"
-                      className="block text-xs font-medium text-slate-700 mb-1"
-                    >
-                      轉入帳戶
-                    </label>
-                    <select
-                      id="tx-to"
-                      disabled={isEditingDeletedAccountTx}
-                      value={txToAccountId}
-                      onChange={(e) => setTxToAccountId(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
-                    >
-                      {!accounts.some((a) => a.id === txToAccountId) && (
-                        <option value={txToAccountId}>
-                          {editingTx?.toAccountName
-                            ? `${editingTx.toAccountName}(已刪除)`
-                            : '已刪除帳戶'}
-                        </option>
-                      )}
-                      {accounts.map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {a.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="tx-fee"
-                      className="block text-xs font-medium text-slate-700 mb-1"
-                    >
-                      轉帳手續費（由 A 扣除）
-                    </label>
-                    <input
-                      id="tx-fee"
-                      type="number"
-                      min="0"
-                      step="1"
-                      disabled={isEditingDeletedAccountTx}
-                      value={txFee}
-                      onChange={(e) => setTxFee(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
-                    />
-                  </div>
+
+                  {isCrossCurrencyTransfer && !isEditingDeletedAccountTx && (
+                    <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-3 space-y-2">
+                      <div>
+                        <label
+                          htmlFor="tx-fx-rate"
+                          className="block text-xs font-medium text-blue-900 mb-1"
+                        >
+                          匯率（1 {txSourceCurrency} ＝ ？ {txDestCurrency}）
+                        </label>
+                        <input
+                          id="tx-fx-rate"
+                          type="number"
+                          min="0"
+                          step="any"
+                          value={txFxRate}
+                          onChange={(e) => setTxFxRate(e.target.value)}
+                          placeholder={`例如 ${txSourceCurrency === 'USD' && txDestCurrency === 'TWD' ? '32.5' : '1.0'}`}
+                          className="w-full rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-sm font-mono text-slate-900"
+                        />
+                      </div>
+                      <p className="text-xs text-blue-800 font-mono tabular-nums">
+                        {previewTransferToAmount != null
+                          ? `轉出 ${formatMoney(Number(txAmount), txSourceCurrency)} → 轉入 ${formatMoney(previewTransferToAmount, txDestCurrency)}`
+                          : `跨幣別轉帳需填寫匯率才能儲存`}
+                      </p>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="grid grid-cols-2 gap-3">
@@ -1651,7 +1922,7 @@ export function FinanceView({
                       )}
                       {accounts.map((a) => (
                         <option key={a.id} value={a.id}>
-                          {a.name}
+                          {a.name}（{normalizeCurrencyCode(a.currency)}）
                         </option>
                       ))}
                     </select>

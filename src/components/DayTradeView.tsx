@@ -25,24 +25,34 @@ import {
   buildDayTradeAvailableMonths,
   buildMonthlyDayTradeBars,
   computeDayTradePnL,
+  computeDayTradePnLByCurrency,
   formatDayTradeAvgPrice,
   formatDayTradeIntCurrency,
   round2,
 } from '../utils/dayTradeMath';
 import { getDefaultDayTradeReflectionDate } from '../utils/dayTradeReflection';
 import {
+  DEFAULT_CURRENCY,
   EXPENSE_CHART_COLORS,
-  formatCurrency,
+  formatMoney,
   formatMonthLabel,
+  getCurrencyLabelOrder,
 } from '../utils/financeMath';
 import { DayTradeReflectionSection } from './DayTradeReflectionSection';
 import { MonthPickerField } from './ui/MonthPickerField';
+
+export interface CurrencyUnrealizedSummary {
+  unrealizedPnL: number;
+  unrealizedReturnPct: number;
+  longTermCount: number;
+}
 
 interface DayTradeViewProps {
   trades: StockTrade[];
   unrealizedPnL?: number;
   unrealizedReturnPct?: number;
   longTermCount?: number;
+  unrealizedByCurrency?: Record<string, CurrencyUnrealizedSummary>;
   dayTradeReflections?: Record<string, DayTradeReflection>;
   onSaveDayTradeReflection?: (reflection: DayTradeReflection) => void;
   onDeleteDayTradeReflection?: (date: string) => void;
@@ -77,6 +87,7 @@ export function DayTradeView({
   unrealizedPnL = 0,
   unrealizedReturnPct = 0,
   longTermCount = 0,
+  unrealizedByCurrency,
   dayTradeReflections = {},
   onSaveDayTradeReflection,
   onDeleteDayTradeReflection,
@@ -90,6 +101,7 @@ export function DayTradeView({
   );
 
   const [monthFilter, setMonthFilter] = useState<string>(currentMonth);
+  const [selectedCurrency, setSelectedCurrency] = useState<string>(DEFAULT_CURRENCY);
   const [donutTab, setDonutTab] = useState<DonutTab>('profit');
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
   const [hoveredSymbol, setHoveredSymbol] = useState<string | null>(null);
@@ -129,10 +141,39 @@ export function DayTradeView({
   const canGoPrevMonth = Boolean(prevAvailableMonth);
   const canGoNextMonth = Boolean(nextAvailableMonth);
 
-  const monthResult = useMemo(
-    () => computeDayTradePnL(trades, effectiveMonth),
+  const monthByCurrency = useMemo(
+    () => computeDayTradePnLByCurrency(trades, effectiveMonth),
     [trades, effectiveMonth]
   );
+
+  const availableCurrencies = useMemo(() => {
+    const merged = [
+      ...monthByCurrency.currencies,
+      ...Object.keys(unrealizedByCurrency ?? {}),
+    ];
+    return getCurrencyLabelOrder(merged.length > 0 ? merged : [DEFAULT_CURRENCY]);
+  }, [monthByCurrency.currencies, unrealizedByCurrency]);
+
+  const activeCurrency = availableCurrencies.includes(selectedCurrency)
+    ? selectedCurrency
+    : availableCurrencies.includes(DEFAULT_CURRENCY)
+    ? DEFAULT_CURRENCY
+    : availableCurrencies[0] ?? DEFAULT_CURRENCY;
+
+  const emptyDayTradeResult = useMemo(() => computeDayTradePnL([], effectiveMonth), [effectiveMonth]);
+  const monthResult = monthByCurrency.byCurrency[activeCurrency] ?? emptyDayTradeResult;
+
+  const activeUnrealized: CurrencyUnrealizedSummary = unrealizedByCurrency
+    ? unrealizedByCurrency[activeCurrency] ?? {
+        unrealizedPnL: 0,
+        unrealizedReturnPct: 0,
+        longTermCount: 0,
+      }
+    : {
+        unrealizedPnL,
+        unrealizedReturnPct,
+        longTermCount,
+      };
 
   const effectiveReflectionDate = selectedReflectionDate.startsWith(
     `${effectiveMonth}-`
@@ -202,8 +243,9 @@ export function DayTradeView({
 
   const todayPnL = useMemo(() => {
     const todayTrades = trades.filter((t) => t.date === today);
-    return computeDayTradePnL(todayTrades).summary.netPnL;
-  }, [trades, today]);
+    const byCur = computeDayTradePnLByCurrency(todayTrades);
+    return byCur.byCurrency[activeCurrency]?.summary.netPnL ?? 0;
+  }, [trades, today, activeCurrency]);
 
   const profitSlices = useMemo<DayTradeDonutSlice[]>(() => {
     const winners = monthResult.bySymbol
@@ -284,9 +326,40 @@ export function DayTradeView({
     <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6 pb-24 lg:pb-8">
       {/* Month Picker Bar (matching FinanceView 歷史統計月份) */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900">
-        <span className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-          當沖損益統計
-        </span>
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+            當沖損益統計（{activeCurrency}）
+          </span>
+          {availableCurrencies.length > 1 && (
+            <div
+              role="tablist"
+              aria-label="切換當沖統計幣別"
+              className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-zinc-800"
+            >
+              {availableCurrencies.map((code) => (
+                <button
+                  key={code}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeCurrency === code}
+                  onClick={() => {
+                    setSelectedCurrency(code);
+                    setSelectedSymbol(null);
+                    setHoveredSymbol(null);
+                    setExpandedDates({});
+                  }}
+                  className={`px-2.5 py-0.5 rounded-md text-xs font-mono font-medium transition-colors whitespace-nowrap ${
+                    activeCurrency === code
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-50'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-zinc-300'
+                  }`}
+                >
+                  {code}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
           <label
@@ -338,33 +411,33 @@ export function DayTradeView({
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
-            今日當沖損益（{today}）
+            {activeCurrency} 今日當沖損益（{today}）
           </div>
           <div
             className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${getPnLTextColorClass(
               todayPnL
             )}`}
           >
-            {formatDayTradeIntCurrency(todayPnL)}
+            {formatDayTradeIntCurrency(todayPnL, activeCurrency)}
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
-            本月當沖損益（{formatMonthLabel(effectiveMonth)}）
+            {activeCurrency} 本月當沖損益（{formatMonthLabel(effectiveMonth)}）
           </div>
           <div
             className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${getPnLTextColorClass(
               monthResult.summary.netPnL
             )}`}
           >
-            {formatDayTradeIntCurrency(monthResult.summary.netPnL)}
+            {formatDayTradeIntCurrency(monthResult.summary.netPnL, activeCurrency)}
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
-            本月勝率
+            本月勝率（{activeCurrency}）
           </div>
           <div className="mt-1 flex items-baseline gap-2">
             <span className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-zinc-50">
@@ -380,24 +453,24 @@ export function DayTradeView({
 
         <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
-            未實現損益（含手續費成本）
+            {activeCurrency} 未實現損益（含手續費成本）
           </div>
           <div
             className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${
-              unrealizedPnL >= 0
+              activeUnrealized.unrealizedPnL >= 0
                 ? 'text-rose-600 dark:text-rose-400'
                 : 'text-emerald-600 dark:text-emerald-400'
             }`}
           >
-            {formatCurrency(unrealizedPnL, true)}{' '}
+            {formatMoney(activeUnrealized.unrealizedPnL, activeCurrency, true)}{' '}
             <span className="text-xs font-medium">
-              ({unrealizedReturnPct >= 0 ? '+' : ''}
-              {unrealizedReturnPct.toFixed(2)}%)
+              ({activeUnrealized.unrealizedReturnPct >= 0 ? '+' : ''}
+              {activeUnrealized.unrealizedReturnPct.toFixed(2)}%)
             </span>
           </div>
-          {longTermCount > 0 && (
+          {activeUnrealized.longTermCount > 0 && (
             <div className="mt-1 text-xs text-slate-400 dark:text-zinc-500">
-              不含 {longTermCount} 檔長期持股
+              不含 {activeUnrealized.longTermCount} 檔長期持股
             </div>
           )}
         </div>
@@ -541,7 +614,7 @@ export function DayTradeView({
                             | undefined;
                           if (!payload) return ['', ''];
                           return [
-                            `${formatDayTradeIntCurrency(payload.rawPnL)} (${payload.percentage.toFixed(1)}%)`,
+                            `${formatDayTradeIntCurrency(payload.rawPnL, activeCurrency)} (${payload.percentage.toFixed(1)}%)`,
                             payload.label,
                           ];
                         }}
@@ -568,7 +641,7 @@ export function DayTradeView({
                         monthResult.summary.netPnL
                       )}`}
                     >
-                      {formatDayTradeIntCurrency(monthResult.summary.netPnL)}
+                      {formatDayTradeIntCurrency(monthResult.summary.netPnL, activeCurrency)}
                     </span>
                   </div>
                 </div>
@@ -613,7 +686,7 @@ export function DayTradeView({
                               slice.rawPnL
                             )}`}
                           >
-                            {formatDayTradeIntCurrency(slice.rawPnL)}
+                            {formatDayTradeIntCurrency(slice.rawPnL, activeCurrency)}
                           </span>
                           <span className="w-14 text-right text-xs text-slate-500 dark:text-zinc-400">
                             {slice.percentage.toFixed(1)}%
@@ -672,7 +745,7 @@ export function DayTradeView({
                   <Tooltip
                     formatter={(value: unknown) => {
                       if (value === null || value === undefined) return ['無當沖', ''];
-                      return [formatDayTradeIntCurrency(Number(value)), '當沖損益'];
+                      return [formatDayTradeIntCurrency(Number(value), activeCurrency), '當沖損益'];
                     }}
                     labelFormatter={(_label: unknown, payload: any) => {
                       const date = payload?.[0]?.payload?.date;
@@ -772,7 +845,7 @@ export function DayTradeView({
                               day.totalPnL
                             )}`}
                           >
-                            {formatDayTradeIntCurrency(day.totalPnL)}
+                            {formatDayTradeIntCurrency(day.totalPnL, activeCurrency)}
                           </td>
                           <td className="px-4 py-3 text-right whitespace-nowrap">
                             <button
@@ -847,17 +920,14 @@ export function DayTradeView({
                                           )}
                                         </td>
                                         <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-500 dark:text-zinc-400 whitespace-nowrap">
-                                          $
-                                          {Math.round(
-                                            item.feesAndTax
-                                          ).toLocaleString('zh-TW')}
+                                          {formatMoney(item.feesAndTax, activeCurrency)}
                                         </td>
                                         <td
                                           className={`px-3 py-2 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${getPnLTextColorClass(
                                             item.pnl
                                           )}`}
                                         >
-                                          {formatDayTradeIntCurrency(item.pnl)}
+                                          {formatDayTradeIntCurrency(item.pnl, activeCurrency)}
                                         </td>
                                       </tr>
                                     ))}
@@ -881,6 +951,7 @@ export function DayTradeView({
         month={effectiveMonth}
         today={today}
         selectedDate={effectiveReflectionDate}
+        currency={activeCurrency}
         monthDays={monthResult.days}
         reflections={dayTradeReflections}
         onRequestSelectDate={(date) =>
