@@ -12,6 +12,7 @@ import { useMemo, useState, type FormEvent } from 'react';
 import type {
   Account,
   DayTradeReflection,
+  MarketHoliday,
   StockMarket,
   StockSession,
   StockSetting,
@@ -55,6 +56,12 @@ import {
   validateStockUnitPrice,
 } from '../utils/financeMath';
 import { getTaipeiToday } from '../services/storageService';
+import {
+  buildHolidayDateMap,
+  getHolidaysForMarket,
+  isMarketHoliday,
+  resolveTradeSettleDate,
+} from '../utils/postingDate';
 import { DayTradeView, type CurrencyUnrealizedSummary } from './DayTradeView';
 import { DatePickerField } from './ui/DatePickerField';
 import { MonthPickerField } from './ui/MonthPickerField';
@@ -70,6 +77,7 @@ interface StocksViewProps {
   dayTradeReflections?: Record<string, DayTradeReflection>;
   accounts?: Account[];
   transactions?: Transaction[];
+  marketHolidays?: MarketHoliday[];
   onAddTrade: (
     trade: Omit<StockTrade, 'id' | 'createdAt'>,
     linkedAccountId?: string
@@ -110,6 +118,7 @@ export function StocksView({
   dayTradeReflections = {},
   accounts = [],
   transactions = [],
+  marketHolidays = [],
   onAddTrade,
   onUpdateTrade,
   onDeleteTrade,
@@ -148,6 +157,10 @@ export function StocksView({
   const [name, setName] = useState('');
   const [date, setDate] = useState(today);
   const [settleDays, setSettleDays] = useState<1 | 2>(2);
+  const [settleDateOverride, setSettleDateOverride] = useState<string>('');
+  const [settleDateSource, setSettleDateSource] = useState<'auto' | 'manual'>('auto');
+  const [isEditingSettleDate, setIsEditingSettleDate] = useState(false);
+  const [showManualRevertPrompt, setShowManualRevertPrompt] = useState(false);
   const [shares, setShares] = useState('');
   const [price, setPrice] = useState('');
   const [fee, setFee] = useState('');
@@ -166,6 +179,15 @@ export function StocksView({
   const [linkAccount, setLinkAccount] = useState(false);
   const [linkedAccountId, setLinkedAccountId] = useState('');
   const [formError, setFormError] = useState('');
+
+  const holidaysByMarket = useMemo(
+    () => buildHolidayDateMap(marketHolidays),
+    [marketHolidays]
+  );
+  const activeMarketHolidays = useMemo(
+    () => getHolidaysForMarket(holidaysByMarket, market),
+    [holidaysByMarket, market]
+  );
 
   const defaultBrokerageAccountId = useMemo(() => {
     const secAcc = accounts.find((a) => a.type === '投資證券');
@@ -268,6 +290,30 @@ export function StocksView({
     setCurrencyPreset(isPreset ? defaults.currency : OTHER_CURRENCY_VALUE);
     setCustomCurrency(isPreset ? '' : defaults.currency);
     setSettleDays(defaults.settleDays);
+    if (settleDateSource === 'manual') {
+      setShowManualRevertPrompt(true);
+    }
+  };
+
+  const handleTradeDateChange = (nextDate: string) => {
+    setDate(nextDate);
+    if (settleDateSource === 'manual') {
+      setShowManualRevertPrompt(true);
+    }
+  };
+
+  const handleSettleDaysChange = (nextDays: 1 | 2) => {
+    setSettleDays(nextDays);
+    if (settleDateSource === 'manual') {
+      setShowManualRevertPrompt(true);
+    }
+  };
+
+  const handleRevertSettleDateToAuto = () => {
+    setSettleDateSource('auto');
+    setSettleDateOverride('');
+    setIsEditingSettleDate(false);
+    setShowManualRevertPrompt(false);
   };
 
   const openModal = () => {
@@ -284,6 +330,10 @@ export function StocksView({
     setName('');
     setDate(today);
     setSettleDays(2);
+    setSettleDateOverride('');
+    setSettleDateSource('auto');
+    setIsEditingSettleDate(false);
+    setShowManualRevertPrompt(false);
     setShares('');
     setPrice('');
     setFee('');
@@ -325,6 +375,16 @@ export function StocksView({
     setName(buy.name);
     setDate(buy.date);
     setSettleDays(normalizeStockSettleDays(buy.settleDays));
+    const pairOverride =
+      buy.settleDateSource === 'manual' && buy.settleDateOverride
+        ? buy.settleDateOverride
+        : sell.settleDateSource === 'manual' && sell.settleDateOverride
+          ? sell.settleDateOverride
+          : '';
+    setSettleDateSource(pairOverride ? 'manual' : 'auto');
+    setSettleDateOverride(pairOverride);
+    setIsEditingSettleDate(false);
+    setShowManualRevertPrompt(false);
     setShares('');
     setDtBuyShares(String(buy.shares));
     setDtBuyTime(normalizeTradeTime(buy.tradeTime) ?? '');
@@ -387,6 +447,14 @@ export function StocksView({
     setName(trade.name);
     setDate(trade.date);
     setSettleDays(normalizeStockSettleDays(trade.settleDays));
+    const singleOverride =
+      trade.settleDateSource === 'manual' && trade.settleDateOverride
+        ? trade.settleDateOverride
+        : '';
+    setSettleDateSource(singleOverride ? 'manual' : 'auto');
+    setSettleDateOverride(singleOverride);
+    setIsEditingSettleDate(false);
+    setShowManualRevertPrompt(false);
     setShares(String(trade.shares));
     setPrice(String(trade.price));
     setFee(formatStockFeeTaxInput(trade.fee, trade.tax, trade.side));
@@ -473,6 +541,14 @@ export function StocksView({
     e.preventDefault();
 
     if (isDayTradeMode) {
+      if (
+        settleDateSource === 'manual' &&
+        !/^\d{4}-\d{2}-\d{2}$/.test(settleDateOverride.trim())
+      ) {
+        setFormError('請選擇有效的手動交割日期');
+        return;
+      }
+
       const built = buildDayTradePairPayloads({
         pairId: editingPairId ?? undefined,
         symbol,
@@ -482,6 +558,9 @@ export function StocksView({
         currency: resolvedFormCurrency,
         session,
         settleDays,
+        settleDateOverride:
+          settleDateSource === 'manual' ? settleDateOverride.trim().slice(0, 10) : null,
+        settleDateSource,
         buyShares: dtBuyShares,
         sellShares: dtSellShares,
         buyPrice: dtBuyPrice,
@@ -582,7 +661,23 @@ export function StocksView({
       resolvedFxRate = fx;
     }
 
+    if (
+      side !== 'dividend' &&
+      settleDateSource === 'manual' &&
+      !/^\d{4}-\d{2}-\d{2}$/.test(settleDateOverride.trim())
+    ) {
+      setFormError('請選擇有效的手動交割日期');
+      return;
+    }
+
     const normalizedTime = normalizeTradeTime(tradeTime);
+    const manualSettleOverride =
+      side !== 'dividend' && settleDateSource === 'manual' && settleDateOverride.trim()
+        ? settleDateOverride.trim().slice(0, 10)
+        : null;
+    const resolvedSettleSource: 'auto' | 'manual' = manualSettleOverride
+      ? 'manual'
+      : 'auto';
     const tradePayload: Omit<StockTrade, 'id' | 'createdAt'> = {
       symbol: sym,
       name: name.trim() || sym,
@@ -593,6 +688,8 @@ export function StocksView({
       fee: feeValidation.fee,
       tax: feeValidation.tax,
       settleDays: normalizeStockSettleDays(settleDays),
+      settleDateOverride: manualSettleOverride,
+      settleDateSource: resolvedSettleSource,
       market,
       currency: resolvedFormCurrency,
       fxRate: resolvedFxRate,
@@ -643,7 +740,18 @@ export function StocksView({
     side === 'buy'
       ? previewGross + previewFee + previewTax
       : Math.max(0, previewGross - previewFee - previewTax);
-  const previewSettlementDate = computeSettlementDate(date, settleDays);
+  const autoSettlementDate = computeSettlementDate(
+    date,
+    settleDays,
+    activeMarketHolidays
+  );
+  const previewSettlementDate =
+    settleDateSource === 'manual' && /^\d{4}-\d{2}-\d{2}$/.test(settleDateOverride)
+      ? settleDateOverride
+      : autoSettlementDate;
+  const isTradeDateMarketHoliday =
+    (isDayTradeMode || side !== 'dividend') &&
+    isMarketHoliday(date, activeMarketHolidays);
   const parsedFxPreview = Number(fxRateInput);
   const previewLinkedAccountAmount = isCrossCurrencyLink
     ? Number.isFinite(parsedFxPreview) && parsedFxPreview > 0
@@ -1145,7 +1253,7 @@ export function StocksView({
                           <div>
                             {t.side === 'dividend'
                               ? t.date
-                              : `成交 ${t.date} · 交割 ${computeSettlementDate(t.date, t.settleDays ?? 2)}`}
+                              : `成交 ${t.date} · 交割 ${resolveTradeSettleDate(t, holidaysByMarket)}${t.settleDateSource === 'manual' && t.settleDateOverride ? '（手動）' : ''}`}
                           </div>
                           {(tradeSession === 'night' || displayTime) && (
                             <div className="text-[11px] text-slate-400 dark:text-zinc-500">
@@ -1458,11 +1566,48 @@ export function StocksView({
                     id="st-date"
                     ariaLabel={side === 'dividend' ? '發放／除息日' : '成交日期'}
                     value={date}
-                    onChange={setDate}
+                    onChange={handleTradeDateChange}
                     className="w-full px-2.5 py-2"
                   />
                 </div>
               </div>
+
+              {isTradeDateMarketHoliday && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200"
+                >
+                  <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    提醒：{date} 為 {market} 市場休市日，交割日已自動順延至下一個營業日起算。
+                  </span>
+                </div>
+              )}
+
+              {showManualRevertPrompt && settleDateSource === 'manual' && (isDayTradeMode || side !== 'dividend') && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-900 dark:border-blue-800/60 dark:bg-blue-950/30 dark:text-blue-200"
+                >
+                  <span>交割日已手動指定，是否改回自動計算？</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleRevertSettleDateToAuto}
+                      className="rounded border border-blue-300 bg-white px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100"
+                    >
+                      改回自動計算
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowManualRevertPrompt(false)}
+                      className="rounded px-2 py-1 text-xs text-slate-600 hover:bg-white/60"
+                    >
+                      維持手動
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Session & Optional Trade Time (single trade mode keeps time inline; day-trade puts time in each leg) */}
               <div className={`grid gap-3 ${isDayTradeMode ? 'grid-cols-2' : 'grid-cols-2'}`}>
@@ -1514,7 +1659,7 @@ export function StocksView({
                           type="button"
                           role="radio"
                           aria-checked={settleDays === days}
-                          onClick={() => setSettleDays(days)}
+                          onClick={() => handleSettleDaysChange(days)}
                           className={`py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                             settleDays === days
                               ? 'bg-white text-slate-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-50'
@@ -1769,8 +1914,53 @@ export function StocksView({
                         賣出超出 {dtPreview.excessSellShares.toLocaleString('zh-TW')} 股，需由既有庫存扣除
                       </div>
                     )}
-                    <div className="pt-0.5 font-mono tabular-nums text-slate-500 dark:text-zinc-400">
-                      成交 {date} · 交割 {previewSettlementDate}
+                    <div className="pt-1 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-slate-600 dark:text-zinc-300">
+                        <span>
+                          成交 {date} · 交割日 {previewSettlementDate} (T+{settleDays})
+                          {settleDateSource === 'manual' ? '（手動）' : ''}
+                        </span>
+                        <div className="inline-flex items-center gap-2 font-sans">
+                          {settleDateSource === 'manual' && (
+                            <button
+                              type="button"
+                              onClick={handleRevertSettleDateToAuto}
+                              className="text-xs font-medium text-blue-600 hover:underline"
+                            >
+                              改回自動
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!settleDateOverride) {
+                                setSettleDateOverride(previewSettlementDate);
+                              }
+                              setIsEditingSettleDate((v) => !v);
+                            }}
+                            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                          >
+                            {isEditingSettleDate ? '完成修改' : '手動修改'}
+                          </button>
+                        </div>
+                      </div>
+                      {isEditingSettleDate && (
+                        <div className="flex items-center gap-2 pt-0.5">
+                          <span className="text-xs text-slate-600 whitespace-nowrap">
+                            指定交割日：
+                          </span>
+                          <DatePickerField
+                            ariaLabel="手動指定交割日"
+                            value={settleDateOverride || previewSettlementDate}
+                            onChange={(nextVal) => {
+                              setSettleDateOverride(nextVal);
+                              setSettleDateSource('manual');
+                              setShowManualRevertPrompt(false);
+                            }}
+                            className="px-2.5 py-1 bg-white"
+                          />
+                        </div>
+                      )}
                     </div>
                   </div>
                 </>
@@ -1837,7 +2027,7 @@ export function StocksView({
                             type="button"
                             role="radio"
                             aria-checked={settleDays === days}
-                            onClick={() => setSettleDays(days)}
+                            onClick={() => handleSettleDaysChange(days)}
                             className={`py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                               settleDays === days
                                 ? 'bg-white text-slate-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-50'
@@ -1905,8 +2095,53 @@ export function StocksView({
                       </span>
                     </div>
                     {side !== 'dividend' && (
-                      <div className="pt-0.5 font-mono tabular-nums text-slate-500 dark:text-zinc-400">
-                        成交 {date} · 交割 {previewSettlementDate}
+                      <div className="pt-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-slate-600 dark:text-zinc-300">
+                          <span>
+                            成交 {date} · 交割日 {previewSettlementDate} (T+{settleDays})
+                            {settleDateSource === 'manual' ? '（手動）' : ''}
+                          </span>
+                          <div className="inline-flex items-center gap-2 font-sans">
+                            {settleDateSource === 'manual' && (
+                              <button
+                                type="button"
+                                onClick={handleRevertSettleDateToAuto}
+                                className="text-xs font-medium text-blue-600 hover:underline"
+                              >
+                                改回自動
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!settleDateOverride) {
+                                  setSettleDateOverride(previewSettlementDate);
+                                }
+                                setIsEditingSettleDate((v) => !v);
+                              }}
+                              className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                            >
+                              {isEditingSettleDate ? '完成修改' : '手動修改'}
+                            </button>
+                          </div>
+                        </div>
+                        {isEditingSettleDate && (
+                          <div className="flex items-center gap-2 pt-0.5">
+                            <span className="text-xs text-slate-600 whitespace-nowrap">
+                              指定交割日：
+                            </span>
+                            <DatePickerField
+                              ariaLabel="手動指定交割日"
+                              value={settleDateOverride || previewSettlementDate}
+                              onChange={(nextVal) => {
+                                setSettleDateOverride(nextVal);
+                                setSettleDateSource('manual');
+                                setShowManualRevertPrompt(false);
+                              }}
+                              className="px-2.5 py-1 bg-white"
+                            />
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

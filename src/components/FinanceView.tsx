@@ -13,12 +13,13 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { Fragment, useMemo, useState, type FormEvent } from 'react';
+import { Fragment, useEffect, useMemo, useState, type FormEvent } from 'react';
 import type {
   Account,
   AccountType,
   CategoryKind,
   FinanceCategory,
+  MarketHoliday,
   StockTrade,
   Transaction,
   TransactionType,
@@ -31,6 +32,7 @@ import {
   buildDayTradeRemainderTxIds,
   buildTransactionDisplayRows,
   clampFinanceMonth,
+  computeAccountPostingBalances,
   computeDayTradeExclusions,
   computeExpenseBreakdown,
   computeFinanceSummaryByCurrency,
@@ -56,7 +58,12 @@ import {
   resolveTransferCountsAsCashflow,
   roundMoney2,
 } from '../utils/financeMath';
-import { getTaipeiToday } from '../services/storageService';
+import {
+  buildHolidayDateMap,
+  buildStockTradeMap,
+  getPostingDate,
+  getTaipeiToday,
+} from '../utils/postingDate';
 import { AccountDetailView } from './AccountDetailView';
 import { ExpenseDonutCard } from './ExpenseDonutCard';
 import { StatementImportModal } from './StatementImportModal';
@@ -77,7 +84,9 @@ interface FinanceViewProps {
   accounts: Account[];
   transactions: Transaction[];
   stockTrades?: StockTrade[];
+  marketHolidays?: MarketHoliday[];
   categories: FinanceCategory[];
+  todayOverride?: string;
   onSaveAccount: (account: Omit<Account, 'id'> & { id?: string }) => void;
   onDeleteAccount: (id: string, mode: 'purge' | 'keep') => void | Promise<void>;
   onAddTransaction: (tx: Omit<Transaction, 'id' | 'createdAt'>) => void;
@@ -104,7 +113,9 @@ export function FinanceView({
   accounts,
   transactions,
   stockTrades = [],
+  marketHolidays = [],
   categories,
+  todayOverride,
   onSaveAccount,
   onDeleteAccount,
   onAddTransaction,
@@ -118,19 +129,25 @@ export function FinanceView({
   onDeleteCategory,
   onReorderCategory,
 }: FinanceViewProps) {
-  const today = getTaipeiToday();
+  const today = todayOverride ?? getTaipeiToday();
   const currentMonth = today.slice(0, 7);
+
+  const stockById = useMemo(() => buildStockTradeMap(stockTrades), [stockTrades]);
+  const holidaysByMarket = useMemo(
+    () => buildHolidayDateMap(marketHolidays),
+    [marketHolidays]
+  );
 
   const maxMonth = useMemo(() => {
     let latest = currentMonth;
     for (const tx of transactions) {
-      const ym = tx.date?.slice(0, 7);
+      const ym = getPostingDate(tx, stockById, holidaysByMarket).slice(0, 7);
       if (ym && /^\d{4}-\d{2}$/.test(ym) && ym > latest) {
         latest = ym;
       }
     }
     return latest < MIN_FINANCE_MONTH ? MIN_FINANCE_MONTH : latest;
-  }, [currentMonth, transactions]);
+  }, [currentMonth, transactions, stockById, holidaysByMarket]);
 
   const availableMonths = useMemo(
     () => buildAvailableMonths(maxMonth, MIN_FINANCE_MONTH),
@@ -259,6 +276,32 @@ export function FinanceView({
     return map;
   }, [accounts]);
 
+  const postingBalances = useMemo(
+    () =>
+      computeAccountPostingBalances(
+        accounts,
+        transactions,
+        stockTrades,
+        today,
+        accountCurrencyMap,
+        holidaysByMarket
+      ),
+    [accounts, transactions, stockTrades, today, accountCurrencyMap, holidaysByMarket]
+  );
+
+  useEffect(() => {
+    if (!import.meta.env?.DEV) return;
+    for (const pb of postingBalances.values()) {
+      if (Math.abs(pb.balanceDiff) > 0.01) {
+        console.debug(
+          '[postingDate] Account balance diff vs DB balance:',
+          pb.accountId,
+          pb.balanceDiff
+        );
+      }
+    }
+  }, [postingBalances]);
+
   const dayTradeExclusions = useMemo(
     () => computeDayTradeExclusions(stockTrades),
     [stockTrades]
@@ -285,7 +328,8 @@ export function FinanceView({
         monthFilter,
         dayTradeExclusions,
         dayTradeRemainderTxIds,
-        accountTypeMap
+        accountTypeMap,
+        { stockById, today, useSettledBalanceAsNetWorth: true, holidaysByMarket }
       ),
     [
       accounts,
@@ -294,6 +338,9 @@ export function FinanceView({
       dayTradeExclusions,
       dayTradeRemainderTxIds,
       accountTypeMap,
+      stockById,
+      today,
+      holidaysByMarket,
     ]
   );
 
@@ -303,7 +350,7 @@ export function FinanceView({
       codes.push(normalizeCurrencyCode(acc.currency));
     }
     for (const tx of transactions) {
-      if (tx.date?.startsWith(monthFilter)) {
+      if (getPostingDate(tx, stockById, holidaysByMarket).startsWith(monthFilter)) {
         codes.push(resolveTransactionCurrency(tx, accountCurrencyMap));
         if (tx.type === 'transfer' && tx.toAccountId) {
           codes.push(normalizeCurrencyCode(accountCurrencyMap.get(tx.toAccountId)));
@@ -312,7 +359,7 @@ export function FinanceView({
     }
     if (codes.length === 0) return [DEFAULT_CURRENCY];
     return getCurrencyLabelOrder(codes);
-  }, [accounts, transactions, monthFilter, accountCurrencyMap]);
+  }, [accounts, transactions, monthFilter, accountCurrencyMap, stockById, holidaysByMarket]);
 
   const activeChartCurrency = chartCurrencies.includes(chartCurrency)
     ? chartCurrency
@@ -329,7 +376,10 @@ export function FinanceView({
         accountCurrencyMap,
         dayTradeExclusions,
         dayTradeRemainderTxIds,
-        accountTypeMap
+        accountTypeMap,
+        undefined,
+        stockById,
+        holidaysByMarket
       ),
     [
       transactions,
@@ -339,6 +389,8 @@ export function FinanceView({
       dayTradeExclusions,
       dayTradeRemainderTxIds,
       accountTypeMap,
+      stockById,
+      holidaysByMarket,
     ]
   );
 
@@ -351,7 +403,10 @@ export function FinanceView({
         accountCurrencyMap,
         dayTradeExclusions,
         dayTradeRemainderTxIds,
-        accountTypeMap
+        accountTypeMap,
+        undefined,
+        stockById,
+        holidaysByMarket
       ),
     [
       transactions,
@@ -361,22 +416,26 @@ export function FinanceView({
       dayTradeExclusions,
       dayTradeRemainderTxIds,
       accountTypeMap,
+      stockById,
+      holidaysByMarket,
     ]
   );
 
-  // Preview adjustment transaction inside Account Modal when editing current balance
+  // Preview adjustment transaction inside Account Modal when editing current settled balance
   const previewAdjustment = useMemo(() => {
     if (!editingAccount) return null;
     const parsedInput = Number(accBalance);
     if (Number.isNaN(parsedInput) || !Number.isFinite(parsedInput)) return null;
-    const targetBalance = accType === '信用卡' ? -parsedInput || 0 : parsedInput;
+    const targetSettled = accType === '信用卡' ? -parsedInput || 0 : parsedInput;
+    const currentSettled =
+      postingBalances.get(editingAccount.id)?.settledBalance ?? 0;
     return createBalanceAdjustmentPayload(
       editingAccount.id,
-      editingAccount.balance,
-      targetBalance,
+      currentSettled,
+      targetSettled,
       today
     );
-  }, [accBalance, accType, editingAccount, today]);
+  }, [accBalance, accType, editingAccount, postingBalances, today]);
 
   const accountNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -428,6 +487,8 @@ export function FinanceView({
         dayTradeRemainderTxIds,
         accountCurrencyMap,
         accountNameMap,
+        today,
+        holidaysByMarket,
       }),
     [
       transactions,
@@ -436,12 +497,14 @@ export function FinanceView({
       dayTradeRemainderTxIds,
       accountCurrencyMap,
       accountNameMap,
+      today,
+      holidaysByMarket,
     ]
   );
 
   const filteredDisplayRows = useMemo(() => {
     return allDisplayRows.filter((row) => {
-      if (monthFilter && !row.date.startsWith(monthFilter)) return false;
+      if (monthFilter && !row.postingDate.startsWith(monthFilter)) return false;
       if (typeFilter !== 'all' && row.type !== typeFilter) return false;
       if (categoryFilter && row.category !== categoryFilter) {
         return false;
@@ -481,6 +544,7 @@ export function FinanceView({
   const openEditAccountModal = (acc: Account) => {
     const existingCur = normalizeCurrencyCode(acc.currency);
     const isPreset = (PRESET_CURRENCIES as readonly string[]).includes(existingCur);
+    const settled = postingBalances.get(acc.id)?.settledBalance ?? 0;
     setEditingAccount(acc);
     setAccName(acc.name);
     setAccType(acc.type);
@@ -488,10 +552,10 @@ export function FinanceView({
     setAccCustomCurrency(isPreset ? '' : existingCur);
     setAccBalance(
       acc.type === '信用卡'
-        ? acc.balance === 0
+        ? settled === 0
           ? '0'
-          : String(-acc.balance)
-        : String(acc.balance)
+          : String(-settled)
+        : String(settled)
     );
     setAccCreditLimit(
       acc.creditLimit != null && Number.isFinite(acc.creditLimit)
@@ -544,7 +608,13 @@ export function FinanceView({
       parsedCreditLimit = limitNum;
     }
 
-    const bal = accType === '信用卡' ? -parsedInput || 0 : parsedInput;
+    const targetSettled = accType === '信用卡' ? -parsedInput || 0 : parsedInput;
+    const currentSettled = editingAccount
+      ? postingBalances.get(editingAccount.id)?.settledBalance ?? 0
+      : 0;
+    const bal = editingAccount
+      ? roundMoney2(editingAccount.balance + (targetSettled - currentSettled))
+      : targetSettled;
 
     onSaveAccount({
       id: editingAccount?.id,
@@ -901,6 +971,7 @@ export function FinanceView({
           allAccounts={accounts}
           transactions={transactions}
           stockTrades={stockTrades}
+          holidaysByMarket={holidaysByMarket}
           expenseCategories={expenseCategories}
           incomeCategories={incomeCategories}
           dayTradeExclusions={dayTradeExclusions}
@@ -909,6 +980,7 @@ export function FinanceView({
           availableMonths={availableMonths}
           maxMonth={maxMonth}
           currentMonth={currentMonth}
+          todayOverride={today}
           onBack={() => setSelectedAccountId(null)}
           onChangeMonth={(nextMonth) => {
             setMonthFilter(nextMonth);
@@ -1028,6 +1100,20 @@ export function FinanceView({
               <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-slate-900">
                 {formatMoney(group.netWorth, group.currency)}
               </div>
+              {(group.pendingSettlement ?? 0) !== 0 && (
+                <div className="mt-0.5 text-xs font-mono tabular-nums text-slate-500">
+                  另有待交割{' '}
+                  <span
+                    className={
+                      (group.pendingSettlement ?? 0) >= 0
+                        ? 'text-emerald-600'
+                        : 'text-rose-600'
+                    }
+                  >
+                    {formatMoney(group.pendingSettlement ?? 0, group.currency, true)}
+                  </span>
+                </div>
+              )}
             </div>
             <div className="px-6 py-3.5 border-b lg:border-b-0 lg:border-r border-slate-200">
               <div className="text-xs text-slate-500">
@@ -1104,6 +1190,9 @@ export function FinanceView({
           slices={expenseBreakdown.slices}
           totalAmount={expenseBreakdown.totalExpense}
           transactions={transactions}
+          stockById={stockById}
+          holidaysByMarket={holidaysByMarket}
+          todayOverride={today}
           accountNameMap={accountNameMap}
           accountCurrencyMap={accountCurrencyMap}
           accountTypeMap={accountTypeMap}
@@ -1129,6 +1218,9 @@ export function FinanceView({
           slices={incomeBreakdown.slices}
           totalAmount={incomeBreakdown.totalIncome}
           transactions={transactions}
+          stockById={stockById}
+          holidaysByMarket={holidaysByMarket}
+          todayOverride={today}
           accountNameMap={accountNameMap}
           accountCurrencyMap={accountCurrencyMap}
           accountTypeMap={accountTypeMap}
@@ -1193,7 +1285,12 @@ export function FinanceView({
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-              {accounts.map((acc) => (
+              {accounts.map((acc) => {
+                const pb = postingBalances.get(acc.id);
+                const settledBalance = pb?.settledBalance ?? 0;
+                const pendingSettlement = pb?.pendingSettlement ?? 0;
+
+                return (
                 <div
                   key={acc.id}
                   role="button"
@@ -1250,17 +1347,34 @@ export function FinanceView({
                         <div className="text-xs text-slate-500">已刷未繳金額</div>
                         <div
                           className={`text-xl font-semibold font-mono tabular-nums ${
-                            acc.balance < 0 ? 'text-rose-600' : 'text-slate-900'
+                            settledBalance < 0 ? 'text-rose-600' : 'text-slate-900'
                           }`}
                         >
-                          {formatMoney(acc.balance === 0 ? 0 : -acc.balance, acc.currency)}
+                          {formatMoney(
+                            settledBalance === 0 ? 0 : -settledBalance,
+                            acc.currency
+                          )}
                         </div>
+                        {pendingSettlement !== 0 && (
+                          <div className="mt-0.5 text-[11px] font-mono tabular-nums text-slate-500">
+                            待入帳{' '}
+                            <span
+                              className={
+                                pendingSettlement >= 0
+                                  ? 'text-emerald-600'
+                                  : 'text-rose-600'
+                              }
+                            >
+                              {formatMoney(pendingSettlement, acc.currency, true)}
+                            </span>
+                          </div>
+                        )}
                       </div>
                       {acc.creditLimit != null && Number.isFinite(acc.creditLimit) && (
                         <div className="flex items-center justify-between text-xs text-slate-600">
                           <span>可用額度</span>
                           <span className="font-mono tabular-nums font-medium text-slate-900">
-                            {formatMoney(acc.creditLimit + acc.balance, acc.currency)}
+                            {formatMoney(acc.creditLimit + settledBalance, acc.currency)}
                           </span>
                         </div>
                       )}
@@ -1274,11 +1388,25 @@ export function FinanceView({
                     <div className="mt-4">
                       <div
                         className={`text-xl font-semibold font-mono tabular-nums ${
-                          acc.balance >= 0 ? 'text-slate-900' : 'text-rose-600'
+                          settledBalance >= 0 ? 'text-slate-900' : 'text-rose-600'
                         }`}
                       >
-                        {formatMoney(acc.balance, acc.currency)}
+                        {formatMoney(settledBalance, acc.currency)}
                       </div>
+                      {pendingSettlement !== 0 && (
+                        <div className="mt-0.5 text-[11px] font-mono tabular-nums text-slate-500">
+                          待交割{' '}
+                          <span
+                            className={
+                              pendingSettlement >= 0
+                                ? 'text-emerald-600'
+                                : 'text-rose-600'
+                            }
+                          >
+                            {formatMoney(pendingSettlement, acc.currency, true)}
+                          </span>
+                        </div>
+                      )}
                       {acc.note && (
                         <div className="mt-1 text-xs text-slate-400 truncate">
                           {acc.note}
@@ -1287,7 +1415,8 @@ export function FinanceView({
                     </div>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>
@@ -1355,9 +1484,14 @@ export function FinanceView({
                                 <span className="font-medium text-slate-900">
                                   {row.displayTitle}
                                 </span>
-                                {row.hasStaleDate && (
+                                {row.isPendingSettlement && (
                                   <span className="text-[11px] font-medium text-amber-600">
-                                    舊日期，待校正
+                                    待交割
+                                  </span>
+                                )}
+                                {row.isDefaultSettleDays && (
+                                  <span className="text-[11px] text-slate-400">
+                                    交割日預設 T+2
                                   </span>
                                 )}
                               </div>
@@ -1434,17 +1568,10 @@ export function FinanceView({
                                         {leg.tax > 0 ? ` · 稅 ${leg.tax}` : ''}
                                       </span>
                                     )}
-                                    {leg.dateInfo?.isStaleDate && (
-                                      <span className="text-[11px] font-medium text-amber-600">
-                                        舊日期，待校正
-                                      </span>
-                                    )}
                                   </div>
-                                  {leg.dateInfo?.tradeSettleText && (
-                                    <div className="text-[11px] font-mono text-slate-400">
-                                      {leg.dateInfo.tradeSettleText}
-                                    </div>
-                                  )}
+                                  <div className="text-[11px] text-slate-400">
+                                    {leg.noteText}
+                                  </div>
                                 </td>
                                 <td className="px-4 py-2.5 text-slate-500 whitespace-nowrap">
                                   {mergedAccountLabel}
@@ -1514,7 +1641,7 @@ export function FinanceView({
                     return (
                       <tr key={row.id} className="hover:bg-slate-50/70">
                         <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap">
-                          {tx.date}
+                          {row.date}
                         </td>
                         <td className="px-4 py-3 text-xs font-semibold whitespace-nowrap">
                           {tx.type === 'income' && (
@@ -1556,9 +1683,14 @@ export function FinanceView({
                                 </span>
                               )
                             )}
-                            {row.stockDateInfo?.isStaleDate && (
+                            {row.isPendingSettlement && (
                               <span className="text-[11px] font-medium text-amber-600">
-                                舊日期，待校正
+                                待交割
+                              </span>
+                            )}
+                            {row.stockDateInfo?.isDefaultSettleDays && (
+                              <span className="text-[11px] text-slate-400">
+                                交割日預設 T+2
                               </span>
                             )}
                           </div>
@@ -1657,7 +1789,7 @@ export function FinanceView({
                             <button
                               type="button"
                               onClick={() => openEditTxModal(tx)}
-                              aria-label={`編輯 ${tx.date} ${tx.category} 交易`}
+                              aria-label={`編輯 ${row.date} ${tx.category} 交易`}
                               className="p-1.5 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700"
                             >
                               <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1665,7 +1797,7 @@ export function FinanceView({
                             <button
                               type="button"
                               onClick={() => onDeleteTransaction(tx.id)}
-                              aria-label={`刪除 ${tx.date} ${tx.category} 交易`}
+                              aria-label={`刪除 ${row.date} ${tx.category} 交易`}
                               className="p-1.5 rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                             >
                               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1963,15 +2095,19 @@ export function FinanceView({
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-slate-500">目前餘額</span>
-                  <span
-                    className={`font-mono tabular-nums font-semibold ${
-                      deletingAccount.balance >= 0
-                        ? 'text-slate-900'
-                        : 'text-rose-600'
-                    }`}
-                  >
-                    {formatMoney(deletingAccount.balance, deletingAccount.currency)}
-                  </span>
+                  {(() => {
+                    const settledBal =
+                      postingBalances.get(deletingAccount.id)?.settledBalance ?? 0;
+                    return (
+                      <span
+                        className={`font-mono tabular-nums font-semibold ${
+                          settledBal >= 0 ? 'text-slate-900' : 'text-rose-600'
+                        }`}
+                      >
+                        {formatMoney(settledBal, deletingAccount.currency)}
+                      </span>
+                    );
+                  })()}
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-slate-500">關聯交易筆數</span>

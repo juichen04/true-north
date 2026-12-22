@@ -2,6 +2,7 @@ import {
   BookOpen,
   CalendarClock,
   RotateCcw,
+  Settings,
   TrendingUp,
   Wallet,
 } from 'lucide-react';
@@ -24,6 +25,7 @@ const NAV_ITEMS: Array<{
   { id: 'finance', label: '收支紀錄', sublabel: '收支與帳戶互轉', icon: Wallet },
   { id: 'stocks', label: '股票紀錄', sublabel: '成本與未實現損益', icon: TrendingUp },
   { id: 'reflection', label: '每日省思', sublabel: '復盤與明日聚焦', icon: BookOpen },
+  { id: 'settings', label: '設定', sublabel: '休市日與偏好設定', icon: Settings },
 ];
 
 export function Sidebar({
@@ -122,7 +124,7 @@ export function Sidebar({
       {/* Mobile Bottom Navigation */}
       <nav
         aria-label="行動版功能導覽"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-40 grid grid-cols-4 border-t border-slate-200 bg-white/95 backdrop-blur px-1 py-1.5 dark:border-zinc-800 dark:bg-zinc-950/95"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 grid grid-cols-5 border-t border-slate-200 bg-white/95 backdrop-blur px-1 py-1.5 dark:border-zinc-800 dark:bg-zinc-950/95"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;

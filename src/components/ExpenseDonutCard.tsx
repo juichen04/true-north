@@ -9,14 +9,16 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
-import type { AccountType, CategoryKind, Transaction } from '../types/lifeos';
+import type { AccountType, CategoryKind, StockTrade, Transaction } from '../types/lifeos';
 import {
+  DAY_TRADE_PNL_CATEGORY,
   DEFAULT_CURRENCY,
   formatMoney,
   formatMonthLabel,
   getDayTradeExcludedAmount,
   getEffectiveTransactionAmount,
   getFallbackCategoryName,
+  getLinkedStockDateInfo,
   getTransferDestinationAmount,
   isBalanceSystemCategory,
   normalizeCurrencyCode,
@@ -26,6 +28,11 @@ import {
   TRANSFER_OUT_CATEGORY,
   type ExpenseCategorySlice,
 } from '../utils/financeMath';
+import {
+  getPostingDate,
+  getTaipeiToday,
+  type MarketHolidaysByMarketInput,
+} from '../utils/postingDate';
 
 interface ExpenseDonutCardProps {
   kind?: CategoryKind;
@@ -35,6 +42,9 @@ interface ExpenseDonutCardProps {
   totalExpense?: number;
   totalAmount?: number;
   transactions: Transaction[];
+  stockById?: ReadonlyMap<string, StockTrade>;
+  holidaysByMarket?: MarketHolidaysByMarketInput;
+  todayOverride?: string;
   accountNameMap: Map<string, string>;
   accountCurrencyMap?: Map<string, string>;
   accountTypeMap?: ReadonlyMap<string, AccountType>;
@@ -132,6 +142,9 @@ export function ExpenseDonutCard({
   totalExpense,
   totalAmount,
   transactions,
+  stockById,
+  holidaysByMarket,
+  todayOverride,
   accountNameMap,
   accountCurrencyMap,
   accountTypeMap,
@@ -147,6 +160,7 @@ export function ExpenseDonutCard({
   onEditTransaction,
   onDeleteTransaction,
 }: ExpenseDonutCardProps) {
+  const today = todayOverride ?? getTaipeiToday();
   const [hoveredCategory, setHoveredCategory] = useState<string | null>(null);
   const [detailCategory, setDetailCategory] = useState<string | null>(null);
   const [isEditMode, setIsEditMode] = useState(false);
@@ -180,9 +194,11 @@ export function ExpenseDonutCard({
 
   const detailTransactions = useMemo(() => {
     if (!detailCategory) return [];
+    const effDate = (tx: Transaction) =>
+      stockById ? getPostingDate(tx, stockById, holidaysByMarket) : tx.date;
     return transactions
       .filter((tx) => {
-        if (!tx.date.startsWith(monthFilter)) return false;
+        if (!effDate(tx).startsWith(monthFilter)) return false;
 
         if (tx.type === 'transfer') {
           if (!resolveTransferCountsAsCashflow(tx, accountTypeMap)) return false;
@@ -223,11 +239,15 @@ export function ExpenseDonutCard({
         return cat === detailCategory;
       })
       .sort((a, b) => {
-        if (a.date !== b.date) return b.date.localeCompare(a.date);
+        const da = effDate(a);
+        const db = effDate(b);
+        if (da !== db) return db.localeCompare(da);
         return b.createdAt.localeCompare(a.createdAt);
       });
   }, [
     transactions,
+    stockById,
+    holidaysByMarket,
     kind,
     isIncome,
     monthFilter,
@@ -700,6 +720,18 @@ export function ExpenseDonutCard({
                   <tbody className="divide-y divide-slate-100 text-sm">
                     {detailTransactions.map((tx) => {
                       const isChecked = selectedIds.includes(tx.id);
+                      const effDate = stockById
+                        ? getPostingDate(tx, stockById, holidaysByMarket)
+                        : tx.date;
+                      const stockDateInfo = stockById
+                        ? getLinkedStockDateInfo(tx, stockById, holidaysByMarket)
+                        : null;
+                      const isPendingSettlement = effDate > today;
+                      const displayDate =
+                        stockDateInfo?.tradeDate &&
+                        tx.category !== DAY_TRADE_PNL_CATEGORY
+                          ? stockDateInfo.tradeDate
+                          : effDate;
                       const excludedAmount = getDayTradeExcludedAmount(
                         tx,
                         dayTradeExclusions,
@@ -715,7 +747,7 @@ export function ExpenseDonutCard({
                           }`}
                         >
                           <td className="px-5 py-3 font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap">
-                            {tx.date}
+                            {displayDate}
                           </td>
                           <td className="px-4 py-3 text-xs whitespace-nowrap">
                             {tx.type === 'transfer' ? (
@@ -743,15 +775,32 @@ export function ExpenseDonutCard({
                             )}
                           </td>
                           <td className="px-4 py-3 text-sm text-slate-900 break-words">
-                            <div>
-                              {tx.note ? (
-                                tx.note
-                              ) : (
-                                <span className="text-xs text-slate-400">
-                                  （無備註）
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              <span>
+                                {tx.note ? (
+                                  tx.note
+                                ) : (
+                                  <span className="text-xs text-slate-400">
+                                    （無備註）
+                                  </span>
+                                )}
+                              </span>
+                              {isPendingSettlement && (
+                                <span className="text-[11px] font-medium text-amber-600">
+                                  待交割
+                                </span>
+                              )}
+                              {stockDateInfo?.isDefaultSettleDays && (
+                                <span className="text-[11px] text-slate-400">
+                                  交割日預設 T+2
                                 </span>
                               )}
                             </div>
+                            {stockDateInfo?.tradeSettleText && (
+                              <div className="mt-0.5 text-[11px] font-mono text-slate-400">
+                                {stockDateInfo.tradeSettleText}
+                              </div>
+                            )}
                             {excludedAmount > 0 && (
                               <div className="mt-0.5 text-[11px] font-normal text-slate-500">
                                 含當沖 {formatMoney(excludedAmount, resolvedCurrency)}，未計入統計

@@ -11,6 +11,43 @@ import type {
   Transaction,
   TransactionType,
 } from '../types/lifeos';
+import {
+  addBusinessDays,
+  buildDayTradeRemainderTxIds,
+  buildEffectiveCashflows,
+  buildHolidayDateMap,
+  buildStockTradeMap,
+  computeAccountBalancesFromCashflows,
+  computeDayTradeExclusions,
+  computeSettleDate,
+  getHolidaysForMarket,
+  getPostingDate,
+  getTaipeiToday,
+  isMarketHoliday,
+  resolveStockSettleDays,
+  resolveTradeSettleDate,
+  type AccountBalanceSnapshot,
+  type EffectiveCashflow,
+  type HolidayDateListInput,
+  type MarketHolidaysByMarketInput,
+} from './postingDate';
+
+export {
+  buildDayTradeRemainderTxIds,
+  buildEffectiveCashflows,
+  buildHolidayDateMap,
+  computeAccountBalancesFromCashflows,
+  computeDayTradeExclusions,
+  computeSettleDate,
+  getHolidaysForMarket,
+  isMarketHoliday,
+  resolveStockSettleDays,
+  resolveTradeSettleDate,
+  type AccountBalanceSnapshot,
+  type EffectiveCashflow,
+  type HolidayDateListInput,
+  type MarketHolidaysByMarketInput,
+};
 
 export const PRESET_CURRENCIES = ['TWD', 'USD', 'JPY', 'HKD', 'CNY', 'EUR'] as const;
 export const DEFAULT_CURRENCY = 'TWD';
@@ -927,149 +964,6 @@ export function getTransferCashflowStatusLabel(
   return isCreditCardRepayment(tx, accountTypeMap) ? '還款不計入' : '未計入';
 }
 
-/**
- * Computes per-stock-trade day-trade exclusion ratios using the exact same
- * grouping and matching rules as dayTradeMath.ts computeDayTradePnL:
- * - Only considers 'buy' and 'sell' trades with valid date, symbol, positive finite shares and price.
- * - Groups by (date, normalized symbol, normalized currency).
- * - Matched shares M = min(B, S); skips groups where M <= 0.
- * - Returns Map<stockTradeId, excludedRatio> where buy trades get M / B and sell trades get M / S.
- */
-export function computeDayTradeExclusions(
-  stockTrades: StockTrade[]
-): Map<string, number> {
-  interface DaySymbolTradeBucket {
-    buyShares: number;
-    sellShares: number;
-    buyIds: string[];
-    sellIds: string[];
-  }
-
-  const buckets = new Map<string, DaySymbolTradeBucket>();
-
-  for (const t of stockTrades) {
-    if (t.side !== 'buy' && t.side !== 'sell') continue;
-    if (!t.date || !t.symbol) continue;
-    if (
-      !Number.isFinite(t.shares) ||
-      !Number.isFinite(t.price) ||
-      t.shares <= 0 ||
-      t.price <= 0
-    ) {
-      continue;
-    }
-
-    const sym = t.symbol.trim().toUpperCase();
-    const cur = normalizeCurrencyCode(t.currency);
-    const key = `${t.date}\u0000${sym}\u0000${cur}`;
-    const bucket = buckets.get(key) ?? {
-      buyShares: 0,
-      sellShares: 0,
-      buyIds: [],
-      sellIds: [],
-    };
-
-    if (t.side === 'buy') {
-      bucket.buyShares += t.shares;
-      if (t.id) bucket.buyIds.push(t.id);
-    } else {
-      bucket.sellShares += t.shares;
-      if (t.id) bucket.sellIds.push(t.id);
-    }
-
-    buckets.set(key, bucket);
-  }
-
-  const exclusions = new Map<string, number>();
-
-  for (const b of buckets.values()) {
-    const matchedShares = Math.min(b.buyShares, b.sellShares);
-    if (matchedShares <= 0) continue;
-
-    const buyRatio = matchedShares / b.buyShares;
-    const sellRatio = matchedShares / b.sellShares;
-
-    for (const id of b.buyIds) {
-      exclusions.set(id, buyRatio);
-    }
-    for (const id of b.sellIds) {
-      exclusions.set(id, sellRatio);
-    }
-  }
-
-  return exclusions;
-}
-
-/**
- * Identifies linked '投資交易' transactions that already represent ONLY the remainder
- * shares of an asymmetric day-trade pair (not legacy full-leg transactions), so they are
- * not double-excluded when computing cashflow statistics.
- */
-export function buildDayTradeRemainderTxIds(
-  transactions: Transaction[],
-  stockTrades: StockTrade[]
-): Set<string> {
-  const remainderIds = new Set<string>();
-  if (transactions.length === 0 || stockTrades.length === 0) return remainderIds;
-
-  const stockById = new Map<string, StockTrade>();
-  const pairsByPairId = new Map<string, { buy?: StockTrade; sell?: StockTrade }>();
-  for (const st of stockTrades) {
-    stockById.set(st.id, st);
-    if (!st.pairId) continue;
-    const entry = pairsByPairId.get(st.pairId) ?? {};
-    if (st.side === 'buy') entry.buy = st;
-    else if (st.side === 'sell') entry.sell = st;
-    pairsByPairId.set(st.pairId, entry);
-  }
-
-  const pairBuyIdsWithNetTx = new Set<string>();
-  for (const tx of transactions) {
-    if (tx.category === DAY_TRADE_PNL_CATEGORY && tx.stockTradeId) {
-      pairBuyIdsWithNetTx.add(tx.stockTradeId);
-    }
-  }
-
-  for (const tx of transactions) {
-    if (!tx.stockTradeId || tx.category === DAY_TRADE_PNL_CATEGORY) continue;
-    const trade = stockById.get(tx.stockTradeId);
-    if (!trade?.pairId) continue;
-    const pair = pairsByPairId.get(trade.pairId);
-    if (!pair?.buy || !pair?.sell) continue;
-    if (Math.abs(pair.buy.shares - pair.sell.shares) <= 1e-9) continue;
-
-    if (pairBuyIdsWithNetTx.has(pair.buy.id)) {
-      remainderIds.add(tx.id);
-      continue;
-    }
-
-    // Also handle the netPnL === 0 case where no '當沖損益' transaction was created.
-    const fx =
-      trade.fxRate != null && Number.isFinite(trade.fxRate) && trade.fxRate > 0
-        ? trade.fxRate
-        : 1;
-    if (trade.side === 'buy' && pair.buy.shares > pair.sell.shares) {
-      const remShares = pair.buy.shares - pair.sell.shares;
-      const ratio = remShares / pair.buy.shares;
-      const fullCost = pair.buy.shares * pair.buy.price + (pair.buy.fee ?? 0) + (pair.buy.tax ?? 0);
-      const expectedRem = roundMoney2(fullCost * ratio * fx);
-      if (Math.abs(tx.amount - expectedRem) <= 1) {
-        remainderIds.add(tx.id);
-      }
-    } else if (trade.side === 'sell' && pair.sell.shares > pair.buy.shares) {
-      const remShares = pair.sell.shares - pair.buy.shares;
-      const ratio = remShares / pair.sell.shares;
-      const fullProceeds =
-        pair.sell.shares * pair.sell.price - (pair.sell.fee ?? 0) - (pair.sell.tax ?? 0);
-      const expectedRem = roundMoney2(fullProceeds * ratio * fx);
-      if (Math.abs(tx.amount - expectedRem) <= 1) {
-        remainderIds.add(tx.id);
-      }
-    }
-  }
-
-  return remainderIds;
-}
 
 /**
  * Returns the effective cashflow statistics amount after subtracting any day-trade portion.
@@ -1105,6 +999,77 @@ export function getDayTradeExcludedAmount(
   return Math.max(0, roundMoney2(tx.amount - effective));
 }
 
+export interface AccountPostingBalance {
+  accountId: string;
+  settledBalance: number;
+  pendingSettlement: number;
+  pendingCount: number;
+  totalCalculated: number;
+  rawBalance: number;
+  balanceDiff: number;
+}
+
+export interface PostingSummaryContext {
+  stockById?: ReadonlyMap<string, StockTrade>;
+  today?: string;
+  useSettledBalanceAsNetWorth?: boolean;
+  holidaysByMarket?: MarketHolidaysByMarketInput;
+}
+
+/**
+ * Computes settled balance (postingDate <= today) and pending settlement amount
+ * (postingDate > today) for every account using effective cashflows (day-trade matched
+ * legs produce 0 cashflow and emit a single T+2 net PnL cashflow; non-daytrade & remainder
+ * trades post on T+settleDays).
+ */
+export function computeAccountPostingBalances(
+  accounts: Account[],
+  transactions: Transaction[],
+  stockTradesOrMap: StockTrade[] | ReadonlyMap<string, StockTrade> = new Map(),
+  today: string = getTaipeiToday(),
+  accountCurrencyMap?: ReadonlyMap<string, string>,
+  holidaysByMarket?: MarketHolidaysByMarketInput
+): Map<string, AccountPostingBalance> {
+  const resolvedCurrencyMap =
+    accountCurrencyMap ??
+    new Map(accounts.map((a) => [a.id, normalizeCurrencyCode(a.currency)]));
+  const cashflows = buildEffectiveCashflows({
+    transactions,
+    stockTrades: stockTradesOrMap,
+    accountCurrencyMap: resolvedCurrencyMap,
+    holidaysByMarket,
+  });
+  return computeAccountBalancesFromCashflows(accounts, cashflows, today);
+}
+
+export function computeAccountPostingBalance(
+  account: Account,
+  transactions: Transaction[],
+  stockTradesOrMap: StockTrade[] | ReadonlyMap<string, StockTrade> = new Map(),
+  today: string = getTaipeiToday(),
+  accountCurrencyMap?: ReadonlyMap<string, string>,
+  holidaysByMarket?: MarketHolidaysByMarketInput
+): AccountPostingBalance {
+  return (
+    computeAccountPostingBalances(
+      [account],
+      transactions,
+      stockTradesOrMap,
+      today,
+      accountCurrencyMap,
+      holidaysByMarket
+    ).get(account.id) ?? {
+      accountId: account.id,
+      settledBalance: 0,
+      pendingSettlement: 0,
+      pendingCount: 0,
+      totalCalculated: 0,
+      rawBalance: account.balance,
+      balanceDiff: roundMoney2(-account.balance),
+    }
+  );
+}
+
 /**
  * Computes total net worth (sum of account balances, never credit limits) and monthly cashflow totals
  * (including transfers marked countsAsCashflow=true and their fees, excluding credit card repayments by default,
@@ -1116,9 +1081,36 @@ export function computeFinanceSummary(
   monthPrefix: string, // e.g. '2026-11'
   dayTradeExclusions?: ReadonlyMap<string, number>,
   remainderTxIds?: ReadonlySet<string>,
-  accountTypeMap?: ReadonlyMap<string, AccountType>
+  accountTypeMap?: ReadonlyMap<string, AccountType>,
+  postingContext?: PostingSummaryContext
 ) {
-  const netWorth = accounts.reduce((sum, acc) => sum + acc.balance, 0);
+  const stockById = postingContext?.stockById;
+  const holidaysByMarket = postingContext?.holidaysByMarket;
+  const postingBalances = postingContext?.useSettledBalanceAsNetWorth
+    ? computeAccountPostingBalances(
+        accounts,
+        transactions,
+        stockById ?? new Map(),
+        postingContext.today ?? getTaipeiToday(),
+        undefined,
+        holidaysByMarket
+      )
+    : null;
+
+  const netWorth = postingBalances
+    ? accounts.reduce(
+        (sum, acc) => sum + (postingBalances.get(acc.id)?.settledBalance ?? 0),
+        0
+      )
+    : accounts.reduce((sum, acc) => sum + acc.balance, 0);
+  const pendingSettlement = postingBalances
+    ? roundMoney2(
+        accounts.reduce(
+          (sum, acc) => sum + (postingBalances.get(acc.id)?.pendingSettlement ?? 0),
+          0
+        )
+      )
+    : 0;
   const resolvedAccountTypeMap =
     accountTypeMap ?? new Map<string, AccountType>(accounts.map((a) => [a.id, a.type]));
 
@@ -1126,7 +1118,8 @@ export function computeFinanceSummary(
   let monthlyExpense = 0;
 
   for (const tx of transactions) {
-    if (!tx.date.startsWith(monthPrefix)) continue;
+    const effectiveDate = stockById ? getPostingDate(tx, stockById, holidaysByMarket) : tx.date;
+    if (!effectiveDate.startsWith(monthPrefix)) continue;
     if (isBalanceSystemCategory(tx.category)) continue;
     if (tx.type === 'income') {
       const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions, remainderTxIds);
@@ -1144,7 +1137,8 @@ export function computeFinanceSummary(
   }
 
   return {
-    netWorth,
+    netWorth: roundMoney2(netWorth),
+    ...(postingBalances ? { pendingSettlement } : {}),
     monthlyIncome: roundMoney2(monthlyIncome),
     monthlyExpense: roundMoney2(monthlyExpense),
     monthlyNet: roundMoney2(monthlyIncome - monthlyExpense),
@@ -1154,6 +1148,7 @@ export function computeFinanceSummary(
 export interface CurrencyFinanceSummary {
   currency: string;
   netWorth: number;
+  pendingSettlement?: number;
   monthlyIncome: number;
   monthlyExpense: number;
   monthlyNet: number;
@@ -1178,9 +1173,25 @@ export function computeFinanceSummaryByCurrency(
   monthPrefix: string,
   dayTradeExclusions?: ReadonlyMap<string, number>,
   remainderTxIds?: ReadonlySet<string>,
-  accountTypeMap?: ReadonlyMap<string, AccountType>
+  accountTypeMap?: ReadonlyMap<string, AccountType>,
+  postingContext?: PostingSummaryContext
 ): CurrencyFinanceSummary[] {
+  const stockById = postingContext?.stockById;
+  const holidaysByMarket = postingContext?.holidaysByMarket;
   const accountCurrencyMap = new Map<string, string>();
+  for (const acc of accounts) {
+    accountCurrencyMap.set(acc.id, normalizeCurrencyCode(acc.currency));
+  }
+  const postingBalances = postingContext?.useSettledBalanceAsNetWorth
+    ? computeAccountPostingBalances(
+        accounts,
+        transactions,
+        stockById ?? new Map(),
+        postingContext.today ?? getTaipeiToday(),
+        accountCurrencyMap,
+        holidaysByMarket
+      )
+    : null;
   const resolvedAccountTypeMap =
     accountTypeMap ?? new Map<string, AccountType>(accounts.map((a) => [a.id, a.type]));
   const buckets = new Map<string, CurrencyFinanceSummary>();
@@ -1192,6 +1203,7 @@ export function computeFinanceSummaryByCurrency(
       bucket = {
         currency: code,
         netWorth: 0,
+        pendingSettlement: 0,
         monthlyIncome: 0,
         monthlyExpense: 0,
         monthlyNet: 0,
@@ -1202,14 +1214,20 @@ export function computeFinanceSummaryByCurrency(
   };
 
   for (const acc of accounts) {
-    const code = normalizeCurrencyCode(acc.currency);
-    accountCurrencyMap.set(acc.id, code);
+    const code = accountCurrencyMap.get(acc.id) ?? normalizeCurrencyCode(acc.currency);
     const bucket = ensureBucket(code);
-    bucket.netWorth += acc.balance;
+    if (postingBalances) {
+      const pb = postingBalances.get(acc.id);
+      bucket.netWorth += pb?.settledBalance ?? 0;
+      bucket.pendingSettlement = (bucket.pendingSettlement ?? 0) + (pb?.pendingSettlement ?? 0);
+    } else {
+      bucket.netWorth += acc.balance;
+    }
   }
 
   for (const tx of transactions) {
-    if (!tx.date.startsWith(monthPrefix)) continue;
+    const effectiveDate = stockById ? getPostingDate(tx, stockById, holidaysByMarket) : tx.date;
+    if (!effectiveDate.startsWith(monthPrefix)) continue;
     if (isBalanceSystemCategory(tx.category)) continue;
     if (tx.type === 'transfer') {
       if (!resolveTransferCountsAsCashflow(tx, resolvedAccountTypeMap)) continue;
@@ -1248,6 +1266,9 @@ export function computeFinanceSummaryByCurrency(
     return {
       currency: b.currency,
       netWorth: roundMoney2(b.netWorth),
+      ...(postingBalances
+        ? { pendingSettlement: roundMoney2(b.pendingSettlement ?? 0) }
+        : {}),
       monthlyIncome: roundMoney2(b.monthlyIncome),
       monthlyExpense: roundMoney2(b.monthlyExpense),
       monthlyNet: roundMoney2(b.monthlyIncome - b.monthlyExpense),
@@ -1273,7 +1294,9 @@ export function computeAccountMonthlyStats(
   monthPrefix: string,
   dayTradeExclusions?: ReadonlyMap<string, number>,
   remainderTxIds?: ReadonlySet<string>,
-  accountTypeMap?: ReadonlyMap<string, AccountType>
+  accountTypeMap?: ReadonlyMap<string, AccountType>,
+  stockById?: ReadonlyMap<string, StockTrade>,
+  holidaysByMarket?: MarketHolidaysByMarketInput
 ): AccountMonthlyStats {
   let monthlyIncome = 0;
   let monthlyExpense = 0;
@@ -1281,7 +1304,8 @@ export function computeAccountMonthlyStats(
   let monthlyTransferOut = 0;
 
   for (const tx of transactions) {
-    if (!tx.date.startsWith(monthPrefix)) continue;
+    const effectiveDate = stockById ? getPostingDate(tx, stockById, holidaysByMarket) : tx.date;
+    if (!effectiveDate.startsWith(monthPrefix)) continue;
 
     if (tx.type === 'transfer') {
       const counts = resolveTransferCountsAsCashflow(tx, accountTypeMap);
@@ -1387,7 +1411,9 @@ export function computeCategoryBreakdown(
   dayTradeExclusions?: ReadonlyMap<string, number>,
   remainderTxIds?: ReadonlySet<string>,
   accountTypeMap?: ReadonlyMap<string, AccountType>,
-  scopedAccountId?: string
+  scopedAccountId?: string,
+  stockById?: ReadonlyMap<string, StockTrade>,
+  holidaysByMarket?: MarketHolidaysByMarketInput
 ): {
   slices: CategoryChartSlice[];
   totalAmount: number;
@@ -1400,7 +1426,8 @@ export function computeCategoryBreakdown(
     : undefined;
 
   for (const tx of transactions) {
-    if (!tx.date.startsWith(monthPrefix)) continue;
+    const effectiveDate = stockById ? getPostingDate(tx, stockById, holidaysByMarket) : tx.date;
+    if (!effectiveDate.startsWith(monthPrefix)) continue;
 
     if (tx.type === 'transfer' && (kind === 'expense' || kind === 'income')) {
       if (!resolveTransferCountsAsCashflow(tx, accountTypeMap)) continue;
@@ -1492,7 +1519,9 @@ export function computeExpenseBreakdown(
   dayTradeExclusions?: ReadonlyMap<string, number>,
   remainderTxIds?: ReadonlySet<string>,
   accountTypeMap?: ReadonlyMap<string, AccountType>,
-  scopedAccountId?: string
+  scopedAccountId?: string,
+  stockById?: ReadonlyMap<string, StockTrade>,
+  holidaysByMarket?: MarketHolidaysByMarketInput
 ): {
   slices: ExpenseCategorySlice[];
   totalExpense: number;
@@ -1506,7 +1535,9 @@ export function computeExpenseBreakdown(
     dayTradeExclusions,
     remainderTxIds,
     accountTypeMap,
-    scopedAccountId
+    scopedAccountId,
+    stockById,
+    holidaysByMarket
   );
   return { slices, totalExpense: totalAmount };
 }
@@ -1524,7 +1555,9 @@ export function computeIncomeBreakdown(
   dayTradeExclusions?: ReadonlyMap<string, number>,
   remainderTxIds?: ReadonlySet<string>,
   accountTypeMap?: ReadonlyMap<string, AccountType>,
-  scopedAccountId?: string
+  scopedAccountId?: string,
+  stockById?: ReadonlyMap<string, StockTrade>,
+  holidaysByMarket?: MarketHolidaysByMarketInput
 ): {
   slices: CategoryChartSlice[];
   totalIncome: number;
@@ -1538,7 +1571,9 @@ export function computeIncomeBreakdown(
     dayTradeExclusions,
     remainderTxIds,
     accountTypeMap,
-    scopedAccountId
+    scopedAccountId,
+    stockById,
+    holidaysByMarket
   );
   return { slices, totalIncome: totalAmount };
 }
@@ -1617,39 +1652,14 @@ export function normalizeStockSettleDays(value: unknown): 1 | 2 {
 
 /**
  * Shifts a YYYY-MM-DD trade execution date forward by `settleDays` business days,
- * skipping only Saturdays and Sundays.
+ * skipping Saturdays, Sundays, and any provided market holidays.
  */
 export function computeSettlementDate(
   tradeDate: string,
-  settleDays: number = 2
+  settleDays: number = 2,
+  holidays?: HolidayDateListInput
 ): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(tradeDate.trim());
-  if (!match) return tradeDate;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const dt = new Date(Date.UTC(year, month - 1, day));
-  if (
-    dt.getUTCFullYear() !== year ||
-    dt.getUTCMonth() !== month - 1 ||
-    dt.getUTCDate() !== day
-  ) {
-    return tradeDate;
-  }
-
-  let remaining = normalizeStockSettleDays(settleDays);
-  while (remaining > 0) {
-    dt.setUTCDate(dt.getUTCDate() + 1);
-    const weekday = dt.getUTCDay();
-    if (weekday !== 0 && weekday !== 6) {
-      remaining -= 1;
-    }
-  }
-
-  const y = String(dt.getUTCFullYear()).padStart(4, '0');
-  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(dt.getUTCDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return computeSettleDate(tradeDate, normalizeStockSettleDays(settleDays), holidays);
 }
 
 export function formatStockFeeTaxInput(
@@ -1788,11 +1798,15 @@ export function createLinkedStockTransactionPayload(
   > & {
     id?: string;
     settleDays?: 1 | 2;
+    market?: StockMarket;
     currency?: string;
     fxRate?: number;
+    settleDateOverride?: string | null;
+    settleDateSource?: 'auto' | 'manual';
   },
   accountId: string,
-  accountCurrency?: string
+  accountCurrency?: string,
+  holidays?: HolidayDateListInput
 ): Omit<Transaction, 'id' | 'createdAt'> | null {
   if (!accountId) return null;
   const gross = trade.shares * trade.price;
@@ -1801,7 +1815,9 @@ export function createLinkedStockTransactionPayload(
   const sym = trade.symbol.trim().toUpperCase();
   const label = trade.name?.trim() ? `${sym} ${trade.name.trim()}` : sym;
   const stockTradeField = trade.id ? { stockTradeId: trade.id } : {};
-  const settlementDate = computeSettlementDate(trade.date, trade.settleDays ?? 2);
+  const settlementDate =
+    resolveTradeSettleDate(trade, holidays ? { [trade.market || 'TW']: holidays } : undefined) ||
+    computeSettlementDate(trade.date, trade.settleDays ?? 2, holidays);
 
   const tradeCur = normalizeCurrencyCode(trade.currency);
   const accCur = accountCurrency ? normalizeCurrencyCode(accountCurrency) : tradeCur;
@@ -2202,6 +2218,8 @@ export interface DayTradePairFormInput {
   currency: string;
   session: StockSession;
   settleDays: 1 | 2;
+  settleDateOverride?: string | null;
+  settleDateSource?: 'auto' | 'manual';
   buyShares: string | number;
   sellShares: string | number;
   buyPrice: string | number;
@@ -2294,19 +2312,28 @@ export function buildDayTradePairPayloads(
   const settleDays = normalizeStockSettleDays(input.settleDays);
   const market = normalizeStockMarket(input.market);
   const session = normalizeStockSession(input.session);
+  const cleanOverride =
+    input.settleDateSource === 'manual' &&
+    typeof input.settleDateOverride === 'string' &&
+    /^\d{4}-\d{2}-\d{2}$/.test(input.settleDateOverride.trim())
+      ? input.settleDateOverride.trim().slice(0, 10)
+      : null;
+  const settleDateSource = cleanOverride ? 'manual' : 'auto';
 
   const shared = {
     symbol: sym,
     name: trimmedName,
     date: input.date,
     settleDays,
+    settleDateOverride: cleanOverride,
+    settleDateSource,
     market,
     currency,
     fxRate: resolvedFxRate,
     session,
     ...(input.pairId ? { pairId: input.pairId } : {}),
     note: trimmedNote,
-  };
+  } as const;
 
   return {
     valid: true,
@@ -2414,8 +2441,11 @@ export function createDayTradePairLinkedTransactionPayloads(
   > & {
     id?: string;
     settleDays?: 1 | 2;
+    market?: StockMarket;
     currency?: string;
     fxRate?: number;
+    settleDateOverride?: string | null;
+    settleDateSource?: 'auto' | 'manual';
   },
   sellTrade: Pick<
     StockTrade,
@@ -2423,11 +2453,15 @@ export function createDayTradePairLinkedTransactionPayloads(
   > & {
     id?: string;
     settleDays?: 1 | 2;
+    market?: StockMarket;
     currency?: string;
     fxRate?: number;
+    settleDateOverride?: string | null;
+    settleDateSource?: 'auto' | 'manual';
   },
   accountId: string,
-  accountCurrency?: string
+  accountCurrency?: string,
+  holidays?: HolidayDateListInput
 ): DayTradeLinkedTxPayloads | null {
   if (!accountId) {
     return { netTx: null, excessTx: null, excessLeg: null };
@@ -2461,7 +2495,17 @@ export function createDayTradePairLinkedTransactionPayloads(
     buyTrade.name?.trim() && buyTrade.name.trim() !== sym
       ? `${sym} ${buyTrade.name.trim()}`
       : sym;
-  const settlementDate = computeSettlementDate(buyTrade.date, buyTrade.settleDays ?? 2);
+  const repTrade =
+    buyTrade.settleDateOverride && buyTrade.settleDateSource !== 'auto'
+      ? buyTrade
+      : sellTrade.settleDateOverride && sellTrade.settleDateSource !== 'auto'
+      ? sellTrade
+      : buyTrade;
+  const settlementDate =
+    resolveTradeSettleDate(
+      { ...repTrade, side: 'buy' },
+      holidays ? { [repTrade.market || 'TW']: holidays } : undefined
+    ) || computeSettlementDate(buyTrade.date, buyTrade.settleDays ?? 2, holidays);
   const fxNoteSuffix = isCrossCurrency
     ? `，${tradeCur} 匯率 ${effectiveFxRate} 兌 ${accCur}`
     : '';
@@ -3162,15 +3206,14 @@ export function computeStockTradePeriodStats(
 
 export interface LinkedStockDateInfo {
   tradeDate: string;
-  settlementDate: string;
-  hasSettleDays: boolean;
+  postingDate: string;
+  isDefaultSettleDays: boolean;
   tradeSettleText: string | null;
-  isStaleDate: boolean;
 }
 
 export interface MergedDayTradeRawLeg {
   id: string;
-  date: string;
+  date: string; // 成交日
   side: 'buy' | 'sell';
   symbol: string;
   name: string;
@@ -3181,7 +3224,9 @@ export interface MergedDayTradeRawLeg {
   amount: number;
   currency: string;
   note?: string;
-  dateInfo: LinkedStockDateInfo | null;
+  noteText: string;
+  isPendingSettlement: false;
+  dateInfo: null;
   canEdit: false;
   canDelete: false;
   readOnly: true;
@@ -3191,7 +3236,8 @@ export type TransactionDisplayRow =
   | {
       kind: 'transaction';
       id: string;
-      date: string;
+      date: string; // 顯示日期（非當沖股票交易為成交日；當沖損益／股利／一般交易為入帳日）
+      postingDate: string; // 入帳日（交割日）—用於月份篩選、排序與待交割判斷
       sortCreatedAt: string;
       type: TransactionType;
       category: string;
@@ -3201,6 +3247,7 @@ export type TransactionDisplayRow =
       isDayTradeRemainder: boolean;
       remainderShares?: number;
       originalShares?: number;
+      isPendingSettlement: boolean;
       stockDateInfo: LinkedStockDateInfo | null;
       canEdit: true;
       canDelete: true;
@@ -3208,7 +3255,8 @@ export type TransactionDisplayRow =
   | {
       kind: 'merged-daytrade';
       id: string;
-      date: string;
+      date: string; // 交割日
+      postingDate: string; // 交割日
       sortCreatedAt: string;
       type: 'income' | 'expense';
       category: string;
@@ -3224,45 +3272,48 @@ export type TransactionDisplayRow =
       accountLabels: string[];
       displayTitle: string;
       tradeSettleText: string | null;
-      hasStaleDate: boolean;
+      isDefaultSettleDays: boolean;
+      isPendingSettlement: boolean;
       rawLegs: MergedDayTradeRawLeg[];
       canEdit: false;
       canDelete: false;
     };
 
 /**
- * Inspects a linked transaction's date against its source stock trade's execution & settlement dates.
- * Does not mutate any transaction data; used purely for display labels & stale-date indicators.
+ * Computes posting-date & settlement label metadata for a stock-linked transaction.
+ * Does not mutate any transaction data; missing settleDays defaults to T+2.
  */
 export function getLinkedStockDateInfo(
-  tx: Pick<Transaction, 'date' | 'stockTradeId'>,
-  stockById: ReadonlyMap<string, StockTrade>
+  tx: Pick<Transaction, 'date' | 'stockTradeId'> & { category?: string },
+  stockById: ReadonlyMap<string, StockTrade>,
+  holidaysByMarket?: MarketHolidaysByMarketInput
 ): LinkedStockDateInfo | null {
   if (!tx.stockTradeId) return null;
   const trade = stockById.get(tx.stockTradeId);
   if (!trade || trade.side === 'dividend' || !trade.date) return null;
 
-  const hasSettleDays =
-    trade.settleDays != null && Number.isFinite(Number(trade.settleDays));
-  const settlementDate = computeSettlementDate(trade.date, trade.settleDays ?? 2);
+  const isDefaultSettleDays = trade.settleDays == null;
+  const postingDate = getPostingDate(tx, stockById, holidaysByMarket);
+  const isDayTradePnl = tx.category === DAY_TRADE_PNL_CATEGORY;
   return {
     tradeDate: trade.date,
-    settlementDate,
-    hasSettleDays,
-    tradeSettleText: hasSettleDays
-      ? `成交 ${trade.date} · 交割 ${settlementDate}`
-      : null,
-    isStaleDate: tx.date !== settlementDate,
+    postingDate,
+    isDefaultSettleDays,
+    tradeSettleText:
+      trade.date !== postingDate
+        ? isDayTradePnl
+          ? `成交 ${trade.date} · 交割 ${postingDate}`
+          : `交割 ${postingDate}`
+        : null,
   };
 }
 
 /**
  * Builds display-only transaction rows for FinanceView and AccountDetailView.
- * - Groups day-trade linked transactions (excludedRatio > 0) by (symbol, trade.date, currency)
- *   using the stock trade execution date (`stocks.date`), NOT `tx.date`.
- * - Merges same-day buy & sell into one read-only '當沖淨損益' row (expandable to inspect raw legs).
- * - Preserves unmatched excess shares and cross-day/regular transactions as normal editable rows.
- * - Leaves account balances, summary totals, and chart breakdowns completely untouched.
+ * - Uses posting date (入帳日) for month attribution and sorting.
+ * - Merged day-trade net PnL row: date & postingDate = 交割日, sub-note = `成交 X · 交割 Y`, `待交割` while postingDate > today.
+ * - Expanded day-trade buy/sell legs: date = 成交日, NO `待交割`, sub-note = `當沖成交・不產生現金流`.
+ * - Non-daytrade & remainder stock transactions: date = 成交日, postingDate = 交割日, `待交割` + `交割 X` while postingDate > today.
  */
 export function buildTransactionDisplayRows(params: {
   transactions: Transaction[];
@@ -3271,13 +3322,17 @@ export function buildTransactionDisplayRows(params: {
   dayTradeRemainderTxIds?: ReadonlySet<string>;
   accountCurrencyMap?: ReadonlyMap<string, string>;
   accountNameMap?: ReadonlyMap<string, string>;
+  today?: string;
+  holidaysByMarket?: MarketHolidaysByMarketInput;
 }): TransactionDisplayRow[] {
   const {
     transactions,
     stockTrades,
     accountCurrencyMap,
     accountNameMap,
+    holidaysByMarket,
   } = params;
+  const today = params.today ?? getTaipeiToday();
 
   const exclusions =
     params.dayTradeExclusions ?? computeDayTradeExclusions(stockTrades);
@@ -3285,14 +3340,13 @@ export function buildTransactionDisplayRows(params: {
     params.dayTradeRemainderTxIds ??
     buildDayTradeRemainderTxIds(transactions, stockTrades);
 
-  const stockById = new Map<string, StockTrade>();
+  const stockById = buildStockTradeMap(stockTrades);
   const stockBuckets = new Map<
     string,
     { date: string; symbol: string; name: string; currency: string; buys: StockTrade[]; sells: StockTrade[] }
   >();
 
   for (const st of stockTrades) {
-    stockById.set(st.id, st);
     if (st.side !== 'buy' && st.side !== 'sell') continue;
     if (!st.date || !st.symbol) continue;
     const sym = st.symbol.trim().toUpperCase();
@@ -3317,14 +3371,33 @@ export function buildTransactionDisplayRows(params: {
   const candidateGroups = new Map<string, Transaction[]>();
   const normalRows: TransactionDisplayRow[] = [];
 
+  const getTxDisplayDate = (
+    tx: Transaction,
+    trade: StockTrade | undefined,
+    postingDate: string
+  ): string => {
+    if (
+      trade &&
+      trade.side !== 'dividend' &&
+      trade.date &&
+      tx.category !== DAY_TRADE_PNL_CATEGORY
+    ) {
+      return trade.date;
+    }
+    return postingDate;
+  };
+
   for (const tx of transactions) {
-    const stockDateInfo = getLinkedStockDateInfo(tx, stockById);
+    const postingDate = getPostingDate(tx, stockById, holidaysByMarket);
+    const stockDateInfo = getLinkedStockDateInfo(tx, stockById, holidaysByMarket);
+    const trade = tx.stockTradeId ? stockById.get(tx.stockTradeId) : undefined;
 
     if (remainderTxIds.has(tx.id)) {
       normalRows.push({
         kind: 'transaction',
         id: tx.id,
-        date: tx.date,
+        date: getTxDisplayDate(tx, trade, postingDate),
+        postingDate,
         sortCreatedAt: tx.createdAt || '',
         type: tx.type,
         category: tx.category,
@@ -3332,6 +3405,7 @@ export function buildTransactionDisplayRows(params: {
         displayAmount: tx.amount,
         excludedDayTradeAmount: 0,
         isDayTradeRemainder: true,
+        isPendingSettlement: postingDate > today,
         stockDateInfo,
         canEdit: true,
         canDelete: true,
@@ -3339,7 +3413,6 @@ export function buildTransactionDisplayRows(params: {
       continue;
     }
 
-    const trade = tx.stockTradeId ? stockById.get(tx.stockTradeId) : undefined;
     const ratio = trade ? exclusions.get(trade.id) ?? 0 : 0;
 
     if (
@@ -3361,7 +3434,8 @@ export function buildTransactionDisplayRows(params: {
     normalRows.push({
       kind: 'transaction',
       id: tx.id,
-      date: tx.date,
+      date: getTxDisplayDate(tx, trade, postingDate),
+      postingDate,
       sortCreatedAt: tx.createdAt || '',
       type: tx.type,
       category: tx.category,
@@ -3369,6 +3443,7 @@ export function buildTransactionDisplayRows(params: {
       displayAmount: tx.amount,
       excludedDayTradeAmount: 0,
       isDayTradeRemainder: false,
+      isPendingSettlement: postingDate > today,
       stockDateInfo,
       canEdit: true,
       canDelete: true,
@@ -3401,10 +3476,13 @@ export function buildTransactionDisplayRows(params: {
 
     if (!canMerge || !bucket) {
       for (const tx of groupTxs) {
+        const trade = tx.stockTradeId ? stockById.get(tx.stockTradeId) : undefined;
+        const postingDate = getPostingDate(tx, stockById, holidaysByMarket);
         normalRows.push({
           kind: 'transaction',
           id: tx.id,
-          date: tx.date,
+          date: getTxDisplayDate(tx, trade, postingDate),
+          postingDate,
           sortCreatedAt: tx.createdAt || '',
           type: tx.type,
           category: tx.category,
@@ -3416,7 +3494,8 @@ export function buildTransactionDisplayRows(params: {
             remainderTxIds
           ),
           isDayTradeRemainder: false,
-          stockDateInfo: getLinkedStockDateInfo(tx, stockById),
+          isPendingSettlement: postingDate > today,
+          stockDateInfo: getLinkedStockDateInfo(tx, stockById, holidaysByMarket),
           canEdit: true,
           canDelete: true,
         });
@@ -3445,10 +3524,13 @@ export function buildTransactionDisplayRows(params: {
     const matchedShares = Math.min(totalBuyShares, totalSellShares);
     if (matchedShares <= 0 || totalBuyShares <= 0 || totalSellShares <= 0) {
       for (const tx of groupTxs) {
+        const trade = tx.stockTradeId ? stockById.get(tx.stockTradeId) : undefined;
+        const postingDate = getPostingDate(tx, stockById, holidaysByMarket);
         normalRows.push({
           kind: 'transaction',
           id: tx.id,
-          date: tx.date,
+          date: getTxDisplayDate(tx, trade, postingDate),
+          postingDate,
           sortCreatedAt: tx.createdAt || '',
           type: tx.type,
           category: tx.category,
@@ -3456,7 +3538,8 @@ export function buildTransactionDisplayRows(params: {
           displayAmount: tx.amount,
           excludedDayTradeAmount: 0,
           isDayTradeRemainder: false,
-          stockDateInfo: getLinkedStockDateInfo(tx, stockById),
+          isPendingSettlement: postingDate > today,
+          stockDateInfo: getLinkedStockDateInfo(tx, stockById, holidaysByMarket),
           canEdit: true,
           canDelete: true,
         });
@@ -3501,29 +3584,21 @@ export function buildTransactionDisplayRows(params: {
     const allGroupTrades = [...bucket.buys, ...bucket.sells].sort(
       compareStockTradesChronologically
     );
-    const hasSettleDays = allGroupTrades.some(
-      (t) => t.settleDays != null && Number.isFinite(Number(t.settleDays))
+    const sortedSells = bucket.sells
+      .slice()
+      .sort(compareStockTradesChronologically);
+    const sellLeg = sortedSells[sortedSells.length - 1] ?? allGroupTrades[0];
+    const overrideLeg =
+      allGroupTrades.find((t) => Boolean(t.settleDateOverride) && t.settleDateSource !== 'auto') ??
+      sellLeg;
+    const sellPostingDate =
+      resolveTradeSettleDate(overrideLeg, holidaysByMarket) ||
+      addBusinessDays(sellLeg.date, resolveStockSettleDays(sellLeg));
+    const tradeSettleText = `成交 ${bucket.date} · 交割 ${sellPostingDate}`;
+    const isDefaultSettleDays = allGroupTrades.some(
+      (t) => t.settleDays == null
     );
-    const firstTrade = allGroupTrades[0];
-    const groupSettlementDate = computeSettlementDate(
-      bucket.date,
-      firstTrade?.settleDays ?? 2
-    );
-    const tradeSettleText = hasSettleDays
-      ? `成交 ${bucket.date} · 交割 ${groupSettlementDate}`
-      : null;
-
-    let hasStaleDate = false;
-    const txByStockTradeId = new Map<string, Transaction[]>();
-    for (const tx of groupTxs) {
-      const info = getLinkedStockDateInfo(tx, stockById);
-      if (info?.isStaleDate) hasStaleDate = true;
-      if (tx.stockTradeId) {
-        const list = txByStockTradeId.get(tx.stockTradeId) ?? [];
-        list.push(tx);
-        txByStockTradeId.set(tx.stockTradeId, list);
-      }
-    }
+    const isPendingSettlement = sellPostingDate > today;
 
     const rawLegs: MergedDayTradeRawLeg[] = [];
     if (hasBuyLinked || hasSellLinked) {
@@ -3550,7 +3625,7 @@ export function buildTransactionDisplayRows(params: {
           : normalizeCurrencyCode(st.currency);
         rawLegs.push({
           id: tx.id,
-          date: tx.date,
+          date: st.date,
           side: st.side,
           symbol: st.symbol.trim().toUpperCase(),
           name: st.name?.trim() || st.symbol.trim().toUpperCase(),
@@ -3561,7 +3636,9 @@ export function buildTransactionDisplayRows(params: {
           amount: tx.amount,
           currency: legCur,
           note: tx.note,
-          dateInfo: getLinkedStockDateInfo(tx, stockById),
+          noteText: '當沖成交・不產生現金流',
+          isPendingSettlement: false,
+          dateInfo: null,
           canEdit: false,
           canDelete: false,
           readOnly: true,
@@ -3570,28 +3647,13 @@ export function buildTransactionDisplayRows(params: {
     } else {
       for (const st of allGroupTrades) {
         if (st.side !== 'buy' && st.side !== 'sell') continue;
-        const linkedForTrade = txByStockTradeId.get(st.id)?.[0];
-        const expectedDate = computeSettlementDate(st.date, st.settleDays ?? 2);
-        const legDate = linkedForTrade?.date ?? expectedDate;
         const gross = st.shares * st.price;
         const cost = (st.fee ?? 0) + (st.tax ?? 0);
         const rawLegAmt = st.side === 'buy' ? gross + cost : Math.max(0, gross - cost);
         const legAmount = roundMoney2(rawLegAmt * effectiveFxRate);
-        const dateInfo: LinkedStockDateInfo = {
-          tradeDate: st.date,
-          settlementDate: expectedDate,
-          hasSettleDays:
-            st.settleDays != null && Number.isFinite(Number(st.settleDays)),
-          tradeSettleText:
-            st.settleDays != null
-              ? `成交 ${st.date} · 交割 ${expectedDate}`
-              : null,
-          isStaleDate: legDate !== expectedDate,
-        };
-        if (dateInfo.isStaleDate) hasStaleDate = true;
         rawLegs.push({
           id: st.id,
-          date: legDate,
+          date: st.date,
           side: st.side,
           symbol: st.symbol.trim().toUpperCase(),
           name: st.name?.trim() || st.symbol.trim().toUpperCase(),
@@ -3602,7 +3664,9 @@ export function buildTransactionDisplayRows(params: {
           amount: legAmount,
           currency: displayCurrency,
           note: st.note || undefined,
-          dateInfo,
+          noteText: '當沖成交・不產生現金流',
+          isPendingSettlement: false,
+          dateInfo: null,
           canEdit: false,
           canDelete: false,
           readOnly: true,
@@ -3636,7 +3700,8 @@ export function buildTransactionDisplayRows(params: {
     mergedAndExcessRows.push({
       kind: 'merged-daytrade',
       id: `merged-dt:${bucket.date}:${bucket.symbol}:${bucket.currency}`,
-      date: bucket.date,
+      date: sellPostingDate,
+      postingDate: sellPostingDate,
       sortCreatedAt,
       type: isIncome ? 'income' : 'expense',
       category: DAY_TRADE_PNL_CATEGORY,
@@ -3652,7 +3717,8 @@ export function buildTransactionDisplayRows(params: {
       accountLabels,
       displayTitle,
       tradeSettleText,
-      hasStaleDate,
+      isDefaultSettleDays,
+      isPendingSettlement,
       rawLegs,
       canEdit: false,
       canDelete: false,
@@ -3675,11 +3741,13 @@ export function buildTransactionDisplayRows(params: {
 
       const remShares = roundShares6(trade.shares * (1 - tradeRatio));
       const excludedAmount = Math.max(0, roundMoney2(tx.amount - remainingAmount));
+      const postingDate = getPostingDate(tx, stockById, holidaysByMarket);
 
       mergedAndExcessRows.push({
         kind: 'transaction',
         id: `${tx.id}__remainder`,
-        date: tx.date,
+        date: getTxDisplayDate(tx, trade, postingDate),
+        postingDate,
         sortCreatedAt: tx.createdAt || '',
         type: tx.type,
         category: tx.category,
@@ -3689,7 +3757,8 @@ export function buildTransactionDisplayRows(params: {
         isDayTradeRemainder: true,
         remainderShares: remShares > 0 ? remShares : undefined,
         originalShares: trade.shares,
-        stockDateInfo: getLinkedStockDateInfo(tx, stockById),
+        isPendingSettlement: postingDate > today,
+        stockDateInfo: getLinkedStockDateInfo(tx, stockById, holidaysByMarket),
         canEdit: true,
         canDelete: true,
       });
@@ -3697,9 +3766,10 @@ export function buildTransactionDisplayRows(params: {
   }
 
   return [...normalRows, ...mergedAndExcessRows].sort((a, b) => {
-    if (a.date !== b.date) return b.date.localeCompare(a.date);
+    if (a.postingDate !== b.postingDate) return b.postingDate.localeCompare(a.postingDate);
     return b.sortCreatedAt.localeCompare(a.sortCreatedAt);
   });
 }
+
 
 

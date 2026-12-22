@@ -283,6 +283,7 @@ export function createSeedData() {
       '0050': 194.2,
     },
     stockSettings: [],
+    marketHolidays: [],
     reflections: {
       [today]: {
         date: today,
@@ -358,6 +359,19 @@ export function loadLocalData() {
     const cleanTimeBlocks = Array.isArray(cleanParsed.timeBlocks)
       ? cleanParsed.timeBlocks.map(({ sourceInboxId: _ignoredSource, ...blk }) => blk)
       : seed.timeBlocks;
+    const migratedMarketHolidays = Array.isArray(cleanParsed.marketHolidays)
+      ? cleanParsed.marketHolidays
+          .filter((item) => item && typeof item === 'object' && item.holidayDate)
+          .map((item) => ({
+            id: String(item.id || makeUuid()),
+            market:
+              item.market === 'US' || item.market === 'JP' ? item.market : 'TW',
+            holidayDate: String(item.holidayDate).slice(0, 10),
+            name: String(item.name ?? ''),
+            source: item.source === 'auto' ? 'auto' : 'manual',
+            createdAt: String(item.createdAt || new Date().toISOString()),
+          }))
+      : [];
     return {
       ...seed,
       ...cleanParsed,
@@ -369,6 +383,7 @@ export function loadLocalData() {
       dayTradeReflections: migratedDayTradeReflections,
       stockPrices: cleanParsed.stockPrices ?? seed.stockPrices,
       stockSettings: migratedStockSettings,
+      marketHolidays: migratedMarketHolidays,
     };
   } catch {
     return createSeedData();
@@ -446,6 +461,13 @@ function mapStockRow(row) {
       ? row.trade_time.trim().slice(0, 5)
       : undefined;
 
+  const rawSettleOverride =
+    typeof row.settle_date_override === 'string' && row.settle_date_override.trim()
+      ? row.settle_date_override.trim().slice(0, 10)
+      : null;
+  const rawSettleSource =
+    row.settle_date_source === 'manual' ? 'manual' : 'auto';
+
   return {
     id: row.id,
     symbol: row.symbol,
@@ -463,8 +485,23 @@ function mapStockRow(row) {
     ...(rawTime ? { tradeTime: rawTime } : {}),
     session,
     ...(row.pair_id ? { pairId: row.pair_id } : {}),
+    ...(rawSettleOverride ? { settleDateOverride: rawSettleOverride } : {}),
+    settleDateSource: rawSettleOverride && row.settle_date_source === 'manual' ? 'manual' : rawSettleSource,
     note: row.note ?? '',
     createdAt: row.created_at,
+  };
+}
+
+function mapHolidayRow(row) {
+  const rawMarket = String(row.market ?? 'TW').trim().toUpperCase();
+  const market = rawMarket === 'US' || rawMarket === 'JP' ? rawMarket : 'TW';
+  return {
+    id: row.id,
+    market,
+    holidayDate: String(row.holiday_date).slice(0, 10),
+    name: row.name ?? '',
+    source: row.source === 'auto' ? 'auto' : 'manual',
+    createdAt: row.created_at ?? new Date().toISOString(),
   };
 }
 
@@ -603,6 +640,7 @@ export const storageService = {
       stocksRes,
       pricesRes,
       settingsRes,
+      holidaysRes,
       reflectionsRes,
       dayTradeReflectionsRes,
     ] = await Promise.all([
@@ -618,6 +656,7 @@ export const storageService = {
       supabase.from('stocks').select('*').order('date', { ascending: false }),
       supabase.from('stock_prices').select('*'),
       supabase.from('stock_settings').select('*'),
+      supabase.from('market_holidays').select('*').order('holiday_date', { ascending: true }),
       supabase.from('reflections').select('*').order('date', { ascending: false }),
       supabase.from('daytrade_reflections').select('*').order('date', { ascending: false }),
     ]);
@@ -630,6 +669,7 @@ export const storageService = {
       stocksRes.error ||
       pricesRes.error ||
       settingsRes.error ||
+      holidaysRes.error ||
       reflectionsRes.error ||
       dayTradeReflectionsRes.error;
     if (firstError) throw firstError;
@@ -714,6 +754,7 @@ export const storageService = {
       stockTrades: (stocksRes.data ?? []).map(mapStockRow),
       stockPrices,
       stockSettings,
+      marketHolidays: (holidaysRes.data ?? []).map(mapHolidayRow),
       reflections,
       dayTradeReflections,
     };
@@ -1347,8 +1388,20 @@ export const storageService = {
    */
   async createStockTrade(trade, userId = null) {
     const id = makeUuid();
+    const settleDateOverride =
+      trade.settleDateSource === 'manual' && trade.settleDateOverride
+        ? String(trade.settleDateOverride).slice(0, 10)
+        : null;
+    const settleDateSource =
+      trade.settleDateSource === 'manual' && settleDateOverride ? 'manual' : 'auto';
     if (!supabase || !userId) {
-      return { ...trade, id, createdAt: new Date().toISOString() };
+      return {
+        ...trade,
+        id,
+        settleDateOverride,
+        settleDateSource,
+        createdAt: new Date().toISOString(),
+      };
     }
     const { data, error } = await supabase
       .from('stocks')
@@ -1373,6 +1426,8 @@ export const storageService = {
         trade_time: trade.tradeTime ? String(trade.tradeTime).trim() : null,
         session: trade.session === 'night' ? 'night' : 'regular',
         pair_id: trade.pairId || null,
+        settle_date_override: settleDateOverride,
+        settle_date_source: settleDateSource,
         note: trade.note || '',
       })
       .select()
@@ -1389,10 +1444,18 @@ export const storageService = {
    * @returns {Promise<import('../types/lifeos').StockTrade>}
    */
   async updateStockTrade(id, trade, userId = null) {
+    const settleDateOverride =
+      trade.settleDateSource === 'manual' && trade.settleDateOverride
+        ? String(trade.settleDateOverride).slice(0, 10)
+        : null;
+    const settleDateSource =
+      trade.settleDateSource === 'manual' && settleDateOverride ? 'manual' : 'auto';
     if (!supabase || !userId) {
       return {
         ...trade,
         id,
+        settleDateOverride,
+        settleDateSource,
         createdAt: trade.createdAt || new Date().toISOString(),
       };
     }
@@ -1418,6 +1481,8 @@ export const storageService = {
         trade_time: trade.tradeTime ? String(trade.tradeTime).trim() : null,
         session: trade.session === 'night' ? 'night' : 'regular',
         pair_id: trade.pairId || null,
+        settle_date_override: settleDateOverride,
+        settle_date_source: settleDateSource,
         note: trade.note || '',
       })
       .eq('id', id)
@@ -1472,6 +1537,12 @@ export const storageService = {
       trade_time: trade.tradeTime ? String(trade.tradeTime).trim() : null,
       session: trade.session === 'night' ? 'night' : 'regular',
       pair_id: pairId,
+      settle_date_override:
+        trade.settleDateSource === 'manual' && trade.settleDateOverride
+          ? String(trade.settleDateOverride).slice(0, 10)
+          : null,
+      settle_date_source:
+        trade.settleDateSource === 'manual' && trade.settleDateOverride ? 'manual' : 'auto',
       note: trade.note || '',
     });
 
@@ -1591,6 +1662,12 @@ export const storageService = {
       trade_time: trade.tradeTime ? String(trade.tradeTime).trim() : null,
       session: trade.session === 'night' ? 'night' : 'regular',
       pair_id: pairId,
+      settle_date_override:
+        trade.settleDateSource === 'manual' && trade.settleDateOverride
+          ? String(trade.settleDateOverride).slice(0, 10)
+          : null,
+      settle_date_source:
+        trade.settleDateSource === 'manual' && trade.settleDateOverride ? 'manual' : 'auto',
       note: trade.note || '',
     });
 
@@ -1764,6 +1841,165 @@ export const storageService = {
     return {
       symbol: String(data.symbol).trim().toUpperCase(),
       isLongTerm: Boolean(data.is_long_term),
+    };
+  },
+
+  // --- Market Holidays ---
+  /**
+   * 讀取使用者休市日清單
+   * @param {string | null} [userId]
+   * @returns {Promise<import('../types/lifeos').MarketHoliday[]>}
+   */
+  async fetchMarketHolidays(userId = null) {
+    if (!supabase || !userId) {
+      return loadLocalData().marketHolidays ?? [];
+    }
+    const { data, error } = await supabase
+      .from('market_holidays')
+      .select('*')
+      .order('holiday_date', { ascending: true });
+    if (error) throw error;
+    return (data ?? []).map(mapHolidayRow);
+  },
+
+  /**
+   * 手動新增休市日（source = 'manual'，自動更新時不會被覆寫）
+   * @param {{ market: 'TW' | 'US' | 'JP', holidayDate: string, name: string }} input
+   * @param {string | null} [userId]
+   * @returns {Promise<import('../types/lifeos').MarketHoliday>}
+   */
+  async addManualHoliday(input, userId = null) {
+    const market = String(input?.market ?? '').trim().toUpperCase();
+    if (market !== 'TW' && market !== 'US' && market !== 'JP') {
+      throw new Error('市場必須為 TW、US 或 JP');
+    }
+    const holidayDate = String(input?.holidayDate ?? '').trim().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(holidayDate)) {
+      throw new Error('請選擇有效的休市日期');
+    }
+    const name = String(input?.name ?? '').trim();
+    if (!name) {
+      throw new Error('請輸入休市名稱');
+    }
+
+    if (!supabase || !userId) {
+      const current = loadLocalData();
+      const existingList = Array.isArray(current.marketHolidays) ? current.marketHolidays : [];
+      if (existingList.some((h) => h.market === market && h.holidayDate === holidayDate)) {
+        throw new Error(`${market} 在 ${holidayDate} 已有休市日設定`);
+      }
+      const created = {
+        id: makeUuid(),
+        market,
+        holidayDate,
+        name,
+        source: 'manual',
+        createdAt: new Date().toISOString(),
+      };
+      const nextList = [...existingList, created].sort((a, b) =>
+        a.holidayDate.localeCompare(b.holidayDate)
+      );
+      saveLocalData({ ...current, marketHolidays: nextList });
+      return created;
+    }
+
+    const { data, error } = await supabase
+      .from('market_holidays')
+      .insert({
+        id: makeUuid(),
+        user_id: userId,
+        market,
+        holiday_date: holidayDate,
+        name,
+        source: 'manual',
+      })
+      .select()
+      .single();
+    if (error) {
+      if (error.code === '23505') {
+        throw new Error(`${market} 在 ${holidayDate} 已有休市日設定`);
+      }
+      throw error;
+    }
+    return mapHolidayRow(data);
+  },
+
+  /**
+   * 刪除單筆休市日
+   * @param {string} id
+   * @param {string | null} [userId]
+   */
+  async deleteMarketHoliday(id, userId = null) {
+    if (!id) return;
+    if (!supabase || !userId) {
+      const current = loadLocalData();
+      const existingList = Array.isArray(current.marketHolidays) ? current.marketHolidays : [];
+      saveLocalData({
+        ...current,
+        marketHolidays: existingList.filter((h) => h.id !== id),
+      });
+      return;
+    }
+    const { error } = await supabase
+      .from('market_holidays')
+      .delete()
+      .eq('id', id)
+      .eq('user_id', userId);
+    if (error) throw error;
+  },
+
+  /**
+   * 呼叫伺服器端 /api/holidays 抓取並寫入官方休市日（僅雲端登入模式可使用）
+   * @param {'TW' | 'US' | 'JP'} market
+   * @param {number} year
+   * @param {string | null} [userId]
+   * @returns {Promise<{ market: string, year: number, cached: boolean, updatedAt: string, count: number, holidays: import('../types/lifeos').MarketHoliday[] }>}
+   */
+  async syncOfficialHolidays(market, year, userId = null) {
+    if (!supabase || !userId) {
+      throw new Error('無法取得官方休市日，請手動新增或稍後再試');
+    }
+    const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+    const accessToken = sessionData?.session?.access_token;
+    if (sessionErr || !accessToken) {
+      throw new Error('無法取得官方休市日，請手動新增或稍後再試');
+    }
+
+    let response;
+    try {
+      response = await fetch('/api/holidays', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({ market, year }),
+      });
+    } catch {
+      throw new Error('無法取得官方休市日，請手動新增或稍後再試');
+    }
+
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+
+    if (!response.ok || !payload?.ok) {
+      throw new Error(
+        payload?.error || '無法取得官方休市日，請手動新增或稍後再試'
+      );
+    }
+
+    const allHolidays = await this.fetchMarketHolidays(userId);
+    return {
+      market: payload.market,
+      year: payload.year,
+      cached: Boolean(payload.cached),
+      updatedAt: String(payload.updatedAt || new Date().toISOString()),
+      count: Number(payload.count ?? 0),
+      holidays: allHolidays,
     };
   },
 
@@ -1977,6 +2213,7 @@ export const storageService = {
       'stocks',
       'stock_prices',
       'stock_settings',
+      'market_holidays',
       'reflections',
       'daytrade_reflections',
       'accounts',
@@ -2012,6 +2249,7 @@ export const storageService = {
         stockTrades: backup.stockTrades ?? [],
         stockPrices: backup.stockPrices ?? {},
         stockSettings: backup.stockSettings ?? [],
+        marketHolidays: backup.marketHolidays ?? [],
         reflections: reflectionsMap,
         dayTradeReflections: dayTradeReflectionsMap,
       };
@@ -2143,6 +2381,12 @@ export const storageService = {
         trade_time: st.tradeTime ? String(st.tradeTime).trim() : null,
         session: st.session === 'night' ? 'night' : 'regular',
         pair_id: mappedPairId,
+        settle_date_override:
+          st.settleDateSource === 'manual' && st.settleDateOverride
+            ? String(st.settleDateOverride).slice(0, 10)
+            : null,
+        settle_date_source:
+          st.settleDateSource === 'manual' && st.settleDateOverride ? 'manual' : 'auto',
         note: st.note || '',
       };
     });
@@ -2276,6 +2520,20 @@ export const storageService = {
     });
     if (dayTradeReflectionRows.length > 0) {
       await upsertInChunks('daytrade_reflections', dayTradeReflectionRows, 'user_id,date');
+    }
+
+    // 11. market_holidays
+    const holidayRows = (backup.marketHolidays ?? []).map((h) => ({
+      id: makeUuid(),
+      user_id: userId,
+      market: h.market,
+      holiday_date: h.holidayDate,
+      name: h.name || '',
+      source: h.source === 'auto' ? 'auto' : 'manual',
+      created_at: h.createdAt || nowIso,
+    }));
+    if (holidayRows.length > 0) {
+      await upsertInChunks('market_holidays', holidayRows, 'user_id,market,holiday_date');
     }
 
     return this.loadAll(userId);

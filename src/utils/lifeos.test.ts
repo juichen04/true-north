@@ -8,9 +8,16 @@ import {
 } from '../components/ExpenseDonutCard';
 import { AccountDetailView } from '../components/AccountDetailView';
 import { FinanceView } from '../components/FinanceView';
+import { SettingsView } from '../components/SettingsView';
 import { StocksView } from '../components/StocksView';
 import { TimeBlockModal } from '../components/TimeBlockModal';
 import { TimeboxingView } from '../components/TimeboxingView';
+import {
+  createHolidaysHandler,
+  parseJpxHolidays,
+  parseNyseHolidays,
+  parseTwseHolidays,
+} from '../../api/holidays.js';
 import {
   slotToTime,
   formatSlotRange,
@@ -35,6 +42,17 @@ import {
   formatDayTradeIntCurrency,
 } from './dayTradeMath';
 import {
+  addBusinessDays,
+  buildEffectiveCashflows,
+  buildHolidayDateMap,
+  buildStockTradeMap,
+  computeSettleDate,
+  getPostingDate,
+  getTaipeiToday,
+  isMarketHoliday,
+  resolveTradeSettleDate,
+} from './postingDate';
+import {
   ADD_CATEGORY_OPTION_VALUE,
   addCategoryLocal,
   addDayTradePairWithLinkedLocal,
@@ -51,8 +69,11 @@ import {
   buildTransactionDisplayRows,
   compareStockTradesChronologically,
   computeAccountMonthlyStats,
+  computeAccountPostingBalance,
+  computeAccountPostingBalances,
   computeDayTradeExclusions,
   computeDayTradePairPreview,
+  computeExpenseBreakdown,
   computeFinanceSummary,
   computeFinanceSummaryByCurrency,
   computeIncomeBreakdown,
@@ -121,6 +142,7 @@ import {
 import type {
   Account,
   DayTradeReflection,
+  MarketHoliday,
   StockTrade,
   TimeBlock,
   Transaction,
@@ -759,7 +781,6 @@ test('api/calendar.js handler enforces per-user token auth, isolates user schedu
 import {
   buildAvailableMonths,
   clampFinanceMonth,
-  computeExpenseBreakdown,
   formatMonthLabel,
 } from './financeMath';
 import {
@@ -2941,7 +2962,7 @@ test('computeDayTradePnL handles single/multiple trades, partial match fee prora
   assert.equal(formatDayTradeIntCurrency(0.2), '$0');
 });
 
-import { getTaipeiToday, loadLocalData, storageService } from '../services/storageService';
+import { loadLocalData, storageService } from '../services/storageService';
 
 test('computeStockPortfolio handles long-term holdings at cost, excludes them from unrealized P&L and return denominator, and avoids NaN when all are long-term', () => {
   const trades: StockTrade[] = [
@@ -6112,7 +6133,7 @@ test('transfer countsAsCashflow rules: bank-to-bank, credit card repayment defau
   assert.equal(inColorAlone, getCategoryChartColor(TRANSFER_IN_CATEGORY));
 });
 
-test('stock-linked transaction display merges same-day trades, preserves remainders & balances, and shows stale date badge', () => {
+test('stock-linked transaction display merges same-day trades, preserves remainders & balances, and uses posting dates', () => {
   const secAcc: Account = {
     id: 'sec-1',
     name: '永豐證券戶',
@@ -6180,21 +6201,34 @@ test('stock-linked transaction display merges same-day trades, preserves remaind
     stockTrades: [dtBuy, dtSell],
     accountCurrencyMap,
     accountNameMap,
+    today: '2026-12-20',
   });
   assert.equal(rows1.length, 1);
   assert.equal(rows1[0].kind, 'merged-daytrade');
   if (rows1[0].kind === 'merged-daytrade') {
-    assert.equal(rows1[0].date, '2026-12-10');
+    assert.equal(rows1[0].date, '2026-12-14');
     assert.equal(rows1[0].type, 'income');
     assert.equal(rows1[0].signedNetPnL, 1777);
     assert.equal(rows1[0].amount, 1777);
     assert.equal(rows1[0].displayTitle, '2344 華邦電 當沖淨損益 · 配對 1000 股');
     assert.equal(rows1[0].tradeSettleText, '成交 2026-12-10 · 交割 2026-12-14');
-    assert.equal(rows1[0].hasStaleDate, false);
+    assert.equal(rows1[0].isDefaultSettleDays, false);
+    assert.equal(rows1[0].isPendingSettlement, false);
     assert.equal(rows1[0].canEdit, false);
     assert.equal(rows1[0].canDelete, false);
     assert.equal(rows1[0].rawLegs.length, 2);
-    assert.equal(rows1[0].rawLegs.every((l) => l.readOnly && !l.canEdit && !l.canDelete), true);
+    assert.equal(
+      rows1[0].rawLegs.every(
+        (l) =>
+          l.readOnly &&
+          !l.canEdit &&
+          !l.canDelete &&
+          l.date === '2026-12-10' &&
+          l.isPendingSettlement === false &&
+          l.noteText === '當沖成交・不產生現金流'
+      ),
+      true
+    );
   }
 
   // Same-day losing trade -> expense (red) sign
@@ -6221,6 +6255,7 @@ test('stock-linked transaction display merges same-day trades, preserves remaind
     stockTrades: [loseBuy, loseSell],
     accountCurrencyMap,
     accountNameMap,
+    today: '2026-12-20',
   });
   assert.equal(loseRows.length, 1);
   if (loseRows[0].kind === 'merged-daytrade') {
@@ -6287,15 +6322,14 @@ test('stock-linked transaction display merges same-day trades, preserves remaind
     stockTrades: [asymBuy, asymSell],
     accountCurrencyMap,
     accountNameMap,
+    today: '2026-12-20',
   });
-  // Expect 2 rows: 1 merged (3000 shares) + 1 remaining buy (1000 shares)
   assert.equal(asymRows.length, 2);
   const mergedAsym = asymRows.find((r) => r.kind === 'merged-daytrade');
   const remAsym = asymRows.find((r) => r.kind === 'transaction');
   assert.ok(mergedAsym && mergedAsym.kind === 'merged-daytrade');
   assert.ok(remAsym && remAsym.kind === 'transaction');
   if (mergedAsym && mergedAsym.kind === 'merged-daytrade') {
-    // 3000 * (52 - 50) - (200 * 3000/4000 + 300 * 3000/3000) = 6000 - (150 + 300) = 5550
     assert.equal(mergedAsym.matchedShares, 3000);
     assert.equal(mergedAsym.signedNetPnL, 5550);
     assert.equal(mergedAsym.canEdit, false);
@@ -6306,6 +6340,9 @@ test('stock-linked transaction display merges same-day trades, preserves remaind
     assert.equal(remAsym.displayAmount, 50050);
     assert.equal(remAsym.remainderShares, 1000);
     assert.equal(remAsym.originalShares, 4000);
+    assert.equal(remAsym.date, '2026-12-15');
+    assert.equal(remAsym.postingDate, '2026-12-17');
+    assert.equal(remAsym.stockDateInfo?.tradeSettleText, '交割 2026-12-17');
     assert.equal(remAsym.canEdit, true);
     assert.equal(remAsym.canDelete, true);
   }
@@ -6341,6 +6378,7 @@ test('stock-linked transaction display merges same-day trades, preserves remaind
     stockTrades: [zeroBuy, zeroSell],
     accountCurrencyMap,
     accountNameMap,
+    today: '2026-12-20',
   });
   assert.equal(zeroRows.length, 1);
   assert.equal(zeroRows[0].kind, 'merged-daytrade');
@@ -6373,6 +6411,7 @@ test('stock-linked transaction display merges same-day trades, preserves remaind
     stockTrades: [crossBuy, crossSell],
     accountCurrencyMap,
     accountNameMap,
+    today: '2026-12-20',
   });
   assert.equal(crossRows.length, 2);
   assert.equal(crossRows.every((r) => r.kind === 'transaction' && r.canEdit && r.canDelete), true);
@@ -6384,14 +6423,14 @@ test('stock-linked transaction display merges same-day trades, preserves remaind
   assert.equal(balanceAfter[0].balance, balanceBefore[0].balance);
 
   // 6. Legacy data: buy tx.date = 2026-12-22, sell tx.date = 2026-12-24, both stocks.date = 2026-12-22
-  // Pairs using stocks.date (2026-12-22), merges accurately, flags stale date without mutating tx.date!
+  // Merged row date is sell postingDate ('2026-12-24'), tx.date is never mutated, and NO '舊日期，待校正' badge!
   const legacyBuy: StockTrade = {
     ...dtBuy,
     id: 'st-leg-b',
     symbol: '2603',
     name: '長榮',
     date: '2026-12-22',
-    settleDays: 2, // expected settlement = 2026-12-24
+    settleDays: 2,
     shares: 1000,
     price: 200,
     fee: 285,
@@ -6403,7 +6442,7 @@ test('stock-linked transaction display merges same-day trades, preserves remaind
     symbol: '2603',
     name: '長榮',
     date: '2026-12-22',
-    settleDays: 2, // expected settlement = 2026-12-24
+    settleDays: 2,
     shares: 1000,
     price: 205,
     fee: 292,
@@ -6411,7 +6450,7 @@ test('stock-linked transaction display merges same-day trades, preserves remaind
   };
   const legacyBuyTx: Transaction = {
     id: 'tx-leg-b',
-    date: '2026-12-22', // stale! does not match 2026-12-24
+    date: '2026-12-22',
     type: 'expense',
     amount: 200285,
     accountId: 'sec-1',
@@ -6421,7 +6460,7 @@ test('stock-linked transaction display merges same-day trades, preserves remaind
   };
   const legacySellTx: Transaction = {
     id: 'tx-leg-s',
-    date: '2026-12-24', // matches 2026-12-24
+    date: '2026-12-24',
     type: 'income',
     amount: 204401,
     accountId: 'sec-1',
@@ -6435,43 +6474,54 @@ test('stock-linked transaction display merges same-day trades, preserves remaind
     stockTrades: [legacyBuy, legacySell],
     accountCurrencyMap,
     accountNameMap,
+    today: '2026-12-23',
   });
   assert.equal(legacyRows.length, 1);
   assert.equal(legacyRows[0].kind, 'merged-daytrade');
   if (legacyRows[0].kind === 'merged-daytrade') {
-    assert.equal(legacyRows[0].date, '2026-12-22');
-    // 1000*(205-200) - (285+292+307) = 5000 - 884 = 4116
+    assert.equal(legacyRows[0].date, '2026-12-24');
+    assert.equal(legacyRows[0].postingDate, '2026-12-24');
     assert.equal(legacyRows[0].signedNetPnL, 4116);
     assert.equal(legacyRows[0].tradeSettleText, '成交 2026-12-22 · 交割 2026-12-24');
-    assert.equal(legacyRows[0].hasStaleDate, true);
-    assert.equal(legacyRows[0].rawLegs[0].dateInfo?.isStaleDate, true);
-    assert.equal(legacyRows[0].rawLegs[1].dateInfo?.isStaleDate, false);
+    assert.equal(legacyRows[0].isPendingSettlement, true);
+    assert.equal(legacyRows[0].isDefaultSettleDays, false);
+    assert.equal(legacyRows[0].rawLegs[0].date, '2026-12-22');
+    assert.equal(legacyRows[0].rawLegs[1].date, '2026-12-22');
+    assert.equal(legacyRows[0].rawLegs[0].isPendingSettlement, false);
+    assert.equal(legacyRows[0].rawLegs[1].isPendingSettlement, false);
+    assert.equal(legacyRows[0].rawLegs[0].noteText, '當沖成交・不產生現金流');
   }
-  // Original tx.date must NOT be auto-modified
   assert.equal(legacyBuyTx.date, '2026-12-22');
 
-  // Verify standalone date info on non-daytrade cross-day transaction with stale date
-  const stockById = new Map<string, StockTrade>([[crossBuy.id, crossBuy]]);
+  // Verify standalone date info on non-daytrade cross-day transaction missing settleDays -> defaults T+2
+  const legacyNoSettleTrade: StockTrade = {
+    ...crossBuy,
+    id: 'st-cross-nosettle',
+    settleDays: undefined,
+  };
+  const stockById = new Map<string, StockTrade>([[legacyNoSettleTrade.id, legacyNoSettleTrade]]);
   const staleCrossTx: Transaction = {
     ...dtBuyTx,
     id: 'tx-cross-stale',
-    date: '2026-12-08', // expected settlement for 2026-12-08 + 2d is 2026-12-10
-    stockTradeId: crossBuy.id,
+    date: '2026-12-08',
+    stockTradeId: legacyNoSettleTrade.id,
   };
   const dateInfo = getLinkedStockDateInfo(staleCrossTx, stockById);
   assert.ok(dateInfo);
-  assert.equal(dateInfo.tradeSettleText, '成交 2026-12-08 · 交割 2026-12-10');
-  assert.equal(dateInfo.isStaleDate, true);
+  assert.equal(dateInfo.postingDate, '2026-12-10');
+  assert.equal(dateInfo.tradeSettleText, '交割 2026-12-10');
+  assert.equal(dateInfo.isDefaultSettleDays, true);
 
-  // SSR render smoke check: both AccountDetailView and FinanceView render merged row & stale tag without crashing
+  // SSR render smoke check: both AccountDetailView and FinanceView render merged row & pending badge, never '舊日期，待校正'
   const noop = () => {};
   const noopAsync = async () => ({ id: 'cat', kind: 'expense' as const, name: 'x', sortOrder: 0, createdAt: '' });
   const financeHtml = renderToStaticMarkup(
     createElement(FinanceView, {
       accounts: [secAcc],
       transactions: [legacyBuyTx, legacySellTx, staleCrossTx],
-      stockTrades: [legacyBuy, legacySell, crossBuy],
+      stockTrades: [legacyBuy, legacySell, legacyNoSettleTrade],
       categories: [],
+      todayOverride: '2026-12-23',
       onSaveAccount: noop,
       onDeleteAccount: noop,
       onAddTransaction: noop,
@@ -6488,22 +6538,25 @@ test('stock-linked transaction display merges same-day trades, preserves remaind
   );
   assert.equal(financeHtml.includes('2603 長榮 當沖淨損益 · 配對 1000 股'), true);
   assert.equal(financeHtml.includes('成交 2026-12-22 · 交割 2026-12-24'), true);
-  assert.equal(financeHtml.includes('舊日期，待校正'), true);
+  assert.equal(financeHtml.includes('待交割'), true);
+  assert.equal(financeHtml.includes('交割日預設 T+2'), true);
+  assert.equal(financeHtml.includes('舊日期，待校正'), false);
 
   const detailHtml = renderToStaticMarkup(
     createElement(AccountDetailView, {
       account: secAcc,
       allAccounts: [secAcc],
       transactions: [legacyBuyTx, legacySellTx, staleCrossTx],
-      stockTrades: [legacyBuy, legacySell, crossBuy],
+      stockTrades: [legacyBuy, legacySell, legacyNoSettleTrade],
       expenseCategories: ['投資交易'],
       incomeCategories: ['投資交易'],
-      dayTradeExclusions: computeDayTradeExclusions([legacyBuy, legacySell, crossBuy]),
+      dayTradeExclusions: computeDayTradeExclusions([legacyBuy, legacySell, legacyNoSettleTrade]),
       dayTradeRemainderTxIds: new Set<string>(),
       monthFilter: '2026-12',
       availableMonths: ['2026-12'],
       maxMonth: '2026-12',
       currentMonth: '2026-12',
+      todayOverride: '2026-12-23',
       onBack: noop,
       onChangeMonth: noop,
       onEditTransaction: noop,
@@ -6513,14 +6566,1235 @@ test('stock-linked transaction display merges same-day trades, preserves remaind
     })
   );
   assert.equal(detailHtml.includes('2603 長榮 當沖淨損益 · 配對 1000 股'), true);
-  assert.equal(detailHtml.includes('舊日期，待校正'), true);
+  assert.equal(detailHtml.includes('待交割'), true);
+  assert.equal(detailHtml.includes('交割日預設 T+2'), true);
+  assert.equal(detailHtml.includes('舊日期，待校正'), false);
 });
 
+test('postingDate pure functions handle Friday T+1/T+2, Saturday trades, dividends, missing settleDays, and Asia/Taipei today', () => {
+  // Friday 2026-12-18: T+1 = Monday 2026-12-21, T+2 = Tuesday 2026-12-22
+  assert.equal(addBusinessDays('2026-12-18', 1), '2026-12-21');
+  assert.equal(addBusinessDays('2026-12-18', 2), '2026-12-22');
 
+  // Saturday 2026-12-19: T+1 = Monday 2026-12-21, T+2 = Tuesday 2026-12-22
+  assert.equal(addBusinessDays('2026-12-19', 1), '2026-12-21');
+  assert.equal(addBusinessDays('2026-12-19', 2), '2026-12-22');
 
+  // Sunday 2026-12-20: T+1 = Monday 2026-12-21, T+2 = Tuesday 2026-12-22
+  assert.equal(addBusinessDays('2026-12-20', 1), '2026-12-21');
+  assert.equal(addBusinessDays('2026-12-20', 2), '2026-12-22');
 
+  // getTaipeiToday respects Asia/Taipei timezone (UTC+8)
+  const utcMoment = new Date('2026-12-22T20:00:00.000Z'); // 2026-12-23 04:00 in Asia/Taipei
+  assert.equal(getTaipeiToday(utcMoment), '2026-12-23');
+  assert.match(getTaipeiToday(), /^\d{4}-\d{2}-\d{2}$/);
 
+  const trades: StockTrade[] = [
+    {
+      id: 'st-fri-us',
+      symbol: 'AAPL',
+      name: 'Apple',
+      date: '2026-12-18',
+      settleDays: 1,
+      market: 'US',
+      currency: 'USD',
+      side: 'buy',
+      shares: 10,
+      price: 200,
+      fee: 0,
+      tax: 0,
+      createdAt: '',
+    },
+    {
+      id: 'st-fri-tw',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-12-18',
+      settleDays: 2,
+      market: 'TW',
+      currency: 'TWD',
+      side: 'buy',
+      shares: 1000,
+      price: 1000,
+      fee: 0,
+      tax: 0,
+      createdAt: '',
+    },
+    {
+      id: 'st-sat-legacy',
+      symbol: '2317',
+      name: '鴻海',
+      date: '2026-12-19',
+      market: 'TW',
+      currency: 'TWD',
+      side: 'buy',
+      shares: 1000,
+      price: 200,
+      fee: 0,
+      tax: 0,
+      createdAt: '',
+      // settleDays omitted -> default 2 -> 2026-12-22
+    },
+    {
+      id: 'st-div',
+      symbol: '0056',
+      name: '元大高股息',
+      date: '2026-12-18',
+      settleDays: 2,
+      market: 'TW',
+      currency: 'TWD',
+      side: 'dividend',
+      shares: 0,
+      price: 0,
+      fee: 0,
+      tax: 0,
+      note: '現金股利 5000',
+      createdAt: '',
+    },
+  ];
+  const stockById = buildStockTradeMap(trades);
 
+  assert.equal(getPostingDate({ date: '2026-12-18', stockTradeId: 'st-fri-us' }, stockById), '2026-12-21');
+  assert.equal(getPostingDate({ date: '2026-12-18', stockTradeId: 'st-fri-tw' }, stockById), '2026-12-22');
+  assert.equal(getPostingDate({ date: '2026-12-19', stockTradeId: 'st-sat-legacy' }, stockById), '2026-12-22');
+  assert.equal(getPostingDate({ date: '2026-12-18', stockTradeId: 'st-div' }, stockById), '2026-12-18');
+  assert.equal(getPostingDate({ date: '2026-12-25', stockTradeId: undefined }, stockById), '2026-12-25');
+});
 
+test('settled-only balances, pending settlement (+3,539 on 12/23 vs 12/24), net worth, credit cards, monthly stats, and UI indicators', () => {
+  const secAcc: Account = {
+    id: 'acc-sec',
+    name: '證券交割戶',
+    type: '投資證券',
+    balance: 999999, // intentionally stale/different DB cache balance: UI & settled math must NEVER display it
+    currency: 'TWD',
+  };
+  const bankAcc: Account = {
+    id: 'acc-bank',
+    name: '薪轉戶',
+    type: '銀行活存',
+    balance: 50000,
+    currency: 'TWD',
+  };
+  const ccAcc: Account = {
+    id: 'acc-cc',
+    name: '日常信用卡',
+    type: '信用卡',
+    balance: -4500,
+    creditLimit: 100000,
+    currency: 'TWD',
+  };
+  const accounts = [secAcc, bankAcc, ccAcc];
 
+  // Stock trades on 12/22 settling 12/24 -> net = +3,539
+  const buy1222: StockTrade = {
+    id: 'st-1222-b',
+    symbol: '2344',
+    name: '華邦電',
+    date: '2026-12-22',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'buy',
+    shares: 1000,
+    price: 50,
+    fee: 71,
+    tax: 0,
+    createdAt: '2026-12-22T01:00:00Z',
+  };
+  const sell1222: StockTrade = {
+    id: 'st-1222-s',
+    symbol: '2344',
+    name: '華邦電',
+    date: '2026-12-22',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'sell',
+    shares: 1000,
+    price: 53.83, // gross 53830 - fee 76 - tax 144 = 53610; net = 53610 - 50071 = +3539
+    fee: 76,
+    tax: 144,
+    createdAt: '2026-12-22T02:00:00Z',
+  };
+  // Weekend trade on Saturday 2026-12-19 settling Tuesday 2026-12-22 (+1,000)
+  const satBuy: StockTrade = {
+    id: 'st-1219-s',
+    symbol: '2884',
+    name: '玉山金',
+    date: '2026-12-19',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'sell',
+    shares: 1000,
+    price: 30,
+    fee: 0,
+    tax: 0,
+    createdAt: '2026-12-19T01:00:00Z',
+  };
+  // Cross-month trade on 2026-12-31 (Thu) settling 2027-01-04 (Mon) (-20,000)
+  const decEndBuy: StockTrade = {
+    id: 'st-1231-b',
+    symbol: '2317',
+    name: '鴻海',
+    date: '2026-12-31',
+    // missing settleDays -> defaults T+2 -> 2027-01-04
+    market: 'TW',
+    currency: 'TWD',
+    side: 'buy',
+    shares: 100,
+    price: 200,
+    fee: 0,
+    tax: 0,
+    createdAt: '2026-12-31T01:00:00Z',
+  };
+
+  const stockTrades = [buy1222, sell1222, satBuy, decEndBuy];
+  const stockById = buildStockTradeMap(stockTrades);
+
+  const transactions: Transaction[] = [
+    // Initial balances
+    { id: 't-init-sec', date: '2026-12-01', type: 'income', amount: 100000, accountId: 'acc-sec', category: INITIAL_BALANCE_CATEGORY, createdAt: '' },
+    { id: 't-init-bank', date: '2026-12-01', type: 'income', amount: 50000, accountId: 'acc-bank', category: INITIAL_BALANCE_CATEGORY, createdAt: '' },
+    // Weekend trade settled on 12/22
+    { id: 't-sat', date: '2026-12-22', type: 'income', amount: 30000, accountId: 'acc-sec', stockTradeId: 'st-1219-s', category: '投資交易', createdAt: '' },
+    // Day trade pair (tx date stored as 12/22 or 12/24, posting date computed as 12/24!) -> net +3,539
+    { id: 't-dt-net', date: '2026-12-22', type: 'income', amount: 3539, accountId: 'acc-sec', stockTradeId: 'st-1222-s', category: DAY_TRADE_PNL_CATEGORY, note: '2344 華邦電 當沖淨損益 1000 股 · 買 1000 賣 1000', createdAt: '' },
+    // Credit card: 1 settled charge on 12/20 (-1,500) + 1 pending charge on 12/25 (-3,000)
+    { id: 't-cc-settled', date: '2026-12-20', type: 'expense', amount: 1500, accountId: 'acc-cc', category: '吃', note: '聚餐', createdAt: '' },
+    { id: 't-cc-pending', date: '2026-12-25', type: 'expense', amount: 3000, accountId: 'acc-cc', category: '購物', note: '預購商品', createdAt: '' },
+    // Cross-month stock buy on 12/31 settling 2027-01-04
+    { id: 't-dec-end', date: '2026-12-31', type: 'expense', amount: 20000, accountId: 'acc-sec', stockTradeId: 'st-1231-b', category: '投資交易', createdAt: '' },
+  ];
+
+  // A. Check today = 2026-12-23
+  const pbOn1223 = computeAccountPostingBalances(accounts, transactions, stockById, '2026-12-23');
+  const sec1223 = pbOn1223.get('acc-sec')!;
+  // Settled on 12/23 = 100,000 + 30,000 = 130,000 (excludes 12/24 +3,539 and 01/04 -20,000)
+  assert.equal(sec1223.settledBalance, 130000);
+  assert.equal(sec1223.pendingSettlement, 3539 - 20000); // -16461 when decEndBuy included
+
+  // Isolate just 12/22 day-trade pair on secAcc with initial 100,000:
+  const dtOnlyTxs = [transactions[0], transactions[3]];
+  const dtPb1223 = computeAccountPostingBalance(secAcc, dtOnlyTxs, stockById, '2026-12-23');
+  assert.equal(dtPb1223.settledBalance, 100000);
+  assert.equal(dtPb1223.pendingSettlement, 3539);
+  assert.equal(dtPb1223.rawBalance, 999999);
+  assert.equal(dtPb1223.balanceDiff, roundMoney2(103539 - 999999));
+
+  // On 12/24, pending +3,539 becomes settled:
+  const dtPb1224 = computeAccountPostingBalance(secAcc, dtOnlyTxs, stockById, '2026-12-24');
+  assert.equal(dtPb1224.settledBalance, 103539);
+  assert.equal(dtPb1224.pendingSettlement, 0);
+
+  // B. Weekend trade (Saturday 12/19 -> settles Tuesday 12/22): pending on 12/21, settled on 12/22
+  const satOnlyPb1221 = computeAccountPostingBalance(secAcc, [transactions[0], transactions[2]], stockById, '2026-12-21');
+  assert.equal(satOnlyPb1221.settledBalance, 100000);
+  assert.equal(satOnlyPb1221.pendingSettlement, 30000);
+  const satOnlyPb1222 = computeAccountPostingBalance(secAcc, [transactions[0], transactions[2]], stockById, '2026-12-22');
+  assert.equal(satOnlyPb1222.settledBalance, 130000);
+  assert.equal(satOnlyPb1222.pendingSettlement, 0);
+
+  // C. Credit card on 12/23: settledBalance = -1,500 (已刷未繳 1,500, 可用額度 98,500), pending = -3,000 (待入帳 -$3,000)
+  const cc1223 = pbOn1223.get('acc-cc')!;
+  assert.equal(cc1223.settledBalance, -1500);
+  assert.equal(cc1223.pendingSettlement, -3000);
+  assert.equal(ccAcc.creditLimit! + cc1223.settledBalance, 98500);
+
+  // D. Total net worth = sum of settled account balances
+  const summary1223 = computeFinanceSummary(
+    accounts,
+    transactions,
+    '2026-12',
+    undefined,
+    undefined,
+    undefined,
+    { stockById, today: '2026-12-23', useSettledBalanceAsNetWorth: true }
+  );
+  // 130,000 (sec) + 50,000 (bank) + (-1,500) (cc) = 178,500
+  assert.equal(summary1223.netWorth, 178500);
+  const byCur1223 = computeFinanceSummaryByCurrency(
+    accounts,
+    transactions,
+    '2026-12',
+    undefined,
+    undefined,
+    undefined,
+    { stockById, today: '2026-12-23', useSettledBalanceAsNetWorth: true }
+  );
+  assert.equal(byCur1223[0].netWorth, 178500);
+
+  // E. Monthly cashflow attribution uses postingDate:
+  // 12/31 trade settling 2027-01-04 must NOT count in 2026-12; it MUST count in 2027-01!
+  const decSummary = computeFinanceSummary(
+    accounts,
+    transactions,
+    '2026-12',
+    undefined,
+    undefined,
+    undefined,
+    { stockById, today: '2026-12-23', useSettledBalanceAsNetWorth: true }
+  );
+  const janSummary = computeFinanceSummary(
+    accounts,
+    transactions,
+    '2027-01',
+    undefined,
+    undefined,
+    undefined,
+    { stockById, today: '2026-12-23', useSettledBalanceAsNetWorth: true }
+  );
+  // In 2026-12: income = 30,000 (sat sell), expense = 1,500 + 3,000 = 4,500 (excluding DAY_TRADE_PNL_CATEGORY & INITIAL_BALANCE & 01/04 buy)
+  assert.equal(decSummary.monthlyIncome, 30000);
+  assert.equal(decSummary.monthlyExpense, 4500);
+  // In 2027-01: expense = 20,000 (from 12/31 trade settling 2027-01-04)
+  assert.equal(janSummary.monthlyExpense, 20000);
+
+  const accountCurrencyMap = new Map(accounts.map((a) => [a.id, a.currency]));
+  const decExpBd = computeExpenseBreakdown(transactions, '2026-12', 'TWD', accountCurrencyMap, undefined, undefined, undefined, undefined, stockById);
+  const janExpBd = computeExpenseBreakdown(transactions, '2027-01', 'TWD', accountCurrencyMap, undefined, undefined, undefined, undefined, stockById);
+  assert.equal(decExpBd.totalExpense, 4500);
+  assert.equal(janExpBd.totalExpense, 20000);
+
+  // AccountMonthlyStats respects posting date as well:
+  const janSecStats = computeAccountMonthlyStats('acc-sec', transactions, '2027-01', undefined, undefined, undefined, stockById);
+  assert.equal(janSecStats.monthlyExpense, 20000);
+
+  // F. SSR verify on FinanceView & AccountDetailView with todayOverride 12/23 vs 12/24 on day-trade +3,539 + credit card
+  const noop = () => {};
+  const noopAsync = async () => ({ id: 'cat', kind: 'expense' as const, name: 'x', sortOrder: 0, createdAt: '' });
+  const satLegacyTrade: StockTrade = {
+    ...satBuy,
+    id: 'st-1219-legacy',
+    settleDays: undefined, // missing settleDays -> defaults T+2 (2026-12-22) -> shows '交割日預設 T+2' in 2026-12 table
+  };
+  const financeHtml1223 = renderToStaticMarkup(
+    createElement(FinanceView, {
+      accounts: [secAcc, ccAcc],
+      transactions: [
+        transactions[0],
+        { ...transactions[2], stockTradeId: 'st-1219-legacy' },
+        transactions[3],
+        transactions[4],
+        transactions[5],
+        transactions[6],
+      ],
+      stockTrades: [buy1222, sell1222, satLegacyTrade, decEndBuy],
+      categories: [],
+      todayOverride: '2026-12-23',
+      onSaveAccount: noop,
+      onDeleteAccount: noop,
+      onAddTransaction: noop,
+      onUpdateTransaction: noop,
+      onBatchAddTransactions: async () => {},
+      onBatchUpdateCategory: noop,
+      onBatchDeleteTransactions: noop,
+      onDeleteTransaction: noop,
+      onAddCategory: noopAsync,
+      onRenameCategory: async () => {},
+      onDeleteCategory: async () => {},
+      onReorderCategory: noop,
+    })
+  );
+  // Raw cache balance 999,999 is NEVER displayed
+  assert.equal(financeHtml1223.includes('999,999'), false);
+  // Pending badges shown on 12/23
+  assert.equal(financeHtml1223.includes('待交割'), true);
+  assert.equal(financeHtml1223.includes('待入帳'), true);
+  assert.equal(financeHtml1223.includes('交割日預設 T+2'), true);
+  // Credit card shows settled 1,500 & available 98,500 (not available 95,500; monthly cashflow expense still totals $4,500)
+  assert.equal(financeHtml1223.includes('$1,500'), true);
+  assert.equal(financeHtml1223.includes('$98,500'), true);
+  assert.equal(financeHtml1223.includes('$95,500'), false);
+
+  // Check merged day-trade row removes '待交割' when today advances to 2026-12-24
+  const dtOnlyHtml1223 = renderToStaticMarkup(
+    createElement(AccountDetailView, {
+      account: secAcc,
+      allAccounts: [secAcc],
+      transactions: [transactions[0], transactions[3]],
+      stockTrades: [buy1222, sell1222],
+      expenseCategories: ['投資交易'],
+      incomeCategories: ['投資交易'],
+      dayTradeExclusions: computeDayTradeExclusions([buy1222, sell1222]),
+      dayTradeRemainderTxIds: new Set<string>(),
+      monthFilter: '2026-12',
+      availableMonths: ['2026-12'],
+      maxMonth: '2026-12',
+      currentMonth: '2026-12',
+      todayOverride: '2026-12-23',
+      onBack: noop,
+      onChangeMonth: noop,
+      onEditTransaction: noop,
+      onDeleteTransaction: noop,
+      onBatchUpdateCategory: noop,
+      onBatchDeleteTransactions: noop,
+    })
+  );
+  assert.equal(dtOnlyHtml1223.includes('+$3,539'), true);
+  assert.equal(dtOnlyHtml1223.includes('待交割'), true);
+  assert.equal(dtOnlyHtml1223.includes('$100,000'), true);
+
+  const dtOnlyHtml1224 = renderToStaticMarkup(
+    createElement(AccountDetailView, {
+      account: secAcc,
+      allAccounts: [secAcc],
+      transactions: [transactions[0], transactions[3]],
+      stockTrades: [buy1222, sell1222],
+      expenseCategories: ['投資交易'],
+      incomeCategories: ['投資交易'],
+      dayTradeExclusions: computeDayTradeExclusions([buy1222, sell1222]),
+      dayTradeRemainderTxIds: new Set<string>(),
+      monthFilter: '2026-12',
+      availableMonths: ['2026-12'],
+      maxMonth: '2026-12',
+      currentMonth: '2026-12',
+      todayOverride: '2026-12-24',
+      onBack: noop,
+      onChangeMonth: noop,
+      onEditTransaction: noop,
+      onDeleteTransaction: noop,
+      onBatchUpdateCategory: noop,
+      onBatchDeleteTransactions: noop,
+    })
+  );
+  assert.equal(dtOnlyHtml1224.includes('$103,539'), true);
+  assert.equal(dtOnlyHtml1224.includes('待交割'), false);
+});
+
+test('day-trade matched legs emit zero cashflow while single T+2 net PnL posts settled balance (12/22, Friday, 4000/3000, cross-day, loss, net worth)', () => {
+  const secAcc: Account = {
+    id: 'sec-main',
+    name: '證券交割戶',
+    type: '投資證券',
+    balance: 100000,
+    currency: 'TWD',
+  };
+  const bankAcc: Account = {
+    id: 'bank-main',
+    name: '活存帳戶',
+    type: '銀行活存',
+    balance: 200000,
+    currency: 'TWD',
+  };
+  const ccAcc: Account = {
+    id: 'cc-main',
+    name: '信用卡',
+    type: '信用卡',
+    balance: -2000,
+    creditLimit: 80000,
+    currency: 'TWD',
+  };
+
+  const initSecTx: Transaction = {
+    id: 'tx-init-sec',
+    date: '2026-12-01',
+    type: 'income',
+    amount: 100000,
+    accountId: 'sec-main',
+    category: INITIAL_BALANCE_CATEGORY,
+    createdAt: '2026-12-01T00:00:00Z',
+  };
+  const initBankTx: Transaction = {
+    id: 'tx-init-bank',
+    date: '2026-12-01',
+    type: 'income',
+    amount: 200000,
+    accountId: 'bank-main',
+    category: INITIAL_BALANCE_CATEGORY,
+    createdAt: '2026-12-01T00:00:00Z',
+  };
+  const ccSpendTx: Transaction = {
+    id: 'tx-cc-spend',
+    date: '2026-12-10',
+    type: 'expense',
+    amount: 2000,
+    accountId: 'cc-main',
+    category: '購物',
+    createdAt: '2026-12-10T01:00:00Z',
+  };
+
+  // 1) 12/22 buy 1000 @103.5 (fee 147 = 103,647) & sell 1000 @107.5 (fee 153, tax 161 = 107,186) -> NET = +3,539
+  // Tested with legacy full-leg transactions so buildEffectiveCashflows proves buy/sell cashflows are zeroed
+  const buy1222: StockTrade = {
+    id: 'st-1222-buy',
+    symbol: '2344',
+    name: '華邦電',
+    date: '2026-12-22',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'buy',
+    shares: 1000,
+    price: 103.5,
+    fee: 147,
+    tax: 0,
+    createdAt: '2026-12-22T09:05:00Z',
+  };
+  const sell1222: StockTrade = {
+    id: 'st-1222-sell',
+    symbol: '2344',
+    name: '華邦電',
+    date: '2026-12-22',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'sell',
+    shares: 1000,
+    price: 107.5,
+    fee: 153,
+    tax: 161,
+    createdAt: '2026-12-22T10:15:00Z',
+  };
+  const txBuy1222: Transaction = {
+    id: 'tx-1222-buy',
+    date: '2026-12-22',
+    type: 'expense',
+    amount: 103647,
+    accountId: 'sec-main',
+    stockTradeId: 'st-1222-buy',
+    category: STOCK_TRADE_CATEGORY,
+    createdAt: '2026-12-22T09:05:01Z',
+  };
+  const txSell1222: Transaction = {
+    id: 'tx-1222-sell',
+    date: '2026-12-22',
+    type: 'income',
+    amount: 107186,
+    accountId: 'sec-main',
+    stockTradeId: 'st-1222-sell',
+    category: STOCK_TRADE_CATEGORY,
+    createdAt: '2026-12-22T10:15:01Z',
+  };
+
+  const cfs1222 = buildEffectiveCashflows({
+    transactions: [initSecTx, txBuy1222, txSell1222],
+    stockTrades: [buy1222, sell1222],
+  });
+  // Only initSecTx (+100000) and ONE virtual 當沖淨損益 (+3539 on 2026-12-24); buy & sell produce 0 cashflow
+  assert.equal(cfs1222.length, 2);
+  const dtNetCf = cfs1222.find((c) => c.category === DAY_TRADE_PNL_CATEGORY)!;
+  assert.ok(dtNetCf);
+  assert.equal(dtNetCf.amount, 3539);
+  assert.equal(dtNetCf.delta, 3539);
+  assert.equal(dtNetCf.postingDate, '2026-12-24');
+
+  const pb1222 = computeAccountPostingBalance(secAcc, [initSecTx, txBuy1222, txSell1222], [buy1222, sell1222], '2026-12-22');
+  const pb1223 = computeAccountPostingBalance(secAcc, [initSecTx, txBuy1222, txSell1222], [buy1222, sell1222], '2026-12-23');
+  const pb1224 = computeAccountPostingBalance(secAcc, [initSecTx, txBuy1222, txSell1222], [buy1222, sell1222], '2026-12-24');
+  assert.equal(pb1222.settledBalance, 100000);
+  assert.equal(pb1222.pendingSettlement, 3539);
+  assert.equal(pb1222.pendingCount, 1);
+  assert.equal(pb1223.settledBalance, 100000);
+  assert.equal(pb1223.pendingSettlement, 3539);
+  assert.equal(pb1223.pendingCount, 1);
+  assert.equal(pb1224.settledBalance, 103539);
+  assert.equal(pb1224.pendingSettlement, 0);
+  assert.equal(pb1224.pendingCount, 0);
+
+  // Display rows for 12/22 day-trade: legs show 12/22 + 當沖成交・不產生現金流 + no 待交割; net row shows 12/24 + 待交割 until 12/24
+  const disp1223 = buildTransactionDisplayRows({
+    transactions: [txBuy1222, txSell1222],
+    stockTrades: [buy1222, sell1222],
+    accountCurrencyMap: new Map([['sec-main', 'TWD']]),
+    accountNameMap: new Map([['sec-main', '證券交割戶']]),
+    today: '2026-12-23',
+  });
+  assert.equal(disp1223.length, 1);
+  assert.equal(disp1223[0].kind, 'merged-daytrade');
+  if (disp1223[0].kind === 'merged-daytrade') {
+    assert.equal(disp1223[0].date, '2026-12-24');
+    assert.equal(disp1223[0].postingDate, '2026-12-24');
+    assert.equal(disp1223[0].signedNetPnL, 3539);
+    assert.equal(disp1223[0].isPendingSettlement, true);
+    assert.equal(disp1223[0].tradeSettleText, '成交 2026-12-22 · 交割 2026-12-24');
+    assert.equal(disp1223[0].rawLegs.length, 2);
+    for (const leg of disp1223[0].rawLegs) {
+      assert.equal(leg.date, '2026-12-22');
+      assert.equal(leg.isPendingSettlement, false);
+      assert.equal(leg.noteText, '當沖成交・不產生現金流');
+      assert.equal(leg.dateInfo, null);
+    }
+  }
+  const disp1224 = buildTransactionDisplayRows({
+    transactions: [txBuy1222, txSell1222],
+    stockTrades: [buy1222, sell1222],
+    accountCurrencyMap: new Map([['sec-main', 'TWD']]),
+    accountNameMap: new Map([['sec-main', '證券交割戶']]),
+    today: '2026-12-24',
+  });
+  assert.equal(disp1224[0].isPendingSettlement, false);
+
+  // 2) Friday day-trade (2026-12-18) -> net PnL settles next Tuesday (2026-12-22)
+  const friBuy: StockTrade = { ...buy1222, id: 'st-fri-b', date: '2026-12-18' };
+  const friSell: StockTrade = { ...sell1222, id: 'st-fri-s', date: '2026-12-18' };
+  const friBuyTx: Transaction = { ...txBuy1222, id: 'tx-fri-b', date: '2026-12-18', stockTradeId: 'st-fri-b' };
+  const friSellTx: Transaction = { ...txSell1222, id: 'tx-fri-s', date: '2026-12-18', stockTradeId: 'st-fri-s' };
+  assert.equal(computeAccountPostingBalance(secAcc, [initSecTx, friBuyTx, friSellTx], [friBuy, friSell], '2026-12-21').settledBalance, 100000);
+  assert.equal(computeAccountPostingBalance(secAcc, [initSecTx, friBuyTx, friSellTx], [friBuy, friSell], '2026-12-21').pendingSettlement, 3539);
+  assert.equal(computeAccountPostingBalance(secAcc, [initSecTx, friBuyTx, friSellTx], [friBuy, friSell], '2026-12-22').settledBalance, 103539);
+  assert.equal(computeAccountPostingBalance(secAcc, [initSecTx, friBuyTx, friSellTx], [friBuy, friSell], '2026-12-22').pendingSettlement, 0);
+
+  // 3) Asymmetric buy 4000 sell 3000 -> 3000 matched = 1 net PnL (+5,550), 1000 excess buy = -50,050, both T+2
+  const asymB: StockTrade = {
+    id: 'st-a4-b',
+    symbol: '2330',
+    name: '台積電',
+    date: '2026-12-15',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'buy',
+    shares: 4000,
+    price: 50,
+    fee: 200,
+    tax: 0,
+    createdAt: '2026-12-15T09:00:00Z',
+  };
+  const asymS: StockTrade = {
+    id: 'st-a3-s',
+    symbol: '2330',
+    name: '台積電',
+    date: '2026-12-15',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'sell',
+    shares: 3000,
+    price: 52,
+    fee: 150,
+    tax: 150,
+    createdAt: '2026-12-15T10:00:00Z',
+  };
+  const asymBTx: Transaction = {
+    id: 'tx-a4-b',
+    date: '2026-12-15',
+    type: 'expense',
+    amount: 200200,
+    accountId: 'sec-main',
+    stockTradeId: 'st-a4-b',
+    category: STOCK_TRADE_CATEGORY,
+    createdAt: '2026-12-15T09:00:01Z',
+  };
+  const asymSTx: Transaction = {
+    id: 'tx-a3-s',
+    date: '2026-12-15',
+    type: 'income',
+    amount: 155700,
+    accountId: 'sec-main',
+    stockTradeId: 'st-a3-s',
+    category: STOCK_TRADE_CATEGORY,
+    createdAt: '2026-12-15T10:00:01Z',
+  };
+  const asymCfs = buildEffectiveCashflows({
+    transactions: [initSecTx, asymBTx, asymSTx],
+    stockTrades: [asymB, asymS],
+  });
+  // Expect 3 cashflows: init (+100000), virtual net (+5550 on 12/17), excess 1000 buy (-50050 on 12/17)
+  assert.equal(asymCfs.length, 3);
+  assert.equal(asymCfs.find((c) => c.category === DAY_TRADE_PNL_CATEGORY)?.delta, 5550);
+  assert.equal(asymCfs.find((c) => c.id.endsWith('__remainder'))?.delta, -50050);
+
+  const asymPb1216 = computeAccountPostingBalance(secAcc, [initSecTx, asymBTx, asymSTx], [asymB, asymS], '2026-12-16');
+  const asymPb1217 = computeAccountPostingBalance(secAcc, [initSecTx, asymBTx, asymSTx], [asymB, asymS], '2026-12-17');
+  assert.equal(asymPb1216.settledBalance, 100000);
+  assert.equal(asymPb1216.pendingSettlement, 5550 - 50050);
+  assert.equal(asymPb1216.pendingCount, 2);
+  assert.equal(asymPb1217.settledBalance, 100000 + 5550 - 50050);
+  assert.equal(asymPb1217.pendingSettlement, 0);
+
+  // 4) Cross-day buy & sell -> each posts T+2 independently, display date = tradeDate, sub-note = 交割 X + 待交割
+  const crossB: StockTrade = {
+    id: 'st-cb',
+    symbol: '2317',
+    name: '鴻海',
+    date: '2026-12-21',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'buy',
+    shares: 1000,
+    price: 100,
+    fee: 0,
+    tax: 0,
+    createdAt: '2026-12-21T09:00:00Z',
+  };
+  const crossS: StockTrade = {
+    id: 'st-cs',
+    symbol: '2317',
+    name: '鴻海',
+    date: '2026-12-22',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'sell',
+    shares: 1000,
+    price: 105,
+    fee: 0,
+    tax: 0,
+    createdAt: '2026-12-22T09:00:00Z',
+  };
+  const crossBTx: Transaction = {
+    id: 'tx-cb',
+    date: '2026-12-21',
+    type: 'expense',
+    amount: 100000,
+    accountId: 'sec-main',
+    stockTradeId: 'st-cb',
+    category: STOCK_TRADE_CATEGORY,
+    createdAt: '2026-12-21T09:00:01Z',
+  };
+  const crossSTx: Transaction = {
+    id: 'tx-cs',
+    date: '2026-12-22',
+    type: 'income',
+    amount: 105000,
+    accountId: 'sec-main',
+    stockTradeId: 'st-cs',
+    category: STOCK_TRADE_CATEGORY,
+    createdAt: '2026-12-22T09:00:01Z',
+  };
+
+  assert.equal(computeAccountPostingBalance(secAcc, [initSecTx, crossBTx, crossSTx], [crossB, crossS], '2026-12-22').settledBalance, 100000);
+  assert.equal(computeAccountPostingBalance(secAcc, [initSecTx, crossBTx, crossSTx], [crossB, crossS], '2026-12-22').pendingSettlement, 5000);
+  assert.equal(computeAccountPostingBalance(secAcc, [initSecTx, crossBTx, crossSTx], [crossB, crossS], '2026-12-23').settledBalance, 0);
+  assert.equal(computeAccountPostingBalance(secAcc, [initSecTx, crossBTx, crossSTx], [crossB, crossS], '2026-12-23').pendingSettlement, 105000);
+  assert.equal(computeAccountPostingBalance(secAcc, [initSecTx, crossBTx, crossSTx], [crossB, crossS], '2026-12-24').settledBalance, 105000);
+  assert.equal(computeAccountPostingBalance(secAcc, [initSecTx, crossBTx, crossSTx], [crossB, crossS], '2026-12-24').pendingSettlement, 0);
+
+  const crossDisp1222 = buildTransactionDisplayRows({
+    transactions: [crossBTx, crossSTx],
+    stockTrades: [crossB, crossS],
+    today: '2026-12-22',
+  });
+  assert.equal(crossDisp1222.length, 2);
+  // Sorted newest postingDate first -> crossSTx (posts 12/24, tradeDate 12/22) then crossBTx (posts 12/23, tradeDate 12/21)
+  if (crossDisp1222[0].kind === 'transaction' && crossDisp1222[1].kind === 'transaction') {
+    assert.equal(crossDisp1222[0].date, '2026-12-22');
+    assert.equal(crossDisp1222[0].postingDate, '2026-12-24');
+    assert.equal(crossDisp1222[0].stockDateInfo?.tradeSettleText, '交割 2026-12-24');
+    assert.equal(crossDisp1222[0].isPendingSettlement, true);
+
+    assert.equal(crossDisp1222[1].date, '2026-12-21');
+    assert.equal(crossDisp1222[1].postingDate, '2026-12-23');
+    assert.equal(crossDisp1222[1].stockDateInfo?.tradeSettleText, '交割 2026-12-23');
+    assert.equal(crossDisp1222[1].isPendingSettlement, true);
+  }
+
+  // 5) Negative NET (-2,211) -> expense deducted on T+2 (2026-12-24)
+  const lossB: StockTrade = { ...buy1222, id: 'st-loss-b', price: 50, fee: 71 };
+  const lossS: StockTrade = { ...sell1222, id: 'st-loss-s', price: 48, fee: 68, tax: 72 };
+  const lossBTx: Transaction = { ...txBuy1222, id: 'tx-loss-b', amount: 50071, stockTradeId: 'st-loss-b' };
+  const lossSTx: Transaction = { ...txSell1222, id: 'tx-loss-s', amount: 47860, stockTradeId: 'st-loss-s' };
+  const loss1223 = computeAccountPostingBalance(secAcc, [initSecTx, lossBTx, lossSTx], [lossB, lossS], '2026-12-23');
+  const loss1224 = computeAccountPostingBalance(secAcc, [initSecTx, lossBTx, lossSTx], [lossB, lossS], '2026-12-24');
+  assert.equal(loss1223.settledBalance, 100000);
+  assert.equal(loss1223.pendingSettlement, -2211);
+  assert.equal(loss1224.settledBalance, 97789);
+  assert.equal(loss1224.pendingSettlement, 0);
+
+  // 6) Total net worth equals sum of all accounts' settled balances (cash + securities + credit card)
+  const allAccounts = [secAcc, bankAcc, ccAcc];
+  const allTxs = [initSecTx, initBankTx, ccSpendTx, txBuy1222, txSell1222];
+  const stockByIdAll = buildStockTradeMap([buy1222, sell1222]);
+  const summary1223 = computeFinanceSummary(allAccounts, allTxs, '2026-12', undefined, undefined, undefined, {
+    stockById: stockByIdAll,
+    today: '2026-12-23',
+    useSettledBalanceAsNetWorth: true,
+  });
+  const summary1224 = computeFinanceSummary(allAccounts, allTxs, '2026-12', undefined, undefined, undefined, {
+    stockById: stockByIdAll,
+    today: '2026-12-24',
+    useSettledBalanceAsNetWorth: true,
+  });
+  // On 12/23: 100,000 + 200,000 - 2,000 = 298,000 (+3,539 pending)
+  assert.equal(summary1223.netWorth, 298000);
+  assert.equal(summary1223.pendingSettlement, 3539);
+  // On 12/24: 103,539 + 200,000 - 2,000 = 301,539 (0 pending)
+  assert.equal(summary1224.netWorth, 301539);
+  assert.equal(summary1224.pendingSettlement, 0);
+});
+
+test('computeSettleDate skips weekends & market holidays and shifts holiday trade dates', () => {
+  // Normal Friday T+2 without holidays -> Tuesday
+  assert.equal(computeSettleDate('2026-04-03', 2, []), '2026-04-07');
+
+  // TW Tomb-Sweeping & Children's Day: 2026-04-03 (Fri) & 2026-04-06 (Mon) are holidays
+  const twHolidays = ['2026-04-03', '2026-04-06'];
+  // Thursday 2026-04-02 T+2 -> skip Fri (holiday), Sat, Sun, Mon (holiday) -> +1 is Tue 04-07, +2 is Wed 04-08
+  assert.equal(computeSettleDate('2026-04-02', 2, twHolidays), '2026-04-08');
+
+  // Trade date itself is a market holiday (2026-04-03 Fri): shifts to next business day Tue 2026-04-07,
+  // then T+2 counts Wed 04-08 (+1) and Thu 04-09 (+2)
+  assert.equal(computeSettleDate('2026-04-03', 2, twHolidays), '2026-04-09');
+  assert.equal(isMarketHoliday('2026-04-03', twHolidays), true);
+  assert.equal(isMarketHoliday('2026-04-02', twHolidays), false);
+
+  // Multi-day Lunar New Year closure: 2026-02-16 ~ 2026-02-20
+  const cnyHolidays = [
+    '2026-02-16',
+    '2026-02-17',
+    '2026-02-18',
+    '2026-02-19',
+    '2026-02-20',
+  ];
+  // 2026-02-11 (Wed) T+2 -> Thu 02-12 (+1), Fri 02-13 (+2 settlement-only operational days)
+  assert.equal(computeSettleDate('2026-02-11', 2, cnyHolidays), '2026-02-13');
+  // 2026-02-12 (Thu) T+2 -> Fri 02-13 (+1), skip Sat/Sun/02-16..02-20/Sat/Sun -> Mon 02-23 (+2)
+  assert.equal(computeSettleDate('2026-02-12', 2, cnyHolidays), '2026-02-23');
+
+  // Legacy non-holiday Saturday keeps backward-compatible behavior
+  assert.equal(computeSettleDate('2026-12-19', 1, []), '2026-12-21');
+});
+
+test('market holiday isolation and manual settleDateOverride precedence', () => {
+  const holidays: MarketHoliday[] = [
+    {
+      id: 'h-tw-1',
+      market: 'TW',
+      holidayDate: '2026-05-01',
+      name: '勞動節',
+      source: 'auto',
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: 'h-us-1',
+      market: 'US',
+      holidayDate: '2026-07-03',
+      name: 'Independence Day (Observed)',
+      source: 'auto',
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+  ];
+  const holidaysByMarket = buildHolidayDateMap(holidays);
+
+  // TW trade on Thu 2026-04-30 T+2 skips TW holiday 2026-05-01 (Fri), Sat, Sun -> Tue 2026-05-05
+  const twTradeAuto: StockTrade = {
+    id: 'st-tw-auto',
+    symbol: '2330',
+    name: '台積電',
+    date: '2026-04-30',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'buy',
+    shares: 1000,
+    price: 900,
+    fee: 0,
+    tax: 0,
+    createdAt: '',
+  };
+  assert.equal(resolveTradeSettleDate(twTradeAuto, holidaysByMarket), '2026-05-05');
+
+  // US trade on Thu 2026-04-30 T+1 is NOT affected by TW 05-01 holiday -> Fri 2026-05-01
+  const usTradeOnTwHoliday: StockTrade = {
+    ...twTradeAuto,
+    id: 'st-us-0430',
+    symbol: 'AAPL',
+    name: 'Apple',
+    settleDays: 1,
+    market: 'US',
+    currency: 'USD',
+  };
+  assert.equal(resolveTradeSettleDate(usTradeOnTwHoliday, holidaysByMarket), '2026-05-01');
+
+  // US trade on Thu 2026-07-02 T+1 skips US 2026-07-03 holiday -> Mon 2026-07-06
+  // TW trade on Thu 2026-07-02 T+2 is NOT affected by US 2026-07-03 -> Mon 2026-07-06 (Fri 07-03 counts as +1, Mon 07-06 is +2)
+  const usTradeJul2: StockTrade = {
+    ...usTradeOnTwHoliday,
+    id: 'st-us-0702',
+    date: '2026-07-02',
+  };
+  const twTradeJul2: StockTrade = {
+    ...twTradeAuto,
+    id: 'st-tw-0702',
+    date: '2026-07-02',
+    settleDays: 1,
+  };
+  assert.equal(resolveTradeSettleDate(usTradeJul2, holidaysByMarket), '2026-07-06');
+  assert.equal(resolveTradeSettleDate(twTradeJul2, holidaysByMarket), '2026-07-03');
+
+  // Manual override takes precedence over computed date & holidays
+  const twManualOverride: StockTrade = {
+    ...twTradeAuto,
+    id: 'st-tw-manual',
+    settleDateOverride: '2026-05-04',
+    settleDateSource: 'manual',
+  };
+  assert.equal(resolveTradeSettleDate(twManualOverride, holidaysByMarket), '2026-05-04');
+
+  // If settleDateSource is explicitly 'auto', even a leftover string does not override
+  const twAutoSource: StockTrade = {
+    ...twTradeAuto,
+    id: 'st-tw-auto-src',
+    settleDateOverride: '2026-05-04',
+    settleDateSource: 'auto',
+  };
+  assert.equal(resolveTradeSettleDate(twAutoSource, holidaysByMarket), '2026-05-05');
+
+  // Posting date, linked transaction payload, and account balances honor holidays & manual override
+  const stockById = buildStockTradeMap([twTradeAuto, twManualOverride]);
+  assert.equal(
+    getPostingDate({ date: '2026-04-30', stockTradeId: 'st-tw-auto' }, stockById, holidaysByMarket),
+    '2026-05-05'
+  );
+  assert.equal(
+    getPostingDate({ date: '2026-04-30', stockTradeId: 'st-tw-manual' }, stockById, holidaysByMarket),
+    '2026-05-04'
+  );
+
+  const secAcc: Account = {
+    id: 'sec-h',
+    name: '證券戶',
+    type: '投資證券',
+    balance: 0,
+    currency: 'TWD',
+  };
+  const txInit: Transaction = {
+    id: 'tx-init-h',
+    date: '2026-04-01',
+    type: 'income',
+    amount: 2000000,
+    accountId: 'sec-h',
+    category: INITIAL_BALANCE_CATEGORY,
+    createdAt: '',
+  };
+  const txAuto = {
+    ...(createLinkedStockTransactionPayload(
+      twTradeAuto,
+      'sec-h',
+      'TWD',
+      holidaysByMarket.get('TW')
+    ) as Omit<Transaction, 'id' | 'createdAt'>),
+    id: 'tx-auto-h',
+    createdAt: '',
+  };
+  assert.equal(txAuto.date, '2026-05-05');
+
+  // On 2026-05-04: txAuto settles 05-05 (still pending!), balance still 2,000,000
+  const pb0504 = computeAccountPostingBalances(
+    [secAcc],
+    [txInit, txAuto],
+    [twTradeAuto],
+    '2026-05-04',
+    undefined,
+    holidaysByMarket
+  ).get('sec-h');
+  assert.equal(pb0504?.settledBalance, 2000000);
+  assert.equal(pb0504?.pendingSettlement, -900000);
+
+  // On 2026-05-05: txAuto settles -> balance 1,100,000
+  const pb0505 = computeAccountPostingBalances(
+    [secAcc],
+    [txInit, txAuto],
+    [twTradeAuto],
+    '2026-05-05',
+    undefined,
+    holidaysByMarket
+  ).get('sec-h');
+  assert.equal(pb0505?.settledBalance, 1100000);
+  assert.equal(pb0505?.pendingSettlement, 0);
+});
+
+test('backup export/import round-trips marketHolidays and StockTrade settleDateOverride/settleDateSource', () => {
+  const sampleData = {
+    accounts: [],
+    transactions: [],
+    timeBlocks: [],
+    stockTrades: [
+      {
+        id: 'st-bk-1',
+        symbol: '2330',
+        name: '台積電',
+        date: '2026-04-30',
+        settleDays: 2 as const,
+        settleDateOverride: '2026-05-04',
+        settleDateSource: 'manual' as const,
+        market: 'TW' as const,
+        currency: 'TWD',
+        side: 'buy' as const,
+        shares: 1000,
+        price: 900,
+        fee: 0,
+        tax: 0,
+        createdAt: '2026-04-30T00:00:00Z',
+      },
+    ],
+    stockPrices: {},
+    stockSettings: [],
+    dayTradeReflections: {},
+    reflections: {},
+    categories: [],
+    marketHolidays: [
+      {
+        id: 'mh-1',
+        market: 'TW' as const,
+        holidayDate: '2026-05-01',
+        name: '勞動節',
+        source: 'manual' as const,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ],
+    theme: 'light' as const,
+  };
+
+  const json = buildJsonBackup(sampleData, '2026-12-22T00:00:00Z');
+  const parsed = parseJsonBackup(json);
+  assert.equal(parsed.marketHolidays?.length, 1);
+  assert.equal(parsed.marketHolidays?.[0].holidayDate, '2026-05-01');
+  assert.equal(parsed.marketHolidays?.[0].source, 'manual');
+  assert.equal(parsed.stockTrades[0].settleDateOverride, '2026-05-04');
+  assert.equal(parsed.stockTrades[0].settleDateSource, 'manual');
+});
+
+test('/api/holidays parsers handle TWSE, NYSE, and JPX official formats and reject invalid payloads', () => {
+  // TWSE parser excludes 開始交易日 / 最後交易日 / 僅辦理結算交割作業
+  const twseSample = {
+    stat: 'OK',
+    data: [
+      ['2026-01-01', '中華民國開國紀念日', '週四', '休市一日'],
+      ['2026-01-02', '國曆新年開始交易日', '週五', ''],
+      ['2026-02-11', '農曆春節前最後交易日', '週三', ''],
+      ['2026-02-12', '農曆春節前市場無交易，僅辦理結算交割作業', '週四', ''],
+      ['2026-02-16', '農曆除夕', '週一', '休市'],
+      ['2026-02-23', '農曆春節後開始交易日', '週一', ''],
+    ],
+  };
+  const twParsed = parseTwseHolidays(twseSample, 2026);
+  assert.deepEqual(twParsed, [
+    { holidayDate: '2026-01-01', name: '中華民國開國紀念日' },
+    { holidayDate: '2026-02-16', name: '農曆除夕' },
+  ]);
+  assert.throws(() => parseTwseHolidays({ stat: 'OK', data: [] }, 2028));
+
+  // NYSE parser strips <sup> footnotes, ignores '—', and marks (Observed)
+  const nyseHtml = `
+    <table>
+      <thead><tr><th>Holiday</th><th>2025</th><th>2026</th></tr></thead>
+      <tbody>
+        <tr><th>New Year's Day</th><td>January 1</td><td>January 1<sup>1</sup></td></tr>
+        <tr><th>Independence Day</th><td>July 4</td><td>July 3 (Observed)</td></tr>
+        <tr><th>Saturday Holiday</th><td>&mdash;</td><td>&mdash;</td></tr>
+      </tbody>
+    </table>
+  `;
+  assert.deepEqual(parseNyseHolidays(nyseHtml, 2026), [
+    { holidayDate: '2026-01-01', name: "New Year's Day" },
+    { holidayDate: '2026-07-03', name: 'Independence Day (Observed)' },
+  ]);
+  assert.throws(() => parseNyseHolidays(nyseHtml, 2030));
+
+  // JPX parser tolerates JPX's real-world `</td"` HTML typo
+  const jpxHtml = `
+    <table>
+      <tr><td>2026/01/01（木）</td><td>元日</td></tr>
+      <tr><td>2026/12/31（木）</td"><td>大晦日</td></tr>
+    </table>
+  `;
+  assert.deepEqual(parseJpxHolidays(jpxHtml, 2026), [
+    { holidayDate: '2026-01-01', name: '元日' },
+    { holidayDate: '2026-12-31', name: '大晦日' },
+  ]);
+});
+
+test('/api/holidays handler preserves manual holidays, caches same-day sync, and never wipes DB on upstream failure', async () => {
+  type Row = {
+    id: string;
+    user_id: string;
+    market: string;
+    holiday_date: string;
+    name: string;
+    source: string;
+    created_at: string;
+  };
+  let dbRows: Row[] = [
+    {
+      id: 'm-1',
+      user_id: 'u-1',
+      market: 'TW',
+      holiday_date: '2026-05-01',
+      name: '自訂休市',
+      source: 'manual',
+      created_at: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: 'a-old',
+      user_id: 'u-1',
+      market: 'TW',
+      holiday_date: '2026-01-01',
+      name: '舊元旦',
+      source: 'auto',
+      created_at: '2026-01-01T00:00:00Z',
+    },
+  ];
+  let fetchCount = 0;
+  let shouldFailUpstream = false;
+
+  const mockSupabase = () => ({
+    auth: {
+      getUser: async (token: string) =>
+        token === 'valid-token'
+          ? { data: { user: { id: 'u-1' } }, error: null }
+          : { data: { user: null }, error: new Error('unauthorized') },
+    },
+    from: () => {
+      const filters: Array<(r: Row) => boolean> = [];
+      let op: 'select' | 'delete' = 'select';
+      const builder = {
+        select: () => {
+          op = 'select';
+          return builder;
+        },
+        delete: () => {
+          op = 'delete';
+          return builder;
+        },
+        eq: (col: keyof Row, val: string) => {
+          filters.push((r) => r[col] === val);
+          if (op === 'delete' && col === 'source') {
+            return builder;
+          }
+          return builder;
+        },
+        gte: (_col: keyof Row, val: string) => {
+          filters.push((r) => r.holiday_date >= val);
+          return builder;
+        },
+        lte: (_col: keyof Row, val: string) => {
+          filters.push((r) => r.holiday_date <= val);
+          if (op === 'delete') {
+            dbRows = dbRows.filter((r) => !filters.every((fn) => fn(r)));
+            return Promise.resolve({ error: null });
+          }
+          return builder;
+        },
+        order: () => {
+          const matched = dbRows
+            .filter((r) => filters.every((fn) => fn(r)))
+            .slice()
+            .sort((a, b) => a.holiday_date.localeCompare(b.holiday_date));
+          return Promise.resolve({ data: matched, error: null });
+        },
+        insert: async (rows: Array<Omit<Row, 'id'>>) => {
+          rows.forEach((row, idx) => {
+            dbRows.push({
+              ...row,
+              id: `auto-${dbRows.length + idx + 1}`,
+            });
+          });
+          return { error: null };
+        },
+      };
+      return builder;
+    },
+  });
+
+  const handler = createHolidaysHandler({
+    createSupabaseClient: mockSupabase,
+    getNow: () => new Date('2026-12-22T02:00:00Z'), // 2026-12-22 10:00 Asia/Taipei
+    fetchImpl: async () => {
+      fetchCount += 1;
+      if (shouldFailUpstream) {
+        return { ok: false, status: 503 };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          stat: 'OK',
+          data: [
+            ['2026-01-01', '中華民國開國紀念日', '週四'],
+            ['2026-05-01', '官方勞動節', '週五'], // collides with manual row -> manual MUST stay untouched!
+            ['2026-10-10', '國慶日', '週六'],
+          ],
+        }),
+      };
+    },
+  });
+
+  const runReq = async (body: Record<string, unknown>, token = 'valid-token') => {
+    let statusCode = 0;
+    let jsonBody: any = null;
+    await handler(
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        body,
+      },
+      {
+        status: (code: number) => {
+          statusCode = code;
+          return {
+            json: (payload: unknown) => {
+              jsonBody = payload;
+            },
+          };
+        },
+      }
+    );
+    return { statusCode, jsonBody };
+  };
+
+  // 1) Upstream failure for US before touching DB -> returns 502 and leaves existing TW rows untouched
+  shouldFailUpstream = true;
+  const failRes = await runReq({ market: 'US', year: 2026 });
+  assert.equal(failRes.statusCode, 502);
+  assert.equal(dbRows.length, 2);
+
+  // 2) Successful sync for TW 2026: replaces old 'auto', keeps manual '2026-05-01', inserts 2 auto rows
+  shouldFailUpstream = false;
+  const okRes = await runReq({ market: 'TW', year: 2026 });
+  assert.equal(okRes.statusCode, 200);
+  assert.equal(okRes.jsonBody.ok, true);
+  assert.equal(okRes.jsonBody.cached, false);
+  assert.equal(fetchCount, 2);
+  const manual0501 = dbRows.find((r) => r.holiday_date === '2026-05-01');
+  assert.equal(manual0501?.source, 'manual');
+  assert.equal(manual0501?.name, '自訂休市');
+
+  // 3) Second call on same Taipei day returns cached without calling upstream fetch again
+  const cachedRes = await runReq({ market: 'TW', year: 2026 });
+  assert.equal(cachedRes.statusCode, 200);
+  assert.equal(cachedRes.jsonBody.cached, true);
+  assert.equal(fetchCount, 2);
+});
+
+test('SettingsView renders market holiday management controls', () => {
+  const html = renderToStaticMarkup(
+    createElement(SettingsView, {
+      marketHolidays: [
+        {
+          id: 'mh-1',
+          market: 'TW',
+          holidayDate: '2026-01-01',
+          name: '開國紀念日',
+          source: 'auto',
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+        {
+          id: 'mh-2',
+          market: 'TW',
+          holidayDate: '2026-08-08',
+          name: '颱風假',
+          source: 'manual',
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+      isCloudLoggedIn: true,
+      onSyncHolidays: async () => ({
+        updatedAt: '2026-12-22T00:00:00Z',
+        count: 2,
+        cached: false,
+      }),
+      onAddManualHoliday: async () => {},
+      onDeleteHoliday: async () => {},
+    })
+  );
+  assert.equal(html.includes('休市日'), true);
+  assert.equal(html.includes('更新休市日'), true);
+  assert.equal(html.includes('手動新增休市日'), true);
+  assert.equal(html.includes('開國紀念日'), true);
+  assert.equal(html.includes('颱風假'), true);
+});
 

@@ -9,6 +9,7 @@ import { AuthGate } from './components/AuthGate';
 import { CloudUtilityBar, type SyncState } from './components/CloudUtilityBar';
 import { FinanceView } from './components/FinanceView';
 import { ReflectionView } from './components/ReflectionView';
+import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { StocksView } from './components/StocksView';
 import { TimeboxingView } from './components/TimeboxingView';
@@ -28,6 +29,7 @@ import type {
   DailyReflection,
   DayTradeReflection,
   FinanceCategory,
+  HolidayMarket,
   LifeOSData,
   ModuleTab,
   StockTrade,
@@ -63,6 +65,7 @@ import {
 } from './utils/financeMath';
 import type { ParsedJsonBackup } from './utils/exportBackup';
 import { getErrorMessage } from './utils/errorMessage';
+import { buildHolidayDateMap, getHolidaysForMarket } from './utils/postingDate';
 
 export default function App() {
   const isCloudEnabled = isSupabaseConfigured();
@@ -197,6 +200,11 @@ export default function App() {
       data.stockTrades.length === 0
     );
   }, [data]);
+
+  const holidaysByMarket = useMemo(
+    () => buildHolidayDateMap(data.marketHolidays ?? []),
+    [data.marketHolidays]
+  );
 
 
   const handleResetDemo = () => {
@@ -878,7 +886,8 @@ export default function App() {
         ? createLinkedStockTransactionPayload(
             saved,
             linkedAccountId,
-            linkedAccount?.currency
+            linkedAccount?.currency,
+            getHolidaysForMarket(holidaysByMarket, saved.market)
           )
         : null;
       const linkedPayload = rawLinkedPayload
@@ -946,11 +955,13 @@ export default function App() {
           ? data.accounts.find((a) => a.id === linkedAccountId)
           : undefined;
 
+        const stockMarketHolidays = getHolidaysForMarket(holidaysByMarket, updated.market);
         if (existingLinkedTx && linkedAccountId) {
           const rawPayload = createLinkedStockTransactionPayload(
             updated,
             linkedAccountId,
-            linkedAccount?.currency
+            linkedAccount?.currency,
+            stockMarketHolidays
           );
           const linkedPayload = rawPayload ? enrichTxAccountNames(rawPayload) : null;
           if (linkedPayload) {
@@ -970,7 +981,8 @@ export default function App() {
           const rawPayload = createLinkedStockTransactionPayload(
             updated,
             linkedAccountId,
-            linkedAccount?.currency
+            linkedAccount?.currency,
+            stockMarketHolidays
           );
           const linkedPayload = rawPayload ? enrichTxAccountNames(rawPayload) : null;
           if (linkedPayload) {
@@ -1008,7 +1020,8 @@ export default function App() {
           const linkedPayload = createLinkedStockTransactionPayload(
             updated,
             linkedAccountId,
-            linkedAccount?.currency
+            linkedAccount?.currency,
+            getHolidaysForMarket(holidaysByMarket, updated.market)
           );
           if (linkedPayload) {
             newLinkedTx = await storageService.createTransaction(linkedPayload, null);
@@ -1066,7 +1079,8 @@ export default function App() {
             pair.buy,
             pair.sell,
             linkedAccountId,
-            linkedAccount?.currency
+            linkedAccount?.currency,
+            getHolidaysForMarket(holidaysByMarket, pair.buy.market)
           )
         : { netTx: null, excessTx: null, excessLeg: null };
 
@@ -1152,7 +1166,8 @@ export default function App() {
             { ...pair.buy, id: existingPair.buy.id },
             { ...pair.sell, id: existingPair.sell.id },
             linkedAccountId,
-            linkedAccount?.currency
+            linkedAccount?.currency,
+            getHolidaysForMarket(holidaysByMarket, pair.buy.market)
           )
         : { netTx: null, excessTx: null, excessLeg: null };
 
@@ -1362,6 +1377,55 @@ export default function App() {
     });
   };
 
+  // --- Market Holiday Handlers ---
+  const handleSyncOfficialHolidays = async (
+    market: HolidayMarket,
+    year: number
+  ) => {
+    const result = await storageService.syncOfficialHolidays(
+      market,
+      year,
+      sessionUser?.id ?? null
+    );
+    setData((prev) => ({
+      ...prev,
+      marketHolidays: result.holidays,
+    }));
+    return {
+      updatedAt: result.updatedAt,
+      count: result.count,
+      cached: result.cached,
+    };
+  };
+
+  const handleAddManualHoliday = async (input: {
+    market: HolidayMarket;
+    holidayDate: string;
+    name: string;
+  }) => {
+    const created = await storageService.addManualHoliday(
+      input,
+      sessionUser?.id ?? null
+    );
+    setData((prev) => {
+      const next = [...(prev.marketHolidays ?? []), created].sort((a, b) =>
+        a.holidayDate.localeCompare(b.holidayDate)
+      );
+      return {
+        ...prev,
+        marketHolidays: next,
+      };
+    });
+  };
+
+  const handleDeleteMarketHoliday = async (id: string) => {
+    await storageService.deleteMarketHoliday(id, sessionUser?.id ?? null);
+    setData((prev) => ({
+      ...prev,
+      marketHolidays: (prev.marketHolidays ?? []).filter((h) => h.id !== id),
+    }));
+  };
+
   // Auth Gate when Supabase is configured and user is not logged in
   if (isCloudEnabled && !authChecked) {
     return (
@@ -1467,6 +1531,7 @@ export default function App() {
                 accounts={data.accounts}
                 transactions={data.transactions}
                 stockTrades={data.stockTrades}
+                marketHolidays={data.marketHolidays ?? []}
                 categories={data.categories ?? []}
                 onSaveAccount={handleSaveAccount}
                 onDeleteAccount={handleDeleteAccount}
@@ -1491,6 +1556,7 @@ export default function App() {
                 dayTradeReflections={data.dayTradeReflections ?? {}}
                 accounts={data.accounts}
                 transactions={data.transactions}
+                marketHolidays={data.marketHolidays ?? []}
                 onAddTrade={handleAddStockTrade}
                 onUpdateTrade={handleUpdateStockTrade}
                 onDeleteTrade={handleDeleteStockTrade}
@@ -1511,6 +1577,16 @@ export default function App() {
                 timeBlocks={data.timeBlocks}
                 reflections={data.reflections}
                 onSaveReflection={handleSaveReflection}
+              />
+            )}
+
+            {activeTab === 'settings' && (
+              <SettingsView
+                marketHolidays={data.marketHolidays ?? []}
+                isCloudLoggedIn={Boolean(isCloudEnabled && sessionUser)}
+                onSyncHolidays={handleSyncOfficialHolidays}
+                onAddManualHoliday={handleAddManualHoliday}
+                onDeleteHoliday={handleDeleteMarketHoliday}
               />
             )}
           </div>

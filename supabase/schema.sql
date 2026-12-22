@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS public.stocks (
   trade_time TIME,
   session TEXT NOT NULL DEFAULT 'regular' CHECK (session IN ('regular', 'night')),
   pair_id UUID,
+  settle_date_override DATE NULL,
+  settle_date_source TEXT NOT NULL DEFAULT 'auto' CHECK (settle_date_source IN ('auto', 'manual')),
   note TEXT DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -159,6 +161,18 @@ CREATE TABLE IF NOT EXISTS public.daytrade_reflections (
   improvement TEXT NOT NULL DEFAULT '',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (user_id, date)
+);
+
+-- 1.12 市場休市日曆 (market_holidays)
+CREATE TABLE IF NOT EXISTS public.market_holidays (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
+  market TEXT NOT NULL CHECK (market IN ('TW', 'US', 'JP')),
+  holiday_date DATE NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('auto', 'manual')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (user_id, market, holiday_date)
 );
 
 -- ============================================================================
@@ -460,6 +474,38 @@ BEGIN
     ADD CONSTRAINT stocks_session_check CHECK (session IN ('regular', 'night'));
 END $$;
 
+-- stocks 補齊交割日手動覆寫欄位 (settle_date_override, settle_date_source)
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS settle_date_override DATE NULL;
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS settle_date_source TEXT;
+
+UPDATE public.stocks
+SET settle_date_source = CASE
+  WHEN settle_date_override IS NOT NULL THEN 'manual'
+  ELSE 'auto'
+END
+WHERE settle_date_source IS NULL OR settle_date_source NOT IN ('auto', 'manual');
+
+ALTER TABLE public.stocks ALTER COLUMN settle_date_source SET DEFAULT 'auto';
+ALTER TABLE public.stocks ALTER COLUMN settle_date_source SET NOT NULL;
+
+DO $$
+DECLARE
+  r RECORD;
+BEGIN
+  FOR r IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'public.stocks'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ILIKE '%settle_date_source%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.stocks DROP CONSTRAINT %I', r.conname);
+  END LOOP;
+
+  ALTER TABLE public.stocks
+    ADD CONSTRAINT stocks_settle_date_source_check CHECK (settle_date_source IN ('auto', 'manual'));
+END $$;
+
 -- stock_prices 補齊欄位
 ALTER TABLE public.stock_prices ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
 ALTER TABLE public.stock_prices ADD COLUMN IF NOT EXISTS symbol TEXT;
@@ -542,6 +588,7 @@ CREATE INDEX IF NOT EXISTS idx_reflections_user_date ON public.reflections (user
 CREATE INDEX IF NOT EXISTS idx_daytrade_reflections_user_date ON public.daytrade_reflections (user_id, date DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_feeds_token ON public.calendar_feeds (token);
 CREATE INDEX IF NOT EXISTS idx_categories_user_kind_sort ON public.categories (user_id, kind, sort_order, created_at);
+CREATE INDEX IF NOT EXISTS idx_market_holidays_user_market_date ON public.market_holidays (user_id, market, holiday_date);
 
 -- ============================================================================
 -- 4. GRANT 權限設定（避免登入後發生 403 permission denied for table）
@@ -559,7 +606,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.reflections,
   public.daytrade_reflections,
   public.calendar_feeds,
-  public.categories
+  public.categories,
+  public.market_holidays
 TO authenticated;
 
 GRANT ALL ON TABLE
@@ -573,7 +621,8 @@ GRANT ALL ON TABLE
   public.reflections,
   public.daytrade_reflections,
   public.calendar_feeds,
-  public.categories
+  public.categories,
+  public.market_holidays
 TO service_role;
 
 -- ============================================================================
@@ -590,6 +639,7 @@ ALTER TABLE public.reflections ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.daytrade_reflections ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.calendar_feeds ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.categories ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.market_holidays ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "accounts_owner_all" ON public.accounts;
 CREATE POLICY "accounts_owner_all" ON public.accounts
@@ -703,6 +753,28 @@ CREATE POLICY "daytrade_reflections_update_own" ON public.daytrade_reflections
   WITH CHECK (auth.uid() = user_id);
 
 CREATE POLICY "daytrade_reflections_delete_own" ON public.daytrade_reflections
+  FOR DELETE TO authenticated
+  USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "market_holidays_select_own" ON public.market_holidays;
+DROP POLICY IF EXISTS "market_holidays_insert_own" ON public.market_holidays;
+DROP POLICY IF EXISTS "market_holidays_update_own" ON public.market_holidays;
+DROP POLICY IF EXISTS "market_holidays_delete_own" ON public.market_holidays;
+
+CREATE POLICY "market_holidays_select_own" ON public.market_holidays
+  FOR SELECT TO authenticated
+  USING (auth.uid() = user_id);
+
+CREATE POLICY "market_holidays_insert_own" ON public.market_holidays
+  FOR INSERT TO authenticated
+  WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "market_holidays_update_own" ON public.market_holidays
+  FOR UPDATE TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "market_holidays_delete_own" ON public.market_holidays
   FOR DELETE TO authenticated
   USING (auth.uid() = user_id);
 
@@ -955,7 +1027,8 @@ BEGIN
 
   INSERT INTO public.stocks (
     id, user_id, symbol, name, side, date, shares, price, fee, tax,
-    settle_days, market, currency, fx_rate, trade_time, session, pair_id, note
+    settle_days, market, currency, fx_rate, trade_time, session, pair_id,
+    settle_date_override, settle_date_source, note
   )
   VALUES (
     v_buy_id,
@@ -975,13 +1048,16 @@ BEGIN
     NULLIF(btrim(COALESCE(p_buy->>'trade_time', '')), '')::time,
     CASE WHEN lower(COALESCE(p_buy->>'session', 'regular')) = 'night' THEN 'night' ELSE 'regular' END,
     v_pair_id,
+    NULLIF(btrim(COALESCE(p_buy->>'settle_date_override', '')), '')::date,
+    CASE WHEN lower(COALESCE(p_buy->>'settle_date_source', 'auto')) = 'manual' THEN 'manual' ELSE 'auto' END,
     COALESCE(p_buy->>'note', '')
   )
   RETURNING * INTO v_buy_row;
 
   INSERT INTO public.stocks (
     id, user_id, symbol, name, side, date, shares, price, fee, tax,
-    settle_days, market, currency, fx_rate, trade_time, session, pair_id, note
+    settle_days, market, currency, fx_rate, trade_time, session, pair_id,
+    settle_date_override, settle_date_source, note
   )
   VALUES (
     v_sell_id,
@@ -1001,6 +1077,8 @@ BEGIN
     NULLIF(btrim(COALESCE(p_sell->>'trade_time', '')), '')::time,
     CASE WHEN lower(COALESCE(p_sell->>'session', 'regular')) = 'night' THEN 'night' ELSE 'regular' END,
     v_pair_id,
+    NULLIF(btrim(COALESCE(p_sell->>'settle_date_override', '')), '')::date,
+    CASE WHEN lower(COALESCE(p_sell->>'settle_date_source', 'auto')) = 'manual' THEN 'manual' ELSE 'auto' END,
     COALESCE(p_sell->>'note', '')
   )
   RETURNING * INTO v_sell_row;
@@ -1172,6 +1250,8 @@ BEGIN
     fx_rate = COALESCE(NULLIF((p_buy->>'fx_rate')::numeric, 0), 1),
     trade_time = NULLIF(btrim(COALESCE(p_buy->>'trade_time', '')), '')::time,
     session = CASE WHEN lower(COALESCE(p_buy->>'session', 'regular')) = 'night' THEN 'night' ELSE 'regular' END,
+    settle_date_override = NULLIF(btrim(COALESCE(p_buy->>'settle_date_override', '')), '')::date,
+    settle_date_source = CASE WHEN lower(COALESCE(p_buy->>'settle_date_source', 'auto')) = 'manual' THEN 'manual' ELSE 'auto' END,
     note = COALESCE(p_buy->>'note', '')
   WHERE id = v_buy_id AND user_id = v_uid
   RETURNING * INTO v_buy_row;
@@ -1191,6 +1271,8 @@ BEGIN
     fx_rate = COALESCE(NULLIF((p_sell->>'fx_rate')::numeric, 0), 1),
     trade_time = NULLIF(btrim(COALESCE(p_sell->>'trade_time', '')), '')::time,
     session = CASE WHEN lower(COALESCE(p_sell->>'session', 'regular')) = 'night' THEN 'night' ELSE 'regular' END,
+    settle_date_override = NULLIF(btrim(COALESCE(p_sell->>'settle_date_override', '')), '')::date,
+    settle_date_source = CASE WHEN lower(COALESCE(p_sell->>'settle_date_source', 'auto')) = 'manual' THEN 'manual' ELSE 'auto' END,
     note = COALESCE(p_sell->>'note', '')
   WHERE id = v_sell_id AND user_id = v_uid
   RETURNING * INTO v_sell_row;

@@ -5,7 +5,10 @@ import type {
   DailyReflection,
   DayTradeReflection,
   FinanceCategory,
+  HolidayMarket,
   LifeOSData,
+  MarketHoliday,
+  SettleDateSource,
   StockSetting,
   StockSide,
   StockTrade,
@@ -59,6 +62,7 @@ export function buildJsonBackup(data: LifeOSData, exportedAt = new Date().toISOS
         stocks: data.stockTrades,
         stockPrices: data.stockPrices,
         stockSettings: data.stockSettings ?? [],
+        marketHolidays: data.marketHolidays ?? [],
         reflections: Object.values(data.reflections),
         dayTradeReflections: Object.values(data.dayTradeReflections ?? {}),
       },
@@ -78,6 +82,7 @@ export interface ParsedJsonBackup {
   stockTrades: StockTrade[];
   stockPrices: Record<string, number>;
   stockSettings: StockSetting[];
+  marketHolidays: MarketHoliday[];
   reflections: DailyReflection[];
   dayTradeReflections: DayTradeReflection[];
 }
@@ -126,6 +131,7 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
     'stockTrades',
     'stockPrices',
     'stockSettings',
+    'marketHolidays',
     'reflections',
     'dayTradeReflections',
   ].some((key) => key in payload);
@@ -301,6 +307,14 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
         typeof rawPairId === 'string' && rawPairId.trim()
           ? rawPairId.trim()
           : undefined;
+      const rawSettleOverride = item.settleDateOverride ?? item.settle_date_override;
+      const settleDateOverride =
+        typeof rawSettleOverride === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawSettleOverride.trim().slice(0, 10))
+          ? rawSettleOverride.trim().slice(0, 10)
+          : undefined;
+      const rawSettleSource = String(item.settleDateSource ?? item.settle_date_source ?? 'auto').trim().toLowerCase();
+      const settleDateSource: SettleDateSource | undefined =
+        rawSettleSource === 'manual' && settleDateOverride ? 'manual' : undefined;
       return {
         id: String(item.id || `imp-st-${idx}`),
         symbol: String(item.symbol ?? '').trim().toUpperCase(),
@@ -318,6 +332,8 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
         ...(rawTradeTime ? { tradeTime: rawTradeTime } : {}),
         session,
         ...(pairId ? { pairId } : {}),
+        ...(settleDateOverride ? { settleDateOverride } : {}),
+        ...(settleDateSource ? { settleDateSource } : {}),
         note: String(item.note ?? ''),
         createdAt: String(item.createdAt || nowIso),
       };
@@ -448,6 +464,31 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
   }
   const dayTradeReflections = Array.from(dayTradeReflectionsMap.values());
 
+  const rawHolidays = Array.isArray(payload.marketHolidays) ? payload.marketHolidays : [];
+  const holidayDedup = new Map<string, MarketHoliday>();
+  rawHolidays.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const rec = item as Record<string, unknown>;
+    const rawMarket = String(rec.market ?? '').trim().toUpperCase();
+    if (rawMarket !== 'TW' && rawMarket !== 'US' && rawMarket !== 'JP') return;
+    const market: HolidayMarket = rawMarket;
+    const holidayDate = String(rec.holidayDate ?? rec.holiday_date ?? '').trim().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(holidayDate)) return;
+    const key = `${market}:${holidayDate}`;
+    if (holidayDedup.has(key)) return;
+    holidayDedup.set(key, {
+      id: String(rec.id || `imp-hol-${idx}`),
+      market,
+      holidayDate,
+      name: String(rec.name ?? '').trim() || '休市日',
+      source: rec.source === 'auto' ? 'auto' : 'manual',
+      createdAt: String(rec.createdAt ?? rec.created_at ?? nowIso),
+    });
+  });
+  const marketHolidays = Array.from(holidayDedup.values()).sort((a, b) =>
+    a.holidayDate.localeCompare(b.holidayDate)
+  );
+
   return {
     version: String(rootObj.version || '1.0'),
     exportedAt: typeof rootObj.exportedAt === 'string' ? rootObj.exportedAt : undefined,
@@ -458,6 +499,7 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
     stockTrades,
     stockPrices,
     stockSettings,
+    marketHolidays,
     reflections,
     dayTradeReflections,
   };

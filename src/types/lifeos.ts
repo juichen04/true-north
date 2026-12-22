@@ -1,6 +1,6 @@
 export type ThemeMode = 'light' | 'dark';
 
-export type ModuleTab = 'timeboxing' | 'finance' | 'stocks' | 'reflection';
+export type ModuleTab = 'timeboxing' | 'finance' | 'stocks' | 'reflection' | 'settings';
 
 export type TimeBlockKind = 'plan' | 'log';
 
@@ -76,6 +76,21 @@ export type StockMarket = 'TW' | 'US' | 'JP' | 'OTHER';
 
 export type StockSession = 'regular' | 'night';
 
+export type HolidayMarket = 'TW' | 'US' | 'JP';
+
+export type HolidaySource = 'auto' | 'manual';
+
+export type SettleDateSource = 'auto' | 'manual';
+
+export interface MarketHoliday {
+  id: string;
+  market: HolidayMarket;
+  holidayDate: string; // YYYY-MM-DD
+  name: string;
+  source: HolidaySource;
+  createdAt: string;
+}
+
 export interface StockTrade {
   id: string;
   symbol: string; // e.g. '2330'
@@ -93,6 +108,8 @@ export interface StockTrade {
   tradeTime?: string; // HH:MM or HH:MM:SS (optional)
   session?: StockSession;
   pairId?: string | null; // shared UUID linking buy & sell legs of a day-trade pair
+  settleDateOverride?: string | null; // YYYY-MM-DD manual override
+  settleDateSource?: SettleDateSource; // 'auto' | 'manual'
   note?: string;
   createdAt: string;
 }
@@ -150,6 +167,7 @@ export interface LifeOSData {
   stockTrades: StockTrade[];
   stockPrices: Record<string, number>;
   stockSettings?: StockSetting[];
+  marketHolidays?: MarketHoliday[];
   reflections: Record<string, DailyReflection>;
   dayTradeReflections?: Record<string, DayTradeReflection>;
 }
