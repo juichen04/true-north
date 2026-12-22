@@ -21,7 +21,7 @@ const NAV_ITEMS: Array<{
   icon: typeof CalendarClock;
 }> = [
   { id: 'timeboxing', label: '時間箱軸', sublabel: '30分鐘規劃與日曆', icon: CalendarClock },
-  { id: 'finance', label: '多帳戶記帳', sublabel: '收支與帳戶互轉', icon: Wallet },
+  { id: 'finance', label: '收支紀錄', sublabel: '收支與帳戶互轉', icon: Wallet },
   { id: 'stocks', label: '股票紀錄', sublabel: '成本與未實現損益', icon: TrendingUp },
   { id: 'reflection', label: '每日省思', sublabel: '復盤與明日聚焦', icon: BookOpen },
 ];

@@ -90,7 +90,7 @@ const VALID_ACCOUNT_TYPES = new Set<AccountType>([
   '銀行活存',
   '信用卡',
   '投資證券',
-  '電子支付',
+  '電子票證',
 ]);
 const VALID_TX_TYPES = new Set<TransactionType>(['expense', 'income', 'transfer']);
 const VALID_STOCK_SIDES = new Set<StockSide>(['buy', 'sell', 'dividend']);
@@ -151,7 +151,9 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
   const accounts: Account[] = rawAccounts
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
     .map((item, idx) => {
-      const rawType = String(item.type ?? '銀行活存') as AccountType;
+      const rawTypeStr = String(item.type ?? '銀行活存');
+      const normalizedTypeStr = rawTypeStr === '電子支付' ? '電子票證' : rawTypeStr;
+      const rawType = normalizedTypeStr as AccountType;
       const type = VALID_ACCOUNT_TYPES.has(rawType) ? rawType : '銀行活存';
       const parsedCreditLimit =
         item.creditLimit != null && item.creditLimit !== ''

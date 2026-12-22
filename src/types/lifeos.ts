@@ -39,7 +39,7 @@ export interface InboxTask {
   createdAt: string;
 }
 
-export type AccountType = '現金' | '銀行活存' | '信用卡' | '投資證券' | '電子支付';
+export type AccountType = '現金' | '銀行活存' | '信用卡' | '投資證券' | '電子票證';
 
 export interface Account {
   id: string;

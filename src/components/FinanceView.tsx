@@ -59,7 +59,7 @@ const ACCOUNT_TYPES: AccountType[] = [
   '銀行活存',
   '信用卡',
   '投資證券',
-  '電子支付',
+  '電子票證',
 ];
 
 const OTHER_CURRENCY_VALUE = '__OTHER__';

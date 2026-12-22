@@ -369,7 +369,7 @@ export function loadLocalData() {
       ? parsed.accounts.map((acc) => ({
           id: acc.id,
           name: acc.name,
-          type: acc.type,
+          type: acc.type === '電子支付' ? '電子票證' : acc.type,
           balance: Number(acc.balance ?? acc.currentBalance ?? acc.initialBalance ?? 0),
           ...(acc.type === '信用卡' &&
           acc.creditLimit != null &&
@@ -712,7 +712,7 @@ export const storageService = {
       accounts: rawAccounts.map((row) => ({
         id: row.id,
         name: row.name,
-        type: row.type,
+        type: row.type === '電子支付' ? '電子票證' : row.type,
         balance: Number(row.balance ?? row.current_balance ?? 0),
         ...(row.credit_limit != null && Number.isFinite(Number(row.credit_limit))
           ? { creditLimit: Number(row.credit_limit) }
@@ -1110,7 +1110,7 @@ export const storageService = {
     return {
       id: data.id,
       name: data.name,
-      type: data.type,
+      type: data.type === '電子支付' ? '電子票證' : data.type,
       balance: Number(data.balance ?? data.current_balance ?? 0),
       ...(data.credit_limit != null && Number.isFinite(Number(data.credit_limit))
         ? { creditLimit: Number(data.credit_limit) }
@@ -1145,7 +1145,7 @@ export const storageService = {
     return rawAccounts.map((row) => ({
       id: row.id,
       name: row.name,
-      type: row.type,
+      type: row.type === '電子支付' ? '電子票證' : row.type,
       balance: Number(row.balance ?? row.current_balance ?? 0),
       ...(row.credit_limit != null && Number.isFinite(Number(row.credit_limit))
         ? { creditLimit: Number(row.credit_limit) }

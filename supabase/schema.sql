@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS public.accounts (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
-  type TEXT NOT NULL CHECK (type IN ('現金', '銀行活存', '信用卡', '投資證券', '電子支付')),
+  type TEXT NOT NULL CHECK (type IN ('現金', '銀行活存', '信用卡', '投資證券', '電子票證')),
   balance NUMERIC NOT NULL DEFAULT 0,
   credit_limit NUMERIC(14, 2),
   currency TEXT NOT NULL DEFAULT 'TWD',
@@ -207,6 +207,30 @@ ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFA
 UPDATE public.accounts
 SET currency = 'TWD'
 WHERE currency IS NULL OR btrim(currency) = '';
+
+-- 將既有「電子支付」帳戶類型升級為「電子票證」並更新 CHECK 約束
+DO $$
+DECLARE
+  r RECORD;
+BEGIN
+  FOR r IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'public.accounts'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ILIKE '%type%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.accounts DROP CONSTRAINT %I', r.conname);
+  END LOOP;
+
+  UPDATE public.accounts
+  SET type = '電子票證'
+  WHERE type = '電子支付';
+
+  ALTER TABLE public.accounts
+    ADD CONSTRAINT accounts_type_check
+    CHECK (type IN ('現金', '銀行活存', '信用卡', '投資證券', '電子票證'));
+END $$;
 
 -- transactions 補齊欄位與帳戶刪除保留快照遷移
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
