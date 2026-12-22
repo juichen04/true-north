@@ -38,6 +38,7 @@ import type {
   Transaction,
 } from './types/lifeos';
 import {
+  addDayTradePairWithLinkedLocal,
   addStockTradeWithLinkedLocal,
   applyTransactionsBatchToAccounts,
   applyTransactionToAccounts,
@@ -46,12 +47,15 @@ import {
   createLinkedStockTransactionPayload,
   deleteAccountWithModeLocal,
   deleteCategoryWithModeLocal,
+  deleteDayTradePairWithLinkedLocal,
   deleteStockTradeWithLinkedLocal,
   ensureDefaultCategories,
+  findDayTradePair,
   getSortedCategoriesByKind,
   isDeletedAccountTransaction,
   renameCategoryWithTransactionsLocal,
   reorderCategoryLocal,
+  updateDayTradePairWithLinkedLocal,
   updateStockTradeWithLinkedLocal,
   validateCategoryName,
 } from './utils/financeMath';
@@ -1018,6 +1022,222 @@ export default function App() {
     });
   };
 
+  const handleAddDayTradePair = (
+    pair: {
+      pairId?: string;
+      buy: Omit<StockTrade, 'id' | 'createdAt'>;
+      sell: Omit<StockTrade, 'id' | 'createdAt'>;
+    },
+    linkedAccountId?: string
+  ) => {
+    runCloudWrite(async () => {
+      const useCloud = isCloudEnabled && Boolean(sessionUser);
+      const userId = sessionUser?.id ?? null;
+      const linkedAccount = linkedAccountId
+        ? data.accounts.find((a) => a.id === linkedAccountId)
+        : undefined;
+
+      const rawBuyTx = linkedAccountId
+        ? createLinkedStockTransactionPayload(
+            pair.buy,
+            linkedAccountId,
+            linkedAccount?.currency
+          )
+        : null;
+      const rawSellTx = linkedAccountId
+        ? createLinkedStockTransactionPayload(
+            pair.sell,
+            linkedAccountId,
+            linkedAccount?.currency
+          )
+        : null;
+
+      if (linkedAccountId && (!rawBuyTx || !rawSellTx)) {
+        throw new Error('當沖連動資金交易金額計算失敗，請確認單價、手續費與匯率');
+      }
+
+      const buyTxPayload = rawBuyTx ? enrichTxAccountNames(rawBuyTx) : null;
+      const sellTxPayload = rawSellTx ? enrichTxAccountNames(rawSellTx) : null;
+
+      const saved = await storageService.createDayTradePair(
+        pair.buy,
+        pair.sell,
+        buyTxPayload,
+        sellTxPayload,
+        userId
+      );
+
+      if (useCloud && userId && saved.buyTx && saved.sellTx) {
+        const freshAccounts = await storageService.fetchAccounts(userId);
+        setData((prev) => ({
+          ...prev,
+          accounts: freshAccounts,
+          transactions: [saved.sellTx!, saved.buyTx!, ...prev.transactions],
+          stockTrades: [saved.sell, saved.buy, ...prev.stockTrades],
+          stockPrices: {
+            ...prev.stockPrices,
+            [saved.buy.symbol]: prev.stockPrices[saved.buy.symbol] ?? saved.sell.price,
+          },
+        }));
+      } else {
+        setData((prev) => {
+          const nextLinked = addDayTradePairWithLinkedLocal(
+            prev,
+            saved.buy,
+            saved.sell,
+            saved.buyTx,
+            saved.sellTx
+          );
+          return {
+            ...prev,
+            ...nextLinked,
+            stockPrices: {
+              ...prev.stockPrices,
+              [saved.buy.symbol]: prev.stockPrices[saved.buy.symbol] ?? saved.sell.price,
+            },
+          };
+        });
+      }
+    });
+  };
+
+  const handleUpdateDayTradePair = (
+    pairId: string,
+    pair: {
+      buy: Omit<StockTrade, 'id' | 'createdAt'>;
+      sell: Omit<StockTrade, 'id' | 'createdAt'>;
+    },
+    linkedAccountId?: string
+  ) => {
+    runCloudWrite(async () => {
+      const useCloud = isCloudEnabled && Boolean(sessionUser);
+      const userId = sessionUser?.id ?? null;
+      const existingPair = findDayTradePair(data.stockTrades, pairId);
+      if (!existingPair) {
+        throw new Error('找不到完整的當沖交易組合，無法更新');
+      }
+
+      const linkedAccount = linkedAccountId
+        ? data.accounts.find((a) => a.id === linkedAccountId)
+        : undefined;
+      const rawBuyTx = linkedAccountId
+        ? createLinkedStockTransactionPayload(
+            { ...pair.buy, id: existingPair.buy.id },
+            linkedAccountId,
+            linkedAccount?.currency
+          )
+        : null;
+      const rawSellTx = linkedAccountId
+        ? createLinkedStockTransactionPayload(
+            { ...pair.sell, id: existingPair.sell.id },
+            linkedAccountId,
+            linkedAccount?.currency
+          )
+        : null;
+
+      if (linkedAccountId && (!rawBuyTx || !rawSellTx)) {
+        throw new Error('當沖連動資金交易金額計算失敗，請確認單價、手續費與匯率');
+      }
+
+      const buyTxPayload = rawBuyTx ? enrichTxAccountNames(rawBuyTx) : null;
+      const sellTxPayload = rawSellTx ? enrichTxAccountNames(rawSellTx) : null;
+
+      const updated = await storageService.updateDayTradePair(
+        pairId,
+        {
+          ...pair.buy,
+          id: existingPair.buy.id,
+          pairId,
+          createdAt: existingPair.buy.createdAt,
+        },
+        {
+          ...pair.sell,
+          id: existingPair.sell.id,
+          pairId,
+          createdAt: existingPair.sell.createdAt,
+        },
+        buyTxPayload,
+        sellTxPayload,
+        userId
+      );
+
+      if (useCloud && userId) {
+        const pairIds = new Set([existingPair.buy.id, existingPair.sell.id]);
+        const didTouchTx = Boolean(
+          updated.buyTx ||
+            updated.sellTx ||
+            data.transactions.some((t) => t.stockTradeId && pairIds.has(t.stockTradeId))
+        );
+        const freshAccounts = didTouchTx
+          ? await storageService.fetchAccounts(userId)
+          : data.accounts;
+        setData((prev) => {
+          const remainingTx = prev.transactions.filter(
+            (t) => !t.stockTradeId || !pairIds.has(t.stockTradeId)
+          );
+          const nextTx = [
+            ...(updated.sellTx ? [updated.sellTx] : []),
+            ...(updated.buyTx ? [updated.buyTx] : []),
+            ...remainingTx,
+          ];
+          return {
+            ...prev,
+            accounts: didTouchTx ? freshAccounts : prev.accounts,
+            transactions: nextTx,
+            stockTrades: prev.stockTrades.map((t) => {
+              if (t.id === updated.buy.id) return updated.buy;
+              if (t.id === updated.sell.id) return updated.sell;
+              return t;
+            }),
+          };
+        });
+      } else {
+        setData((prev) => ({
+          ...prev,
+          ...updateDayTradePairWithLinkedLocal(
+            prev,
+            updated.buy,
+            updated.sell,
+            linkedAccountId,
+            updated.buyTx,
+            updated.sellTx
+          ),
+        }));
+      }
+    });
+  };
+
+  const handleDeleteDayTradePair = (pairId: string) => {
+    const useCloud = isCloudEnabled && Boolean(sessionUser);
+    const userId = sessionUser?.id ?? null;
+
+    if (!useCloud || !userId) {
+      setData((prev) => ({
+        ...prev,
+        ...deleteDayTradePairWithLinkedLocal(prev, pairId),
+      }));
+      return;
+    }
+
+    runCloudWrite(async () => {
+      await storageService.deleteDayTradePair(pairId, userId);
+      const freshAccounts = await storageService.fetchAccounts(userId);
+      setData((prev) => {
+        const pairIds = new Set(
+          prev.stockTrades.filter((t) => t.pairId === pairId).map((t) => t.id)
+        );
+        return {
+          ...prev,
+          accounts: freshAccounts,
+          transactions: prev.transactions.filter(
+            (t) => !t.stockTradeId || !pairIds.has(t.stockTradeId)
+          ),
+          stockTrades: prev.stockTrades.filter((t) => t.pairId !== pairId),
+        };
+      });
+    });
+  };
+
   const handleUpdateStockPrice = (symbol: string, price: number) => {
     setData((prev) => ({
       ...prev,
@@ -1249,6 +1469,9 @@ export default function App() {
                 onAddTrade={handleAddStockTrade}
                 onUpdateTrade={handleUpdateStockTrade}
                 onDeleteTrade={handleDeleteStockTrade}
+                onAddDayTradePair={handleAddDayTradePair}
+                onUpdateDayTradePair={handleUpdateDayTradePair}
+                onDeleteDayTradePair={handleDeleteDayTradePair}
                 onUpdatePrice={handleUpdateStockPrice}
                 onToggleLongTerm={handleToggleStockLongTerm}
                 onSaveDayTradeReflection={handleSaveDayTradeReflection}

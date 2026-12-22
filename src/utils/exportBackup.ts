@@ -307,6 +307,11 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
         String(item.tradeTime ?? item.trade_time).trim()
           ? String(item.tradeTime ?? item.trade_time).trim().slice(0, 5)
           : undefined;
+      const rawPairId = item.pairId ?? item.pair_id;
+      const pairId =
+        typeof rawPairId === 'string' && rawPairId.trim()
+          ? rawPairId.trim()
+          : undefined;
       return {
         id: String(item.id || `imp-st-${idx}`),
         symbol: String(item.symbol ?? '').trim().toUpperCase(),
@@ -323,6 +328,7 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
         fxRate,
         ...(rawTradeTime ? { tradeTime: rawTradeTime } : {}),
         session,
+        ...(pairId ? { pairId } : {}),
         note: String(item.note ?? ''),
         createdAt: String(item.createdAt || nowIso),
       };
@@ -551,7 +557,7 @@ export function buildCsvBackup(data: LifeOSData): string {
 
   lines.push('');
   lines.push('[股票買賣紀錄 Stocks]');
-  lines.push('日期,買賣別,代號,名稱,股數,單價,手續費,交易稅,備註');
+  lines.push('日期,買賣別,代號,名稱,股數,單價,手續費,交易稅,備註,當沖配對ID');
   for (const st of data.stockTrades) {
     lines.push(
       [
@@ -564,6 +570,7 @@ export function buildCsvBackup(data: LifeOSData): string {
         st.fee,
         st.tax,
         st.note ?? '',
+        st.pairId ?? '',
       ]
         .map(csvEscape)
         .join(',')

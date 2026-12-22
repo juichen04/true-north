@@ -490,6 +490,7 @@ function mapStockRow(row) {
     fxRate,
     ...(rawTime ? { tradeTime: rawTime } : {}),
     session,
+    ...(row.pair_id ? { pairId: row.pair_id } : {}),
     note: row.note ?? '',
     createdAt: row.created_at,
   };
@@ -1423,6 +1424,7 @@ export const storageService = {
             : 1,
         trade_time: trade.tradeTime ? String(trade.tradeTime).trim() : null,
         session: trade.session === 'night' ? 'night' : 'regular',
+        pair_id: trade.pairId || null,
         note: trade.note || '',
       })
       .select()
@@ -1467,6 +1469,7 @@ export const storageService = {
             : 1,
         trade_time: trade.tradeTime ? String(trade.tradeTime).trim() : null,
         session: trade.session === 'night' ? 'night' : 'regular',
+        pair_id: trade.pairId || null,
         note: trade.note || '',
       })
       .eq('id', id)
@@ -1476,6 +1479,230 @@ export const storageService = {
 
     if (error) throw error;
     return mapStockRow(data);
+  },
+
+  /**
+   * 原子建立一組當沖交易（買進與賣出共用 pair_id）及選填的兩筆連動資金交易
+   * @param {any} buyTrade
+   * @param {any} sellTrade
+   * @param {any | null} [buyLinkedTx]
+   * @param {any | null} [sellLinkedTx]
+   * @param {string | null} [userId]
+   * @returns {Promise<{ pairId: string, buy: import('../types/lifeos').StockTrade, sell: import('../types/lifeos').StockTrade, buyTx: import('../types/lifeos').Transaction | null, sellTx: import('../types/lifeos').Transaction | null }>}
+   */
+  async createDayTradePair(buyTrade, sellTrade, buyLinkedTx = null, sellLinkedTx = null, userId = null) {
+    const pairId = buyTrade.pairId || sellTrade.pairId || makeUuid();
+    const buyId = makeUuid();
+    const sellId = makeUuid();
+    const nowIso = new Date().toISOString();
+
+    const toDbStockPayload = (trade, id, forcedSide) => ({
+      id,
+      symbol: String(trade.symbol || '').trim().toUpperCase(),
+      name: String(trade.name || '').trim() || String(trade.symbol || '').trim().toUpperCase(),
+      side: forcedSide,
+      date: trade.date,
+      shares: Number(trade.shares),
+      price: Number(trade.price),
+      fee: Number(trade.fee ?? 0),
+      tax: Number(trade.tax ?? 0),
+      settle_days: Number(trade.settleDays) === 1 ? 1 : 2,
+      market: trade.market || 'TW',
+      currency: String(trade.currency || 'TWD').trim().toUpperCase() || 'TWD',
+      fx_rate:
+        trade.fxRate != null && Number.isFinite(Number(trade.fxRate)) && Number(trade.fxRate) > 0
+          ? Number(trade.fxRate)
+          : 1,
+      trade_time: trade.tradeTime ? String(trade.tradeTime).trim() : null,
+      session: trade.session === 'night' ? 'night' : 'regular',
+      pair_id: pairId,
+      note: trade.note || '',
+    });
+
+    const toDbTxPayload = (tx, id, stockTradeId) =>
+      tx
+        ? {
+            id,
+            type: tx.type,
+            amount: Number(tx.amount),
+            fee: 0,
+            account_id: tx.accountId,
+            account_name: tx.accountName || null,
+            stock_trade_id: stockTradeId,
+            category: tx.category || '投資交易',
+            date: tx.date,
+            note: tx.note || '',
+          }
+        : null;
+
+    if (!supabase || !userId) {
+      const savedBuy = {
+        ...buyTrade,
+        id: buyId,
+        side: 'buy',
+        pairId,
+        createdAt: nowIso,
+      };
+      const savedSell = {
+        ...sellTrade,
+        id: sellId,
+        side: 'sell',
+        pairId,
+        createdAt: nowIso,
+      };
+      const savedBuyTx = buyLinkedTx
+        ? {
+            ...buyLinkedTx,
+            id: makeUuid(),
+            stockTradeId: buyId,
+            createdAt: nowIso,
+          }
+        : null;
+      const savedSellTx = sellLinkedTx
+        ? {
+            ...sellLinkedTx,
+            id: makeUuid(),
+            stockTradeId: sellId,
+            createdAt: nowIso,
+          }
+        : null;
+      return {
+        pairId,
+        buy: savedBuy,
+        sell: savedSell,
+        buyTx: savedBuyTx,
+        sellTx: savedSellTx,
+      };
+    }
+
+    const { data, error } = await supabase.rpc('create_day_trade_pair', {
+      p_buy: toDbStockPayload(buyTrade, buyId, 'buy'),
+      p_sell: toDbStockPayload(sellTrade, sellId, 'sell'),
+      p_buy_tx: toDbTxPayload(buyLinkedTx, makeUuid(), buyId),
+      p_sell_tx: toDbTxPayload(sellLinkedTx, makeUuid(), sellId),
+    });
+    if (error) throw error;
+    return {
+      pairId: data.pair_id,
+      buy: mapStockRow(data.buy),
+      sell: mapStockRow(data.sell),
+      buyTx: data.buy_tx ? mapTransactionRow(data.buy_tx) : null,
+      sellTx: data.sell_tx ? mapTransactionRow(data.sell_tx) : null,
+    };
+  },
+
+  /**
+   * 原子更新一組當沖交易（買進與賣出）及選填的兩筆連動資金交易
+   * @param {string} pairId
+   * @param {any} buyTrade
+   * @param {any} sellTrade
+   * @param {any | null} [buyLinkedTx]
+   * @param {any | null} [sellLinkedTx]
+   * @param {string | null} [userId]
+   * @returns {Promise<{ pairId: string, buy: import('../types/lifeos').StockTrade, sell: import('../types/lifeos').StockTrade, buyTx: import('../types/lifeos').Transaction | null, sellTx: import('../types/lifeos').Transaction | null }>}
+   */
+  async updateDayTradePair(pairId, buyTrade, sellTrade, buyLinkedTx = null, sellLinkedTx = null, userId = null) {
+    const nowIso = new Date().toISOString();
+
+    const toDbStockPayload = (trade, forcedSide) => ({
+      symbol: String(trade.symbol || '').trim().toUpperCase(),
+      name: String(trade.name || '').trim() || String(trade.symbol || '').trim().toUpperCase(),
+      side: forcedSide,
+      date: trade.date,
+      shares: Number(trade.shares),
+      price: Number(trade.price),
+      fee: Number(trade.fee ?? 0),
+      tax: Number(trade.tax ?? 0),
+      settle_days: Number(trade.settleDays) === 1 ? 1 : 2,
+      market: trade.market || 'TW',
+      currency: String(trade.currency || 'TWD').trim().toUpperCase() || 'TWD',
+      fx_rate:
+        trade.fxRate != null && Number.isFinite(Number(trade.fxRate)) && Number(trade.fxRate) > 0
+          ? Number(trade.fxRate)
+          : 1,
+      trade_time: trade.tradeTime ? String(trade.tradeTime).trim() : null,
+      session: trade.session === 'night' ? 'night' : 'regular',
+      pair_id: pairId,
+      note: trade.note || '',
+    });
+
+    const toDbTxPayload = (tx) =>
+      tx
+        ? {
+            id: tx.id || makeUuid(),
+            type: tx.type,
+            amount: Number(tx.amount),
+            fee: 0,
+            account_id: tx.accountId,
+            account_name: tx.accountName || null,
+            category: tx.category || '投資交易',
+            date: tx.date,
+            note: tx.note || '',
+          }
+        : null;
+
+    if (!supabase || !userId) {
+      return {
+        pairId,
+        buy: {
+          ...buyTrade,
+          side: 'buy',
+          pairId,
+          createdAt: buyTrade.createdAt || nowIso,
+        },
+        sell: {
+          ...sellTrade,
+          side: 'sell',
+          pairId,
+          createdAt: sellTrade.createdAt || nowIso,
+        },
+        buyTx: buyLinkedTx
+          ? {
+              ...buyLinkedTx,
+              id: buyLinkedTx.id || makeUuid(),
+              stockTradeId: buyTrade.id,
+              createdAt: buyLinkedTx.createdAt || nowIso,
+            }
+          : null,
+        sellTx: sellLinkedTx
+          ? {
+              ...sellLinkedTx,
+              id: sellLinkedTx.id || makeUuid(),
+              stockTradeId: sellTrade.id,
+              createdAt: sellLinkedTx.createdAt || nowIso,
+            }
+          : null,
+      };
+    }
+
+    const { data, error } = await supabase.rpc('update_day_trade_pair', {
+      p_pair_id: pairId,
+      p_buy: toDbStockPayload(buyTrade, 'buy'),
+      p_sell: toDbStockPayload(sellTrade, 'sell'),
+      p_buy_tx: toDbTxPayload(buyLinkedTx),
+      p_sell_tx: toDbTxPayload(sellLinkedTx),
+    });
+    if (error) throw error;
+    return {
+      pairId: data.pair_id,
+      buy: mapStockRow(data.buy),
+      sell: mapStockRow(data.sell),
+      buyTx: data.buy_tx ? mapTransactionRow(data.buy_tx) : null,
+      sellTx: data.sell_tx ? mapTransactionRow(data.sell_tx) : null,
+    };
+  },
+
+  /**
+   * 原子刪除一組當沖交易及兩筆連動資金交易
+   * @param {string} pairId
+   * @param {string | null} [userId]
+   */
+  async deleteDayTradePair(pairId, userId = null) {
+    if (!supabase || !userId) return;
+    const { error } = await supabase.rpc('delete_day_trade_pair', {
+      p_pair_id: pairId,
+    });
+    if (error) throw error;
   },
 
   /**
@@ -1918,11 +2145,19 @@ export const storageService = {
       await insertInChunks('accounts', accountRows);
     }
 
-    // 2. stocks (先建立以供 transactions.stock_trade_id 外鍵對應)
+    // 2. stocks (先建立以供 transactions.stock_trade_id 外鍵對應；並重新對應 pair_id 保留當沖分組)
     const stockIdMap = new Map();
+    const pairIdMap = new Map();
     const stockRows = (backup.stockTrades ?? []).map((st) => {
       const newStockId = makeUuid();
       stockIdMap.set(st.id, newStockId);
+      let mappedPairId = null;
+      if (st.pairId) {
+        if (!pairIdMap.has(st.pairId)) {
+          pairIdMap.set(st.pairId, makeUuid());
+        }
+        mappedPairId = pairIdMap.get(st.pairId);
+      }
       return {
         id: newStockId,
         user_id: userId,
@@ -1943,6 +2178,7 @@ export const storageService = {
             : 1,
         trade_time: st.tradeTime ? String(st.tradeTime).trim() : null,
         session: st.session === 'night' ? 'night' : 'regular',
+        pair_id: mappedPairId,
         note: st.note || '',
       };
     });

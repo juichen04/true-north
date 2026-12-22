@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS public.stocks (
   fx_rate NUMERIC NOT NULL DEFAULT 1 CHECK (fx_rate > 0),
   trade_time TIME,
   session TEXT NOT NULL DEFAULT 'regular' CHECK (session IN ('regular', 'night')),
+  pair_id UUID,
   note TEXT DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -356,6 +357,7 @@ ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAUL
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS fx_rate NUMERIC NOT NULL DEFAULT 1;
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS trade_time TIME;
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS session TEXT NOT NULL DEFAULT 'regular';
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS pair_id UUID;
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS note TEXT DEFAULT '';
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
@@ -493,6 +495,7 @@ CREATE INDEX IF NOT EXISTS idx_transactions_stock_trade ON public.transactions (
 CREATE INDEX IF NOT EXISTS idx_schedules_user_date ON public.schedules (user_id, date, start_slot);
 CREATE INDEX IF NOT EXISTS idx_inbox_tasks_user ON public.inbox_tasks (user_id, completed);
 CREATE INDEX IF NOT EXISTS idx_stocks_user_date ON public.stocks (user_id, date DESC);
+CREATE INDEX IF NOT EXISTS idx_stocks_user_pair ON public.stocks (user_id, pair_id) WHERE pair_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_reflections_user_date ON public.reflections (user_id, date DESC);
 CREATE INDEX IF NOT EXISTS idx_daytrade_reflections_user_date ON public.daytrade_reflections (user_id, date DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_calendar_feeds_token ON public.calendar_feeds (token);
@@ -840,4 +843,454 @@ $$;
 REVOKE ALL ON FUNCTION public.delete_account_with_mode(UUID, TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.delete_account_with_mode(UUID, TEXT) TO authenticated;
 
+-- ============================================================================
+-- 9. 當沖成對交易原子 RPC：新增 / 編輯 / 刪除 (SECURITY INVOKER)
+--    任一筆股票或連動資金交易失敗時，PostgreSQL 會自動整筆交易回滾
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.create_day_trade_pair(
+  p_buy JSONB,
+  p_sell JSONB,
+  p_buy_tx JSONB DEFAULT NULL,
+  p_sell_tx JSONB DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_pair_id UUID;
+  v_buy_id UUID;
+  v_sell_id UUID;
+  v_buy_row public.stocks;
+  v_sell_row public.stocks;
+  v_buy_tx_row public.transactions;
+  v_sell_tx_row public.transactions;
+  v_buy_tx_acc_id UUID;
+  v_sell_tx_acc_id UUID;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Authentication required';
+  END IF;
 
+  IF p_buy IS NULL OR p_sell IS NULL THEN
+    RAISE EXCEPTION 'Both buy and sell legs are required';
+  END IF;
+
+  v_pair_id := COALESCE(
+    NULLIF(p_buy->>'pair_id', '')::uuid,
+    NULLIF(p_sell->>'pair_id', '')::uuid,
+    gen_random_uuid()
+  );
+  v_buy_id := COALESCE(NULLIF(p_buy->>'id', '')::uuid, gen_random_uuid());
+  v_sell_id := COALESCE(NULLIF(p_sell->>'id', '')::uuid, gen_random_uuid());
+
+  IF v_buy_id = v_sell_id THEN
+    RAISE EXCEPTION 'Buy and sell leg IDs must be distinct';
+  END IF;
+
+  IF upper(btrim(COALESCE(p_buy->>'symbol', ''))) = '' THEN
+    RAISE EXCEPTION 'Symbol is required';
+  END IF;
+
+  IF upper(btrim(COALESCE(p_buy->>'symbol', ''))) <> upper(btrim(COALESCE(p_sell->>'symbol', ''))) THEN
+    RAISE EXCEPTION 'Day trade legs must share the same symbol';
+  END IF;
+
+  IF (p_buy->>'date')::date <> (p_sell->>'date')::date THEN
+    RAISE EXCEPTION 'Day trade legs must share the same date';
+  END IF;
+
+  IF (p_buy->>'shares')::numeric <= 0 OR (p_sell->>'shares')::numeric <= 0 THEN
+    RAISE EXCEPTION 'Shares must be greater than 0';
+  END IF;
+
+  IF (p_buy->>'shares')::numeric <> (p_sell->>'shares')::numeric THEN
+    RAISE EXCEPTION 'Day trade legs must share the same shares';
+  END IF;
+
+  INSERT INTO public.stocks (
+    id, user_id, symbol, name, side, date, shares, price, fee, tax,
+    settle_days, market, currency, fx_rate, trade_time, session, pair_id, note
+  )
+  VALUES (
+    v_buy_id,
+    v_uid,
+    upper(btrim(p_buy->>'symbol')),
+    COALESCE(NULLIF(btrim(p_buy->>'name'), ''), upper(btrim(p_buy->>'symbol'))),
+    'buy',
+    (p_buy->>'date')::date,
+    (p_buy->>'shares')::numeric,
+    (p_buy->>'price')::numeric,
+    COALESCE((p_buy->>'fee')::numeric, 0),
+    COALESCE((p_buy->>'tax')::numeric, 0),
+    CASE WHEN COALESCE((p_buy->>'settle_days')::integer, 2) = 1 THEN 1 ELSE 2 END,
+    COALESCE(NULLIF(upper(btrim(p_buy->>'market')), ''), 'TW'),
+    COALESCE(NULLIF(upper(btrim(p_buy->>'currency')), ''), 'TWD'),
+    COALESCE(NULLIF((p_buy->>'fx_rate')::numeric, 0), 1),
+    NULLIF(btrim(COALESCE(p_buy->>'trade_time', '')), '')::time,
+    CASE WHEN lower(COALESCE(p_buy->>'session', 'regular')) = 'night' THEN 'night' ELSE 'regular' END,
+    v_pair_id,
+    COALESCE(p_buy->>'note', '')
+  )
+  RETURNING * INTO v_buy_row;
+
+  INSERT INTO public.stocks (
+    id, user_id, symbol, name, side, date, shares, price, fee, tax,
+    settle_days, market, currency, fx_rate, trade_time, session, pair_id, note
+  )
+  VALUES (
+    v_sell_id,
+    v_uid,
+    upper(btrim(p_sell->>'symbol')),
+    COALESCE(NULLIF(btrim(p_sell->>'name'), ''), upper(btrim(p_sell->>'symbol'))),
+    'sell',
+    (p_sell->>'date')::date,
+    (p_sell->>'shares')::numeric,
+    (p_sell->>'price')::numeric,
+    COALESCE((p_sell->>'fee')::numeric, 0),
+    COALESCE((p_sell->>'tax')::numeric, 0),
+    CASE WHEN COALESCE((p_sell->>'settle_days')::integer, 2) = 1 THEN 1 ELSE 2 END,
+    COALESCE(NULLIF(upper(btrim(p_sell->>'market')), ''), 'TW'),
+    COALESCE(NULLIF(upper(btrim(p_sell->>'currency')), ''), 'TWD'),
+    COALESCE(NULLIF((p_sell->>'fx_rate')::numeric, 0), 1),
+    NULLIF(btrim(COALESCE(p_sell->>'trade_time', '')), '')::time,
+    CASE WHEN lower(COALESCE(p_sell->>'session', 'regular')) = 'night' THEN 'night' ELSE 'regular' END,
+    v_pair_id,
+    COALESCE(p_sell->>'note', '')
+  )
+  RETURNING * INTO v_sell_row;
+
+  IF p_buy_tx IS NOT NULL AND jsonb_typeof(p_buy_tx) = 'object' THEN
+    v_buy_tx_acc_id := NULLIF(p_buy_tx->>'account_id', '')::uuid;
+    IF v_buy_tx_acc_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM public.accounts WHERE id = v_buy_tx_acc_id AND user_id = v_uid
+    ) THEN
+      RAISE EXCEPTION 'Linked buy account not found or access denied';
+    END IF;
+
+    INSERT INTO public.transactions (
+      id, user_id, type, amount, fee, account_id, account_name,
+      stock_trade_id, category, date, note
+    )
+    VALUES (
+      COALESCE(NULLIF(p_buy_tx->>'id', '')::uuid, gen_random_uuid()),
+      v_uid,
+      'expense',
+      (p_buy_tx->>'amount')::numeric,
+      0,
+      v_buy_tx_acc_id,
+      NULLIF(p_buy_tx->>'account_name', ''),
+      v_buy_id,
+      COALESCE(NULLIF(p_buy_tx->>'category', ''), '投資交易'),
+      (p_buy_tx->>'date')::date,
+      COALESCE(p_buy_tx->>'note', '')
+    )
+    RETURNING * INTO v_buy_tx_row;
+  END IF;
+
+  IF p_sell_tx IS NOT NULL AND jsonb_typeof(p_sell_tx) = 'object' THEN
+    v_sell_tx_acc_id := NULLIF(p_sell_tx->>'account_id', '')::uuid;
+    IF v_sell_tx_acc_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM public.accounts WHERE id = v_sell_tx_acc_id AND user_id = v_uid
+    ) THEN
+      RAISE EXCEPTION 'Linked sell account not found or access denied';
+    END IF;
+
+    INSERT INTO public.transactions (
+      id, user_id, type, amount, fee, account_id, account_name,
+      stock_trade_id, category, date, note
+    )
+    VALUES (
+      COALESCE(NULLIF(p_sell_tx->>'id', '')::uuid, gen_random_uuid()),
+      v_uid,
+      'income',
+      (p_sell_tx->>'amount')::numeric,
+      0,
+      v_sell_tx_acc_id,
+      NULLIF(p_sell_tx->>'account_name', ''),
+      v_sell_id,
+      COALESCE(NULLIF(p_sell_tx->>'category', ''), '投資交易'),
+      (p_sell_tx->>'date')::date,
+      COALESCE(p_sell_tx->>'note', '')
+    )
+    RETURNING * INTO v_sell_tx_row;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'pair_id', v_pair_id,
+    'buy', to_jsonb(v_buy_row),
+    'sell', to_jsonb(v_sell_row),
+    'buy_tx', CASE WHEN v_buy_tx_row.id IS NOT NULL THEN to_jsonb(v_buy_tx_row) ELSE NULL END,
+    'sell_tx', CASE WHEN v_sell_tx_row.id IS NOT NULL THEN to_jsonb(v_sell_tx_row) ELSE NULL END
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.create_day_trade_pair(JSONB, JSONB, JSONB, JSONB) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.create_day_trade_pair(JSONB, JSONB, JSONB, JSONB) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.update_day_trade_pair(
+  p_pair_id UUID,
+  p_buy JSONB,
+  p_sell JSONB,
+  p_buy_tx JSONB DEFAULT NULL,
+  p_sell_tx JSONB DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_buy_id UUID;
+  v_sell_id UUID;
+  v_buy_row public.stocks;
+  v_sell_row public.stocks;
+  v_existing_buy_tx_id UUID;
+  v_existing_sell_tx_id UUID;
+  v_buy_tx_row public.transactions;
+  v_sell_tx_row public.transactions;
+  v_buy_tx_acc_id UUID;
+  v_sell_tx_acc_id UUID;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Authentication required';
+  END IF;
+
+  IF p_pair_id IS NULL THEN
+    RAISE EXCEPTION 'pair_id is required';
+  END IF;
+
+  SELECT id INTO v_buy_id
+  FROM public.stocks
+  WHERE user_id = v_uid AND pair_id = p_pair_id AND side = 'buy'
+  LIMIT 1;
+
+  SELECT id INTO v_sell_id
+  FROM public.stocks
+  WHERE user_id = v_uid AND pair_id = p_pair_id AND side = 'sell'
+  LIMIT 1;
+
+  IF v_buy_id IS NULL OR v_sell_id IS NULL THEN
+    RAISE EXCEPTION 'Day trade pair not found or incomplete';
+  END IF;
+
+  IF upper(btrim(COALESCE(p_buy->>'symbol', ''))) = '' THEN
+    RAISE EXCEPTION 'Symbol is required';
+  END IF;
+
+  IF upper(btrim(COALESCE(p_buy->>'symbol', ''))) <> upper(btrim(COALESCE(p_sell->>'symbol', ''))) THEN
+    RAISE EXCEPTION 'Day trade legs must share the same symbol';
+  END IF;
+
+  IF (p_buy->>'date')::date <> (p_sell->>'date')::date THEN
+    RAISE EXCEPTION 'Day trade legs must share the same date';
+  END IF;
+
+  IF (p_buy->>'shares')::numeric <= 0 OR (p_sell->>'shares')::numeric <= 0 THEN
+    RAISE EXCEPTION 'Shares must be greater than 0';
+  END IF;
+
+  IF (p_buy->>'shares')::numeric <> (p_sell->>'shares')::numeric THEN
+    RAISE EXCEPTION 'Day trade legs must share the same shares';
+  END IF;
+
+  UPDATE public.stocks
+  SET
+    symbol = upper(btrim(p_buy->>'symbol')),
+    name = COALESCE(NULLIF(btrim(p_buy->>'name'), ''), upper(btrim(p_buy->>'symbol'))),
+    date = (p_buy->>'date')::date,
+    shares = (p_buy->>'shares')::numeric,
+    price = (p_buy->>'price')::numeric,
+    fee = COALESCE((p_buy->>'fee')::numeric, 0),
+    tax = COALESCE((p_buy->>'tax')::numeric, 0),
+    settle_days = CASE WHEN COALESCE((p_buy->>'settle_days')::integer, 2) = 1 THEN 1 ELSE 2 END,
+    market = COALESCE(NULLIF(upper(btrim(p_buy->>'market')), ''), 'TW'),
+    currency = COALESCE(NULLIF(upper(btrim(p_buy->>'currency')), ''), 'TWD'),
+    fx_rate = COALESCE(NULLIF((p_buy->>'fx_rate')::numeric, 0), 1),
+    trade_time = NULLIF(btrim(COALESCE(p_buy->>'trade_time', '')), '')::time,
+    session = CASE WHEN lower(COALESCE(p_buy->>'session', 'regular')) = 'night' THEN 'night' ELSE 'regular' END,
+    note = COALESCE(p_buy->>'note', '')
+  WHERE id = v_buy_id AND user_id = v_uid
+  RETURNING * INTO v_buy_row;
+
+  UPDATE public.stocks
+  SET
+    symbol = upper(btrim(p_sell->>'symbol')),
+    name = COALESCE(NULLIF(btrim(p_sell->>'name'), ''), upper(btrim(p_sell->>'symbol'))),
+    date = (p_sell->>'date')::date,
+    shares = (p_sell->>'shares')::numeric,
+    price = (p_sell->>'price')::numeric,
+    fee = COALESCE((p_sell->>'fee')::numeric, 0),
+    tax = COALESCE((p_sell->>'tax')::numeric, 0),
+    settle_days = CASE WHEN COALESCE((p_sell->>'settle_days')::integer, 2) = 1 THEN 1 ELSE 2 END,
+    market = COALESCE(NULLIF(upper(btrim(p_sell->>'market')), ''), 'TW'),
+    currency = COALESCE(NULLIF(upper(btrim(p_sell->>'currency')), ''), 'TWD'),
+    fx_rate = COALESCE(NULLIF((p_sell->>'fx_rate')::numeric, 0), 1),
+    trade_time = NULLIF(btrim(COALESCE(p_sell->>'trade_time', '')), '')::time,
+    session = CASE WHEN lower(COALESCE(p_sell->>'session', 'regular')) = 'night' THEN 'night' ELSE 'regular' END,
+    note = COALESCE(p_sell->>'note', '')
+  WHERE id = v_sell_id AND user_id = v_uid
+  RETURNING * INTO v_sell_row;
+
+  -- Sync buy linked transaction
+  SELECT id INTO v_existing_buy_tx_id
+  FROM public.transactions
+  WHERE user_id = v_uid AND stock_trade_id = v_buy_id
+  LIMIT 1;
+
+  IF p_buy_tx IS NULL OR jsonb_typeof(p_buy_tx) <> 'object' THEN
+    IF v_existing_buy_tx_id IS NOT NULL THEN
+      DELETE FROM public.transactions WHERE id = v_existing_buy_tx_id AND user_id = v_uid;
+    END IF;
+  ELSE
+    v_buy_tx_acc_id := NULLIF(p_buy_tx->>'account_id', '')::uuid;
+    IF v_buy_tx_acc_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM public.accounts WHERE id = v_buy_tx_acc_id AND user_id = v_uid
+    ) THEN
+      RAISE EXCEPTION 'Linked buy account not found or access denied';
+    END IF;
+
+    IF v_existing_buy_tx_id IS NOT NULL THEN
+      UPDATE public.transactions
+      SET
+        type = 'expense',
+        amount = (p_buy_tx->>'amount')::numeric,
+        fee = 0,
+        account_id = v_buy_tx_acc_id,
+        account_name = NULLIF(p_buy_tx->>'account_name', ''),
+        category = COALESCE(NULLIF(p_buy_tx->>'category', ''), '投資交易'),
+        date = (p_buy_tx->>'date')::date,
+        note = COALESCE(p_buy_tx->>'note', '')
+      WHERE id = v_existing_buy_tx_id AND user_id = v_uid
+      RETURNING * INTO v_buy_tx_row;
+    ELSE
+      INSERT INTO public.transactions (
+        id, user_id, type, amount, fee, account_id, account_name,
+        stock_trade_id, category, date, note
+      )
+      VALUES (
+        COALESCE(NULLIF(p_buy_tx->>'id', '')::uuid, gen_random_uuid()),
+        v_uid,
+        'expense',
+        (p_buy_tx->>'amount')::numeric,
+        0,
+        v_buy_tx_acc_id,
+        NULLIF(p_buy_tx->>'account_name', ''),
+        v_buy_id,
+        COALESCE(NULLIF(p_buy_tx->>'category', ''), '投資交易'),
+        (p_buy_tx->>'date')::date,
+        COALESCE(p_buy_tx->>'note', '')
+      )
+      RETURNING * INTO v_buy_tx_row;
+    END IF;
+  END IF;
+
+  -- Sync sell linked transaction
+  SELECT id INTO v_existing_sell_tx_id
+  FROM public.transactions
+  WHERE user_id = v_uid AND stock_trade_id = v_sell_id
+  LIMIT 1;
+
+  IF p_sell_tx IS NULL OR jsonb_typeof(p_sell_tx) <> 'object' THEN
+    IF v_existing_sell_tx_id IS NOT NULL THEN
+      DELETE FROM public.transactions WHERE id = v_existing_sell_tx_id AND user_id = v_uid;
+    END IF;
+  ELSE
+    v_sell_tx_acc_id := NULLIF(p_sell_tx->>'account_id', '')::uuid;
+    IF v_sell_tx_acc_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM public.accounts WHERE id = v_sell_tx_acc_id AND user_id = v_uid
+    ) THEN
+      RAISE EXCEPTION 'Linked sell account not found or access denied';
+    END IF;
+
+    IF v_existing_sell_tx_id IS NOT NULL THEN
+      UPDATE public.transactions
+      SET
+        type = 'income',
+        amount = (p_sell_tx->>'amount')::numeric,
+        fee = 0,
+        account_id = v_sell_tx_acc_id,
+        account_name = NULLIF(p_sell_tx->>'account_name', ''),
+        category = COALESCE(NULLIF(p_sell_tx->>'category', ''), '投資交易'),
+        date = (p_sell_tx->>'date')::date,
+        note = COALESCE(p_sell_tx->>'note', '')
+      WHERE id = v_existing_sell_tx_id AND user_id = v_uid
+      RETURNING * INTO v_sell_tx_row;
+    ELSE
+      INSERT INTO public.transactions (
+        id, user_id, type, amount, fee, account_id, account_name,
+        stock_trade_id, category, date, note
+      )
+      VALUES (
+        COALESCE(NULLIF(p_sell_tx->>'id', '')::uuid, gen_random_uuid()),
+        v_uid,
+        'income',
+        (p_sell_tx->>'amount')::numeric,
+        0,
+        v_sell_tx_acc_id,
+        NULLIF(p_sell_tx->>'account_name', ''),
+        v_sell_id,
+        COALESCE(NULLIF(p_sell_tx->>'category', ''), '投資交易'),
+        (p_sell_tx->>'date')::date,
+        COALESCE(p_sell_tx->>'note', '')
+      )
+      RETURNING * INTO v_sell_tx_row;
+    END IF;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'pair_id', p_pair_id,
+    'buy', to_jsonb(v_buy_row),
+    'sell', to_jsonb(v_sell_row),
+    'buy_tx', CASE WHEN v_buy_tx_row.id IS NOT NULL THEN to_jsonb(v_buy_tx_row) ELSE NULL END,
+    'sell_tx', CASE WHEN v_sell_tx_row.id IS NOT NULL THEN to_jsonb(v_sell_tx_row) ELSE NULL END
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.update_day_trade_pair(UUID, JSONB, JSONB, JSONB, JSONB) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.update_day_trade_pair(UUID, JSONB, JSONB, JSONB, JSONB) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.delete_day_trade_pair(
+  p_pair_id UUID
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_uid UUID := auth.uid();
+  v_trade_ids UUID[];
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Authentication required';
+  END IF;
+
+  IF p_pair_id IS NULL THEN
+    RAISE EXCEPTION 'pair_id is required';
+  END IF;
+
+  SELECT array_agg(id) INTO v_trade_ids
+  FROM public.stocks
+  WHERE user_id = v_uid AND pair_id = p_pair_id;
+
+  IF v_trade_ids IS NULL OR array_length(v_trade_ids, 1) IS NULL THEN
+    RAISE EXCEPTION 'Day trade pair not found or access denied';
+  END IF;
+
+  -- 先刪除連動資金交易，確保 trigger 原子還原帳戶餘額
+  DELETE FROM public.transactions
+  WHERE user_id = v_uid AND stock_trade_id = ANY(v_trade_ids);
+
+  DELETE FROM public.stocks
+  WHERE user_id = v_uid AND pair_id = p_pair_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.delete_day_trade_pair(UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.delete_day_trade_pair(UUID) TO authenticated;

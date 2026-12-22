@@ -1550,6 +1550,368 @@ export function deleteStockTradeWithLinkedLocal(
   };
 }
 
+export interface DayTradePairPreview {
+  buyGross: number;
+  buyCost: number;
+  buyTotal: number;
+  sellGross: number;
+  sellCost: number;
+  sellTotal: number;
+  grossPnL: number;
+  netPnL: number;
+}
+
+/**
+ * Pure preview calculation for a single day-trade pair (shared shares, buy + sell).
+ */
+export function computeDayTradePairPreview(params: {
+  shares: number;
+  buyPrice: number;
+  buyFee: number;
+  buyTax: number;
+  sellPrice: number;
+  sellFee: number;
+  sellTax: number;
+}): DayTradePairPreview {
+  const shares = params.shares > 0 && Number.isFinite(params.shares) ? params.shares : 0;
+  const buyPrice = params.buyPrice > 0 && Number.isFinite(params.buyPrice) ? params.buyPrice : 0;
+  const sellPrice = params.sellPrice > 0 && Number.isFinite(params.sellPrice) ? params.sellPrice : 0;
+  const buyFee = params.buyFee >= 0 && Number.isFinite(params.buyFee) ? params.buyFee : 0;
+  const buyTax = params.buyTax >= 0 && Number.isFinite(params.buyTax) ? params.buyTax : 0;
+  const sellFee = params.sellFee >= 0 && Number.isFinite(params.sellFee) ? params.sellFee : 0;
+  const sellTax = params.sellTax >= 0 && Number.isFinite(params.sellTax) ? params.sellTax : 0;
+
+  const buyGross = roundMoney2(shares * buyPrice);
+  const buyCost = roundMoney2(buyFee + buyTax);
+  const buyTotal = roundMoney2(buyGross + buyCost);
+  const sellGross = roundMoney2(shares * sellPrice);
+  const sellCost = roundMoney2(sellFee + sellTax);
+  const sellTotal = roundMoney2(Math.max(0, sellGross - sellCost));
+  const grossPnL = roundMoney2(sellGross - buyGross);
+  const netPnL = roundMoney2(grossPnL - buyCost - sellCost);
+
+  return {
+    buyGross,
+    buyCost,
+    buyTotal,
+    sellGross,
+    sellCost,
+    sellTotal,
+    grossPnL,
+    netPnL,
+  };
+}
+
+export interface DayTradePairFormInput {
+  pairId?: string;
+  symbol: string;
+  name: string;
+  date: string;
+  market: StockMarket;
+  currency: string;
+  session: StockSession;
+  settleDays: 1 | 2;
+  shares: string | number;
+  buyPrice: string | number;
+  buyFee: string;
+  buyTradeTime?: string;
+  sellPrice: string | number;
+  sellFee: string;
+  sellTradeTime?: string;
+  note?: string;
+  linkAccount?: boolean;
+  linkedAccountId?: string;
+  linkedAccountCurrency?: string;
+  fxRateInput?: string;
+}
+
+export function buildDayTradePairPayloads(
+  input: DayTradePairFormInput
+):
+  | {
+      valid: true;
+      pairId?: string;
+      buy: Omit<StockTrade, 'id' | 'createdAt'>;
+      sell: Omit<StockTrade, 'id' | 'createdAt'>;
+    }
+  | { valid: false; message: string } {
+  const sym = input.symbol.trim().toUpperCase();
+  if (!sym) {
+    return { valid: false, message: '請輸入股票代號' };
+  }
+  const currency = input.currency.trim().toUpperCase();
+  if (!isValidCurrencyCode(currency)) {
+    return { valid: false, message: '請輸入有效的三碼英文幣別代碼（例如 USD、JPY）' };
+  }
+
+  const sharesCheck = validateStockShares(input.shares, input.market);
+  if (sharesCheck.valid === false) {
+    return { valid: false, message: sharesCheck.message };
+  }
+
+  const buyPriceCheck = validateStockUnitPrice(input.buyPrice, 'buy');
+  if (buyPriceCheck.valid === false) {
+    return { valid: false, message: `買進${buyPriceCheck.message}` };
+  }
+
+  const buyFeeCheck = parseStockFeeAndTax(input.buyFee, 'buy');
+  if (buyFeeCheck.valid === false) {
+    return { valid: false, message: `買進${buyFeeCheck.message}` };
+  }
+
+  const sellPriceCheck = validateStockUnitPrice(input.sellPrice, 'sell');
+  if (sellPriceCheck.valid === false) {
+    return { valid: false, message: `賣出${sellPriceCheck.message}` };
+  }
+
+  const sellFeeCheck = parseStockFeeAndTax(input.sellFee, 'sell');
+  if (sellFeeCheck.valid === false) {
+    return { valid: false, message: `賣出${sellFeeCheck.message}` };
+  }
+
+  if (input.linkAccount && !input.linkedAccountId) {
+    return { valid: false, message: '請選擇要連動的資金帳戶，或取消勾選連動帳戶' };
+  }
+
+  let resolvedFxRate = 1;
+  const linkedCur = input.linkedAccountCurrency
+    ? normalizeCurrencyCode(input.linkedAccountCurrency)
+    : currency;
+  const isCrossCurrency = Boolean(input.linkAccount && input.linkedAccountId && currency !== linkedCur);
+  if (isCrossCurrency) {
+    const rawFxText = (input.fxRateInput ?? '').trim();
+    const fx = Number(rawFxText);
+    if (!rawFxText || Number.isNaN(fx) || !Number.isFinite(fx) || fx <= 0) {
+      return {
+        valid: false,
+        message: `連動帳戶幣別（${linkedCur}）與交易幣別（${currency}）不同，請填寫大於 0 的匯率`,
+      };
+    }
+    resolvedFxRate = fx;
+  }
+
+  const buyTime = normalizeTradeTime(input.buyTradeTime);
+  const sellTime = normalizeTradeTime(input.sellTradeTime);
+  const trimmedName = input.name.trim() || sym;
+  const trimmedNote = (input.note ?? '').trim();
+  const settleDays = normalizeStockSettleDays(input.settleDays);
+  const market = normalizeStockMarket(input.market);
+  const session = normalizeStockSession(input.session);
+
+  const shared = {
+    symbol: sym,
+    name: trimmedName,
+    date: input.date,
+    shares: sharesCheck.shares,
+    settleDays,
+    market,
+    currency,
+    fxRate: resolvedFxRate,
+    session,
+    ...(input.pairId ? { pairId: input.pairId } : {}),
+    note: trimmedNote,
+  };
+
+  return {
+    valid: true,
+    ...(input.pairId ? { pairId: input.pairId } : {}),
+    buy: {
+      ...shared,
+      side: 'buy',
+      price: buyPriceCheck.price,
+      fee: buyFeeCheck.fee,
+      tax: buyFeeCheck.tax,
+      ...(buyTime ? { tradeTime: buyTime } : {}),
+    },
+    sell: {
+      ...shared,
+      side: 'sell',
+      price: sellPriceCheck.price,
+      fee: sellFeeCheck.fee,
+      tax: sellFeeCheck.tax,
+      ...(sellTime ? { tradeTime: sellTime } : {}),
+    },
+  };
+}
+
+/**
+ * Finds both buy and sell legs for a given day-trade pairId.
+ */
+export function findDayTradePair(
+  trades: StockTrade[],
+  pairId: string | null | undefined
+): { buy: StockTrade; sell: StockTrade } | null {
+  if (!pairId) return null;
+  const members = trades.filter((t) => t.pairId === pairId);
+  const buy = members.find((t) => t.side === 'buy');
+  const sell = members.find((t) => t.side === 'sell');
+  if (!buy || !sell) return null;
+  return { buy, sell };
+}
+
+/**
+ * Groups paired trades adjacent in chronological display order so connecting lines
+ * cleanly link the two legs of the same pairId even if other trades occurred between them.
+ */
+export function groupPairedTradesForDisplay(sortedTrades: StockTrade[]): Array<{
+  trade: StockTrade;
+  pairPosition: 'none' | 'single' | 'first' | 'last';
+}> {
+  const byPair = new Map<string, StockTrade[]>();
+  for (const t of sortedTrades) {
+    if (!t.pairId) continue;
+    const list = byPair.get(t.pairId);
+    if (list) list.push(t);
+    else byPair.set(t.pairId, [t]);
+  }
+
+  const emittedPairs = new Set<string>();
+  const result: Array<{
+    trade: StockTrade;
+    pairPosition: 'none' | 'single' | 'first' | 'last';
+  }> = [];
+
+  for (const t of sortedTrades) {
+    if (!t.pairId) {
+      result.push({ trade: t, pairPosition: 'none' });
+      continue;
+    }
+    if (emittedPairs.has(t.pairId)) continue;
+    emittedPairs.add(t.pairId);
+    const group = byPair.get(t.pairId) ?? [t];
+    if (group.length === 1) {
+      result.push({ trade: group[0], pairPosition: 'single' });
+      continue;
+    }
+    group.forEach((member, idx) => {
+      result.push({
+        trade: member,
+        pairPosition:
+          idx === 0 ? 'first' : idx === group.length - 1 ? 'last' : 'first',
+      });
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Local atomic helper: validates and adds both legs of a day-trade pair plus optional
+ * linked buy/sell transactions together. Throws on invariant violations so state never partially mutates.
+ */
+export function addDayTradePairWithLinkedLocal(
+  state: StockLinkedLocalState,
+  buyTrade: StockTrade,
+  sellTrade: StockTrade,
+  buyLinkedTx: Transaction | null,
+  sellLinkedTx: Transaction | null
+): StockLinkedLocalState {
+  if (!buyTrade.pairId || buyTrade.pairId !== sellTrade.pairId) {
+    throw new Error('當沖兩筆交易必須使用相同的 pairId');
+  }
+  if (buyTrade.side !== 'buy' || sellTrade.side !== 'sell') {
+    throw new Error('當沖組合必須包含一筆買進與一筆賣出');
+  }
+  if (buyTrade.shares <= 0 || buyTrade.shares !== sellTrade.shares) {
+    throw new Error('當沖買賣股數必須大於 0 且相同');
+  }
+  if (Boolean(buyLinkedTx) !== Boolean(sellLinkedTx)) {
+    throw new Error('當沖連動資金交易必須同時產生買進與賣出兩筆');
+  }
+
+  const linkedTxs = [buyLinkedTx, sellLinkedTx].filter(
+    (tx): tx is Transaction => Boolean(tx)
+  );
+  return {
+    accounts:
+      linkedTxs.length > 0
+        ? applyTransactionsBatchToAccounts(state.accounts, linkedTxs, 1)
+        : state.accounts,
+    transactions:
+      linkedTxs.length > 0
+        ? [...linkedTxs, ...state.transactions]
+        : state.transactions,
+    stockTrades: [sellTrade, buyTrade, ...state.stockTrades],
+  };
+}
+
+/**
+ * Local atomic helper: updates both legs of a day-trade pair and synchronizes both
+ * linked transactions in one pure transition.
+ */
+export function updateDayTradePairWithLinkedLocal(
+  state: StockLinkedLocalState,
+  updatedBuy: StockTrade,
+  updatedSell: StockTrade,
+  linkedAccountId?: string,
+  newBuyLinkedTx?: Transaction | null,
+  newSellLinkedTx?: Transaction | null
+): StockLinkedLocalState {
+  const pairId = updatedBuy.pairId;
+  if (!pairId || pairId !== updatedSell.pairId) {
+    throw new Error('當沖兩筆交易必須使用相同的 pairId');
+  }
+  const existingPair = findDayTradePair(state.stockTrades, pairId);
+  if (!existingPair) {
+    throw new Error('找不到完整的當沖交易組合，無法單邊更新');
+  }
+  if (updatedBuy.side !== 'buy' || updatedSell.side !== 'sell') {
+    throw new Error('當沖組合必須包含一筆買進與一筆賣出');
+  }
+  if (updatedBuy.shares <= 0 || updatedBuy.shares !== updatedSell.shares) {
+    throw new Error('當沖買賣股數必須大於 0 且相同');
+  }
+
+  let nextState: StockLinkedLocalState = {
+    accounts: state.accounts,
+    transactions: state.transactions,
+    stockTrades: state.stockTrades,
+  };
+
+  nextState = updateStockTradeWithLinkedLocal(
+    nextState,
+    updatedBuy,
+    linkedAccountId,
+    newBuyLinkedTx
+  );
+  nextState = updateStockTradeWithLinkedLocal(
+    nextState,
+    updatedSell,
+    linkedAccountId,
+    newSellLinkedTx
+  );
+
+  return nextState;
+}
+
+/**
+ * Local atomic helper: deletes both legs of a day-trade pair and cascade-deletes
+ * all linked funding transactions while restoring account balances.
+ */
+export function deleteDayTradePairWithLinkedLocal(
+  state: StockLinkedLocalState,
+  pairId: string
+): StockLinkedLocalState {
+  const targetTrades = state.stockTrades.filter((t) => t.pairId === pairId);
+  if (targetTrades.length === 0) {
+    return state;
+  }
+  const targetTradeIds = new Set(targetTrades.map((t) => t.id));
+  const linkedTxs = state.transactions.filter(
+    (t) => t.stockTradeId && targetTradeIds.has(t.stockTradeId)
+  );
+  return {
+    accounts:
+      linkedTxs.length > 0
+        ? applyTransactionsBatchToAccounts(state.accounts, linkedTxs, -1)
+        : state.accounts,
+    transactions: state.transactions.filter(
+      (t) => !t.stockTradeId || !targetTradeIds.has(t.stockTradeId)
+    ),
+    stockTrades: state.stockTrades.filter((t) => t.pairId !== pairId),
+  };
+}
+
 /**
  * Calculates stock holdings using moving weighted average cost.
  * - Buy adds (shares * price + fee) to total cost.

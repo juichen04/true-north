@@ -103,6 +103,7 @@ export interface StockTrade {
   fxRate?: number;
   tradeTime?: string; // HH:MM or HH:MM:SS (optional)
   session?: StockSession;
+  pairId?: string | null; // shared UUID linking buy & sell legs of a day-trade pair
   note?: string;
   createdAt: string;
 }
