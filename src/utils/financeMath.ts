@@ -151,6 +151,8 @@ export const RESERVED_CATEGORIES = [
   STOCK_TRADE_CATEGORY,
 ] as const;
 
+export const ADD_CATEGORY_OPTION_VALUE = '__ADD_CATEGORY__';
+
 export const DEFAULT_EXPENSE_CATEGORY_NAMES = [
   '吃',
   '喝',
@@ -335,6 +337,38 @@ export function validateCategoryName(
     };
   }
   return { valid: true, name: trimmed };
+}
+
+/**
+ * Validates a candidate category name against a list of existing category names
+ * for the specified kind, reusing validateCategoryName for consistent messages.
+ */
+export function validateCategoryNameForList(
+  kind: CategoryKind,
+  rawName: string,
+  existingNames: string[]
+): { valid: boolean; name?: string; message?: string } {
+  const asCategories: FinanceCategory[] = existingNames.map((name, idx) => ({
+    id: `${kind}-${idx}`,
+    kind,
+    name,
+    sortOrder: idx,
+    createdAt: '',
+  }));
+  return validateCategoryName(kind, rawName, asCategories);
+}
+
+/**
+ * Returns dropdown category options keeping any orphaned/deleted current value visible.
+ */
+export function buildCategoryDropdownOptions(
+  baseList: string[],
+  currentValue?: string
+): string[] {
+  if (currentValue && !baseList.includes(currentValue)) {
+    return [currentValue, ...baseList];
+  }
+  return baseList;
 }
 
 export function addCategoryLocal(

@@ -23,8 +23,10 @@ import type {
   TransactionType,
 } from '../types/lifeos';
 import {
+  ADD_CATEGORY_OPTION_VALUE,
   BALANCE_ADJUSTMENT_CATEGORY,
   buildAvailableMonths,
+  buildCategoryDropdownOptions,
   clampFinanceMonth,
   computeDayTradeExclusions,
   computeExpenseBreakdown,
@@ -63,7 +65,6 @@ const ACCOUNT_TYPES: AccountType[] = [
 ];
 
 const OTHER_CURRENCY_VALUE = '__OTHER__';
-const ADD_CATEGORY_OPTION_VALUE = '__ADD_CATEGORY__';
 
 interface FinanceViewProps {
   accounts: Account[];
@@ -1996,10 +1997,10 @@ export function FinanceView({
                           txType === 'income'
                             ? incomeCategories
                             : expenseCategories;
-                        const options =
-                          txCategory && !baseList.includes(txCategory)
-                            ? [txCategory, ...baseList]
-                            : baseList;
+                        const options = buildCategoryDropdownOptions(
+                          baseList,
+                          txCategory
+                        );
                         return (
                           <>
                             {options.map((c) => (
@@ -2420,6 +2421,7 @@ export function FinanceView({
         transactions={transactions}
         expenseCategories={expenseCategories}
         incomeCategories={incomeCategories}
+        onAddCategory={onAddCategory}
         onClose={() => setImportModalOpen(false)}
         onBatchImport={handleBatchImport}
       />

@@ -12,13 +12,23 @@ import {
 import ExcelJS from 'exceljs';
 import Papa from 'papaparse';
 import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
-import type { Account, Transaction } from '../types/lifeos';
+import type {
+  Account,
+  CategoryKind,
+  FinanceCategory,
+  Transaction,
+} from '../types/lifeos';
 import {
   buildCategoryMemory,
   merchantKey,
   withTemporaryMerchantOverride,
   type TemporaryMerchantOverride,
 } from '../utils/categoryMemory';
+import {
+  ADD_CATEGORY_OPTION_VALUE,
+  buildCategoryDropdownOptions,
+  validateCategoryNameForList,
+} from '../utils/financeMath';
 import {
   applyMerchantCategoryToPreviewRows,
   buildImportPreviewRows,
@@ -49,6 +59,10 @@ interface StatementImportModalProps {
   transactions: Transaction[];
   expenseCategories: string[];
   incomeCategories: string[];
+  onAddCategory: (
+    kind: CategoryKind,
+    name: string
+  ) => Promise<FinanceCategory>;
   onClose: () => void;
   onBatchImport: (
     accountId: string,
@@ -110,6 +124,7 @@ export function StatementImportModal({
   transactions,
   expenseCategories,
   incomeCategories,
+  onAddCategory,
   onClose,
   onBatchImport,
 }: StatementImportModalProps) {
@@ -165,6 +180,10 @@ export function StatementImportModal({
     sampleNote: string;
     count: number;
   } | null>(null);
+  const [inlineAddRowId, setInlineAddRowId] = useState<string | null>(null);
+  const [inlineAddName, setInlineAddName] = useState('');
+  const [inlineAddError, setInlineAddError] = useState('');
+  const [inlineAddSaving, setInlineAddSaving] = useState(false);
 
   const effectiveAccountId =
     accounts.some((a) => a.id === targetAccountId)
@@ -320,6 +339,10 @@ export function StatementImportModal({
     setTempExpenseOverrides([]);
     setTempIncomeOverrides([]);
     setMerchantPrompt(null);
+    setInlineAddRowId(null);
+    setInlineAddName('');
+    setInlineAddError('');
+    setInlineAddSaving(false);
   };
 
   const handleClose = () => {
@@ -600,6 +623,10 @@ export function StatementImportModal({
     setReconciliation(result.summary);
     setPreviewFilter('all');
     setMerchantPrompt(null);
+    setInlineAddRowId(null);
+    setInlineAddName('');
+    setInlineAddError('');
+    setInlineAddSaving(false);
     setExpandedReasons({
       invalid_date: false,
       before_min_date: false,
@@ -659,6 +686,47 @@ export function StatementImportModal({
       }
     }
     setMerchantPrompt(null);
+  };
+
+  const handleOpenInlineAddCategory = (rowId: string) => {
+    setInlineAddRowId(rowId);
+    setInlineAddName('');
+    setInlineAddError('');
+  };
+
+  const handleCancelInlineAddCategory = () => {
+    if (inlineAddSaving) return;
+    setInlineAddRowId(null);
+    setInlineAddName('');
+    setInlineAddError('');
+  };
+
+  const handleConfirmInlineAddCategory = async (row: ParsedPreviewRow) => {
+    if (inlineAddSaving) return;
+    const baseList =
+      row.type === 'income' ? incomeCategoryOptions : allCategoryOptions;
+    const check = validateCategoryNameForList(row.type, inlineAddName, baseList);
+    if (check.valid === false) {
+      setInlineAddError(check.message ?? '分類名稱格式不正確');
+      return;
+    }
+
+    const validName = check.name ?? inlineAddName.trim();
+    setInlineAddSaving(true);
+    setInlineAddError('');
+    try {
+      const created = await onAddCategory(row.type, validName);
+      handleCategoryChange(row, created.name);
+      setInlineAddRowId(null);
+      setInlineAddName('');
+      setInlineAddError('');
+    } catch (err) {
+      setInlineAddError(
+        err instanceof Error ? err.message : '新增分類失敗'
+      );
+    } finally {
+      setInlineAddSaving(false);
+    }
   };
 
   const handleApplyMerchantPrompt = () => {
@@ -1559,10 +1627,11 @@ export function StatementImportModal({
                             row.type === 'income'
                               ? incomeCategoryOptions
                               : allCategoryOptions;
-                          const catList =
-                            row.category && !baseCatList.includes(row.category)
-                              ? [row.category, ...baseCatList]
-                              : baseCatList;
+                          const catList = buildCategoryDropdownOptions(
+                            baseCatList,
+                            row.category
+                          );
+                          const isInlineAddOpen = inlineAddRowId === row.rowId;
                           const badge = getCategoryBadge(row);
                           return (
                             <tr
@@ -1602,14 +1671,26 @@ export function StatementImportModal({
                                   {row.type === 'income' ? '收入/退款' : '支出'}
                                 </span>
                               </td>
-                              <td className="px-3 py-2 whitespace-nowrap">
+                              <td className="px-3 py-2 whitespace-nowrap align-top">
                                 <div className="flex items-center gap-1.5 whitespace-nowrap">
                                   <select
                                     aria-label={`調整 ${row.note} 分類`}
                                     value={row.category}
-                                    onChange={(e) =>
-                                      handleCategoryChange(row, e.target.value)
-                                    }
+                                    onChange={(e) => {
+                                      if (
+                                        e.target.value ===
+                                        ADD_CATEGORY_OPTION_VALUE
+                                      ) {
+                                        handleOpenInlineAddCategory(row.rowId);
+                                        return;
+                                      }
+                                      if (inlineAddRowId === row.rowId) {
+                                        setInlineAddRowId(null);
+                                        setInlineAddName('');
+                                        setInlineAddError('');
+                                      }
+                                      handleCategoryChange(row, e.target.value);
+                                    }}
                                     className="min-w-[140px] w-auto shrink-0 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
                                   >
                                     {catList.map((cat) => (
@@ -1617,6 +1698,9 @@ export function StatementImportModal({
                                         {cat}
                                       </option>
                                     ))}
+                                    <option value={ADD_CATEGORY_OPTION_VALUE}>
+                                      ＋ 新增分類…
+                                    </option>
                                   </select>
                                   <span
                                     title={badge.title}
@@ -1625,6 +1709,63 @@ export function StatementImportModal({
                                     {badge.label}
                                   </span>
                                 </div>
+
+                                {isInlineAddOpen && (
+                                  <div className="mt-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2 space-y-1.5">
+                                    <div className="flex items-center gap-1.5">
+                                      <input
+                                        type="text"
+                                        aria-label="輸入新分類名稱"
+                                        value={inlineAddName}
+                                        onChange={(e) => {
+                                          setInlineAddName(e.target.value);
+                                          if (inlineAddError) setInlineAddError('');
+                                        }}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            void handleConfirmInlineAddCategory(row);
+                                          } else if (e.key === 'Escape') {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            handleCancelInlineAddCategory();
+                                          }
+                                        }}
+                                        placeholder="輸入新分類名稱"
+                                        disabled={inlineAddSaving}
+                                        autoFocus
+                                        className="w-36 min-w-0 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={inlineAddSaving}
+                                        onClick={() =>
+                                          void handleConfirmInlineAddCategory(row)
+                                        }
+                                        className="rounded bg-btn px-2 py-1 text-xs font-medium text-white hover:bg-btn-hover disabled:opacity-50 whitespace-nowrap"
+                                      >
+                                        {inlineAddSaving ? '新增中' : '新增'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={inlineAddSaving}
+                                        onClick={handleCancelInlineAddCategory}
+                                        className="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
+                                      >
+                                        取消
+                                      </button>
+                                    </div>
+                                    {inlineAddError && (
+                                      <p
+                                        role="alert"
+                                        className="text-[11px] font-medium text-rose-600 whitespace-normal"
+                                      >
+                                        {inlineAddError}
+                                      </p>
+                                    )}
+                                  </div>
+                                )}
                               </td>
                               <td className="px-3 py-2">
                                 <input

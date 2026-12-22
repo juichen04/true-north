@@ -24,11 +24,13 @@ import {
   formatDayTradeIntCurrency,
 } from './dayTradeMath';
 import {
+  ADD_CATEGORY_OPTION_VALUE,
   addCategoryLocal,
   addStockTradeWithLinkedLocal,
   applyTransactionsBatchToAccounts,
   applyTransactionToAccounts,
   BALANCE_ADJUSTMENT_CATEGORY,
+  buildCategoryDropdownOptions,
   buildStockPriceKey,
   compareStockTradesChronologically,
   computeDayTradeExclusions,
@@ -69,6 +71,7 @@ import {
   STOCK_TRADE_CATEGORY,
   updateStockTradeWithLinkedLocal,
   validateCategoryName,
+  validateCategoryNameForList,
   validateStockShares,
   validateStockTradesChronology,
   validateStockUnitPrice,
@@ -722,6 +725,7 @@ import {
   buildImportPreviewRows,
   canMergeStatementTables,
   detectHeaderRowIndex,
+  findSameMerchantUneditedRowIds,
   formatDecimalCurrency,
   guessColumnMapping,
   guessExpenseCategory,
@@ -4356,4 +4360,120 @@ test('computeDayTradeExclusions and finance statistics exclude day-trade portion
     expectedRawBalance + 10000
   );
 });
+
+test('StatementImport inline category helpers validate names, keep orphaned categories, isolate expense vs income lists, and preserve manual edit with merchant prompt', () => {
+  assert.equal(ADD_CATEGORY_OPTION_VALUE, '__ADD_CATEGORY__');
+
+  const initialCats = createDefaultCategories();
+  const expenseNames = getSortedCategoriesByKind(initialCats, 'expense').map((c) => c.name);
+  const incomeNames = getSortedCategoriesByKind(initialCats, 'income').map((c) => c.name);
+
+  // Validation errors match validateCategoryName messages exactly
+  assert.deepEqual(validateCategoryNameForList('expense', '   ', expenseNames), {
+    valid: false,
+    message: '分類名稱不可為空白',
+  });
+  assert.deepEqual(
+    validateCategoryNameForList('expense', '一二三四五六七八九十甲乙丙', expenseNames),
+    {
+      valid: false,
+      message: '分類名稱不可超過 12 個字元',
+    }
+  );
+  assert.deepEqual(validateCategoryNameForList('expense', INITIAL_BALANCE_CATEGORY, expenseNames), {
+    valid: false,
+    message: `「${INITIAL_BALANCE_CATEGORY}」為系統保留分類，不可新增或使用`,
+  });
+  assert.deepEqual(validateCategoryNameForList('income', BALANCE_ADJUSTMENT_CATEGORY, incomeNames), {
+    valid: false,
+    message: `「${BALANCE_ADJUSTMENT_CATEGORY}」為系統保留分類，不可新增或使用`,
+  });
+  assert.deepEqual(validateCategoryNameForList('expense', STOCK_TRADE_CATEGORY, expenseNames), {
+    valid: false,
+    message: `「${STOCK_TRADE_CATEGORY}」為系統保留分類，不可新增或使用`,
+  });
+  assert.deepEqual(validateCategoryNameForList('expense', '吃', expenseNames), {
+    valid: false,
+    message: '支出分類中已存在「吃」',
+  });
+  assert.deepEqual(validateCategoryNameForList('income', '薪資收入', incomeNames), {
+    valid: false,
+    message: '收入分類中已存在「薪資收入」',
+  });
+
+  // Same name in the opposite kind is allowed (expense vs income do not mix)
+  assert.deepEqual(validateCategoryNameForList('income', '吃', incomeNames), {
+    valid: true,
+    name: '吃',
+  });
+
+  // Adding a new expense category only updates expense list and not income list
+  const addedExp = addCategoryLocal(initialCats, 'expense', '寵物用品', 'cat-exp-new');
+  const nextExpenseNames = getSortedCategoriesByKind(addedExp.categories, 'expense').map((c) => c.name);
+  const nextIncomeNames = getSortedCategoriesByKind(addedExp.categories, 'income').map((c) => c.name);
+  assert.ok(nextExpenseNames.includes('寵物用品'));
+  assert.ok(!nextIncomeNames.includes('寵物用品'));
+
+  // Adding a new income category only updates income list and not expense list
+  const addedBoth = addCategoryLocal(addedExp.categories, 'income', '租金收入', 'cat-inc-new');
+  const finalExpenseNames = getSortedCategoriesByKind(addedBoth.categories, 'expense').map((c) => c.name);
+  const finalIncomeNames = getSortedCategoriesByKind(addedBoth.categories, 'income').map((c) => c.name);
+  assert.ok(finalIncomeNames.includes('租金收入'));
+  assert.ok(!finalExpenseNames.includes('租金收入'));
+
+  // Orphaned / deleted category stays visible in dropdown without duplication
+  assert.deepEqual(
+    buildCategoryDropdownOptions(['吃', '喝'], '舊分類'),
+    ['舊分類', '吃', '喝']
+  );
+  assert.deepEqual(
+    buildCategoryDropdownOptions(['吃', '喝'], '吃'),
+    ['吃', '喝']
+  );
+
+  // Preview row assigned a newly added category is marked manual, survives recalculation,
+  // and detects same-merchant unedited sibling rows for the existing batch prompt
+  const preview = buildImportPreviewRows(
+    [
+      { 日期: '2026-12-01', 摘要: '樂購蝦皮－lech 01/03', 支出: '1200' },
+      { 日期: '2026-12-02', 摘要: '樂購蝦皮－sunn 02/03', 支出: '800' },
+      { 日期: '2026-12-03', 摘要: '租金入帳', 收入: '15000' },
+    ],
+    { dateCol: '日期', noteCol: '摘要', expenseCol: '支出', incomeCol: '收入' },
+    '',
+    { expenseCategories: expenseNames, incomeCategories: incomeNames }
+  );
+  assert.equal(preview.rows.length, 3);
+
+  const editedRowId = preview.rows[0].rowId;
+  const mKey = preview.rows[0].merchantKey ?? merchantKey(preview.rows[0].note);
+  const afterManualAdd = preview.rows.map((item) =>
+    item.rowId === editedRowId
+      ? {
+          ...item,
+          category: addedExp.created.name,
+          manuallyEditedCategory: true,
+          categorySource: 'history-merchant' as const,
+          categoryConfidence: 'high' as const,
+        }
+      : item
+  );
+
+  const recalculated = recalculatePreviewRowsCategories(afterManualAdd, {
+    expenseCategories: finalExpenseNames,
+    incomeCategories: finalIncomeNames,
+  });
+  assert.equal(recalculated[0].category, '寵物用品');
+  assert.equal(recalculated[0].manuallyEditedCategory, true);
+
+  const sameIds = findSameMerchantUneditedRowIds(
+    recalculated,
+    editedRowId,
+    'expense',
+    mKey,
+    '寵物用品'
+  );
+  assert.deepEqual(sameIds, [preview.rows[1].rowId]);
+});
+
 
