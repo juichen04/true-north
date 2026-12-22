@@ -145,12 +145,16 @@ export const BALANCE_ADJUSTMENT_CATEGORY = '餘額校正';
 export const INITIAL_BALANCE_CATEGORY = '初始餘額';
 export const STOCK_TRADE_CATEGORY = '投資交易';
 export const DAY_TRADE_PNL_CATEGORY = '當沖損益';
+export const TRANSFER_OUT_CATEGORY = '帳戶互轉(轉出)';
+export const TRANSFER_IN_CATEGORY = '帳戶互轉(轉入)';
 
 export const RESERVED_CATEGORIES = [
   INITIAL_BALANCE_CATEGORY,
   BALANCE_ADJUSTMENT_CATEGORY,
   STOCK_TRADE_CATEGORY,
   DAY_TRADE_PNL_CATEGORY,
+  TRANSFER_OUT_CATEGORY,
+  TRANSFER_IN_CATEGORY,
 ] as const;
 
 export const ADD_CATEGORY_OPTION_VALUE = '__ADD_CATEGORY__';
@@ -228,6 +232,9 @@ const DEFAULT_CATEGORY_COLOR_MAP: Record<string, string> = {
   其他收入: EXPENSE_CHART_COLORS[5],
   // Investment transaction category
   投資交易: EXPENSE_CHART_COLORS[8],
+  // Transfer cashflow categories (fixed distinct colors)
+  '帳戶互轉(轉出)': EXPENSE_CHART_COLORS[13],
+  '帳戶互轉(轉入)': EXPENSE_CHART_COLORS[9],
   // Default timeblock categories (distinct hues)
   深度工作: EXPENSE_CHART_COLORS[0],
   會議溝通: EXPENSE_CHART_COLORS[6],
@@ -880,6 +887,44 @@ export function isBalanceSystemCategory(category?: string | null): boolean {
   );
 }
 
+export function isCreditCardRepayment(
+  tx: Pick<Transaction, 'type' | 'toAccountId'>,
+  accountTypeMap?: ReadonlyMap<string, AccountType>
+): boolean {
+  if (tx.type !== 'transfer' || !tx.toAccountId || !accountTypeMap) return false;
+  return accountTypeMap.get(tx.toAccountId) === '信用卡';
+}
+
+export function resolveTransferCountsAsCashflow(
+  tx: Pick<Transaction, 'type' | 'toAccountId' | 'countsAsCashflow'>,
+  accountTypeMap?: ReadonlyMap<string, AccountType>
+): boolean {
+  if (tx.type !== 'transfer') return true;
+  if (typeof tx.countsAsCashflow === 'boolean') {
+    return tx.countsAsCashflow;
+  }
+  return !isCreditCardRepayment(tx, accountTypeMap);
+}
+
+export function getTransferDestinationAmount(
+  tx: Pick<Transaction, 'amount' | 'toAmount'>
+): number {
+  return tx.toAmount != null && Number.isFinite(tx.toAmount)
+    ? tx.toAmount
+    : tx.amount;
+}
+
+export function getTransferCashflowStatusLabel(
+  tx: Pick<Transaction, 'type' | 'toAccountId' | 'countsAsCashflow'>,
+  accountTypeMap?: ReadonlyMap<string, AccountType>
+): '計入收支' | '還款不計入' | '未計入' | null {
+  if (tx.type !== 'transfer') return null;
+  if (resolveTransferCountsAsCashflow(tx, accountTypeMap)) {
+    return '計入收支';
+  }
+  return isCreditCardRepayment(tx, accountTypeMap) ? '還款不計入' : '未計入';
+}
+
 /**
  * Computes per-stock-trade day-trade exclusion ratios using the exact same
  * grouping and matching rules as dayTradeMath.ts computeDayTradePnL:
@@ -1060,16 +1105,20 @@ export function getDayTradeExcludedAmount(
 
 /**
  * Computes total net worth (sum of account balances, never credit limits) and monthly cashflow totals
- * (including transfer fees, excluding opening balance, balance adjustment, day-trade PnL, and day-trade portions).
+ * (including transfers marked countsAsCashflow=true and their fees, excluding credit card repayments by default,
+ * opening balance, balance adjustment, day-trade PnL, and day-trade portions).
  */
 export function computeFinanceSummary(
   accounts: Account[],
   transactions: Transaction[],
   monthPrefix: string, // e.g. '2026-11'
   dayTradeExclusions?: ReadonlyMap<string, number>,
-  remainderTxIds?: ReadonlySet<string>
+  remainderTxIds?: ReadonlySet<string>,
+  accountTypeMap?: ReadonlyMap<string, AccountType>
 ) {
   const netWorth = accounts.reduce((sum, acc) => sum + acc.balance, 0);
+  const resolvedAccountTypeMap =
+    accountTypeMap ?? new Map<string, AccountType>(accounts.map((a) => [a.id, a.type]));
 
   let monthlyIncome = 0;
   let monthlyExpense = 0;
@@ -1083,16 +1132,20 @@ export function computeFinanceSummary(
     } else if (tx.type === 'expense') {
       const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions, remainderTxIds);
       if (effectiveAmount > 0) monthlyExpense += effectiveAmount;
-    } else if (tx.type === 'transfer' && tx.fee && tx.fee > 0) {
-      monthlyExpense += tx.fee;
+    } else if (tx.type === 'transfer') {
+      if (!resolveTransferCountsAsCashflow(tx, resolvedAccountTypeMap)) continue;
+      if (tx.amount > 0) monthlyExpense += tx.amount;
+      const destAmount = getTransferDestinationAmount(tx);
+      if (destAmount > 0) monthlyIncome += destAmount;
+      if (tx.fee && tx.fee > 0) monthlyExpense += tx.fee;
     }
   }
 
   return {
     netWorth,
-    monthlyIncome,
-    monthlyExpense,
-    monthlyNet: monthlyIncome - monthlyExpense,
+    monthlyIncome: roundMoney2(monthlyIncome),
+    monthlyExpense: roundMoney2(monthlyExpense),
+    monthlyNet: roundMoney2(monthlyIncome - monthlyExpense),
   };
 }
 
@@ -1114,16 +1167,20 @@ export function resolveTransactionCurrency(
 
 /**
  * Computes net worth and monthly cashflow totals grouped strictly by account currency
- * without cross-currency summing (excluding opening balance, balance adjustment, day-trade PnL, and day-trade portions).
+ * without cross-currency summing (including transfers marked countsAsCashflow=true in each account's own currency,
+ * excluding credit card repayments by default, opening balance, balance adjustment, day-trade PnL, and day-trade portions).
  */
 export function computeFinanceSummaryByCurrency(
   accounts: Account[],
   transactions: Transaction[],
   monthPrefix: string,
   dayTradeExclusions?: ReadonlyMap<string, number>,
-  remainderTxIds?: ReadonlySet<string>
+  remainderTxIds?: ReadonlySet<string>,
+  accountTypeMap?: ReadonlyMap<string, AccountType>
 ): CurrencyFinanceSummary[] {
   const accountCurrencyMap = new Map<string, string>();
+  const resolvedAccountTypeMap =
+    accountTypeMap ?? new Map<string, AccountType>(accounts.map((a) => [a.id, a.type]));
   const buckets = new Map<string, CurrencyFinanceSummary>();
 
   const ensureBucket = (cur: string): CurrencyFinanceSummary => {
@@ -1152,6 +1209,22 @@ export function computeFinanceSummaryByCurrency(
   for (const tx of transactions) {
     if (!tx.date.startsWith(monthPrefix)) continue;
     if (isBalanceSystemCategory(tx.category)) continue;
+    if (tx.type === 'transfer') {
+      if (!resolveTransferCountsAsCashflow(tx, resolvedAccountTypeMap)) continue;
+      const fromCode = resolveTransactionCurrency(tx, accountCurrencyMap);
+      const fromBucket = ensureBucket(fromCode);
+      if (tx.amount > 0) fromBucket.monthlyExpense += tx.amount;
+      if (tx.fee && tx.fee > 0) fromBucket.monthlyExpense += tx.fee;
+
+      const toCode = tx.toAccountId
+        ? normalizeCurrencyCode(accountCurrencyMap.get(tx.toAccountId))
+        : fromCode;
+      const toBucket = ensureBucket(toCode);
+      const destAmount = getTransferDestinationAmount(tx);
+      if (destAmount > 0) toBucket.monthlyIncome += destAmount;
+      continue;
+    }
+
     const code = resolveTransactionCurrency(tx, accountCurrencyMap);
     const bucket = ensureBucket(code);
     if (tx.type === 'income') {
@@ -1160,8 +1233,6 @@ export function computeFinanceSummaryByCurrency(
     } else if (tx.type === 'expense') {
       const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions, remainderTxIds);
       if (effectiveAmount > 0) bucket.monthlyExpense += effectiveAmount;
-    } else if (tx.type === 'transfer' && tx.fee && tx.fee > 0) {
-      bucket.monthlyExpense += tx.fee;
     }
   }
 
@@ -1191,15 +1262,16 @@ export interface AccountMonthlyStats {
 }
 
 /**
- * Computes monthly income, expense (incl. outgoing transfer fees), net cashflow, and
- * separate transfer-in / transfer-out totals for a single account.
+ * Computes monthly income, expense (incl. outgoing transfer amounts/fees when countsAsCashflow=true),
+ * net cashflow, and separate transfer-in / transfer-out totals for a single account.
  */
 export function computeAccountMonthlyStats(
   accountId: string,
   transactions: Transaction[],
   monthPrefix: string,
   dayTradeExclusions?: ReadonlyMap<string, number>,
-  remainderTxIds?: ReadonlySet<string>
+  remainderTxIds?: ReadonlySet<string>,
+  accountTypeMap?: ReadonlyMap<string, AccountType>
 ): AccountMonthlyStats {
   let monthlyIncome = 0;
   let monthlyExpense = 0;
@@ -1210,18 +1282,22 @@ export function computeAccountMonthlyStats(
     if (!tx.date.startsWith(monthPrefix)) continue;
 
     if (tx.type === 'transfer') {
+      const counts = resolveTransferCountsAsCashflow(tx, accountTypeMap);
       if (tx.accountId === accountId) {
         monthlyTransferOut += tx.amount;
-        if (tx.fee && tx.fee > 0) {
-          monthlyExpense += tx.fee;
+        if (counts) {
+          if (tx.amount > 0) monthlyExpense += tx.amount;
+          if (tx.fee && tx.fee > 0) {
+            monthlyExpense += tx.fee;
+          }
         }
       }
       if (tx.toAccountId === accountId) {
-        const credited =
-          tx.toAmount != null && Number.isFinite(tx.toAmount)
-            ? tx.toAmount
-            : tx.amount;
+        const credited = getTransferDestinationAmount(tx);
         monthlyTransferIn += credited;
+        if (counts && credited > 0) {
+          monthlyIncome += credited;
+        }
       }
       continue;
     }
@@ -1254,13 +1330,23 @@ export function computeAccountMonthlyStats(
 
 /**
  * Assigns distinct colors to a list of category names deterministically (independent of amounts/ranking).
+ * Fixed reserved transfer categories always claim their preset colors first.
  */
 function buildDistinctCategoryColorMap(categories: string[]): Map<string, string> {
   const map = new Map<string, string>();
   const usedColors = new Set<string>();
   const sortedNames = categories.slice().sort((a, b) => a.localeCompare(b, 'zh-Hant'));
 
+  for (const fixedName of [TRANSFER_OUT_CATEGORY, TRANSFER_IN_CATEGORY]) {
+    if (sortedNames.includes(fixedName)) {
+      const fixedColor = DEFAULT_CATEGORY_COLOR_MAP[fixedName] ?? getCategoryChartColor(fixedName);
+      map.set(fixedName, fixedColor);
+      usedColors.add(fixedColor);
+    }
+  }
+
   for (const name of sortedNames) {
+    if (map.has(name)) continue;
     const preferred = getCategoryChartColor(name);
     if (!usedColors.has(preferred)) {
       map.set(name, preferred);
@@ -1287,7 +1373,8 @@ function buildDistinctCategoryColorMap(categories: string[]): Map<string, string
 
 /**
  * Aggregates expense-only or income-only transactions for the selected YYYY-MM month by category.
- * Automatically excludes 'transfer', '初始餘額', '餘額校正', '當沖損益', and day-trade portions.
+ * Includes transfers with countsAsCashflow=true as '帳戶互轉(轉出)' (expense) / '帳戶互轉(轉入)' (income).
+ * Automatically excludes '初始餘額', '餘額校正', '當沖損益', credit card repayments (default), and day-trade portions.
  */
 export function computeCategoryBreakdown(
   transactions: Transaction[],
@@ -1296,7 +1383,9 @@ export function computeCategoryBreakdown(
   currencyFilter?: string,
   accountCurrencyMap?: Map<string, string>,
   dayTradeExclusions?: ReadonlyMap<string, number>,
-  remainderTxIds?: ReadonlySet<string>
+  remainderTxIds?: ReadonlySet<string>,
+  accountTypeMap?: ReadonlyMap<string, AccountType>,
+  scopedAccountId?: string
 ): {
   slices: CategoryChartSlice[];
   totalAmount: number;
@@ -1309,8 +1398,46 @@ export function computeCategoryBreakdown(
     : undefined;
 
   for (const tx of transactions) {
-    if (tx.type !== kind) continue;
     if (!tx.date.startsWith(monthPrefix)) continue;
+
+    if (tx.type === 'transfer' && (kind === 'expense' || kind === 'income')) {
+      if (!resolveTransferCountsAsCashflow(tx, accountTypeMap)) continue;
+      if (kind === 'expense') {
+        if (scopedAccountId && tx.accountId !== scopedAccountId) continue;
+        if (!Number.isFinite(tx.amount) || tx.amount <= 0) continue;
+        if (targetCurrency && accountCurrencyMap) {
+          if (resolveTransactionCurrency(tx, accountCurrencyMap) !== targetCurrency) {
+            continue;
+          }
+        }
+        const existing = categoryTotals.get(TRANSFER_OUT_CATEGORY) ?? { amount: 0, count: 0 };
+        existing.amount += tx.amount;
+        existing.count += 1;
+        categoryTotals.set(TRANSFER_OUT_CATEGORY, existing);
+        totalAmount += tx.amount;
+      } else {
+        if (scopedAccountId && tx.toAccountId !== scopedAccountId) continue;
+        const destAmount = getTransferDestinationAmount(tx);
+        if (!Number.isFinite(destAmount) || destAmount <= 0) continue;
+        if (targetCurrency && accountCurrencyMap) {
+          const toCode = tx.toAccountId
+            ? normalizeCurrencyCode(accountCurrencyMap.get(tx.toAccountId))
+            : resolveTransactionCurrency(tx, accountCurrencyMap);
+          if (toCode !== targetCurrency) {
+            continue;
+          }
+        }
+        const existing = categoryTotals.get(TRANSFER_IN_CATEGORY) ?? { amount: 0, count: 0 };
+        existing.amount += destAmount;
+        existing.count += 1;
+        categoryTotals.set(TRANSFER_IN_CATEGORY, existing);
+        totalAmount += destAmount;
+      }
+      continue;
+    }
+
+    if (tx.type !== kind) continue;
+    if (scopedAccountId && tx.accountId !== scopedAccountId) continue;
     if (isBalanceSystemCategory(tx.category)) continue;
     if (!Number.isFinite(tx.amount) || tx.amount <= 0) continue;
     if (targetCurrency && accountCurrencyMap) {
@@ -1341,18 +1468,19 @@ export function computeCategoryBreakdown(
 
   const slices: CategoryChartSlice[] = sorted.map(([category, info]) => ({
     category,
-    amount: info.amount,
+    amount: roundMoney2(info.amount),
     count: info.count,
     percentage: totalAmount > 0 ? (info.amount / totalAmount) * 100 : 0,
     color: colorMap.get(category) ?? getCategoryChartColor(category),
   }));
 
-  return { slices, totalAmount };
+  return { slices, totalAmount: roundMoney2(totalAmount) };
 }
 
 /**
- * Aggregates expense-only transactions for the selected YYYY-MM month by category.
- * Automatically excludes 'income', 'transfer', '初始餘額', '餘額校正', '當沖損益', and day-trade portions.
+ * Aggregates expense transactions for the selected YYYY-MM month by category.
+ * Includes outgoing transfers with countsAsCashflow=true as '帳戶互轉(轉出)'.
+ * Automatically excludes 'income', '初始餘額', '餘額校正', '當沖損益', and day-trade portions.
  */
 export function computeExpenseBreakdown(
   transactions: Transaction[],
@@ -1360,7 +1488,9 @@ export function computeExpenseBreakdown(
   currencyFilter?: string,
   accountCurrencyMap?: Map<string, string>,
   dayTradeExclusions?: ReadonlyMap<string, number>,
-  remainderTxIds?: ReadonlySet<string>
+  remainderTxIds?: ReadonlySet<string>,
+  accountTypeMap?: ReadonlyMap<string, AccountType>,
+  scopedAccountId?: string
 ): {
   slices: ExpenseCategorySlice[];
   totalExpense: number;
@@ -1372,14 +1502,17 @@ export function computeExpenseBreakdown(
     currencyFilter,
     accountCurrencyMap,
     dayTradeExclusions,
-    remainderTxIds
+    remainderTxIds,
+    accountTypeMap,
+    scopedAccountId
   );
   return { slices, totalExpense: totalAmount };
 }
 
 /**
- * Aggregates income-only transactions for the selected YYYY-MM month by category.
- * Automatically excludes 'expense', 'transfer', '初始餘額', '餘額校正', '當沖損益', and day-trade portions.
+ * Aggregates income transactions for the selected YYYY-MM month by category.
+ * Includes incoming transfers with countsAsCashflow=true as '帳戶互轉(轉入)'.
+ * Automatically excludes 'expense', '初始餘額', '餘額校正', '當沖損益', and day-trade portions.
  */
 export function computeIncomeBreakdown(
   transactions: Transaction[],
@@ -1387,7 +1520,9 @@ export function computeIncomeBreakdown(
   currencyFilter?: string,
   accountCurrencyMap?: Map<string, string>,
   dayTradeExclusions?: ReadonlyMap<string, number>,
-  remainderTxIds?: ReadonlySet<string>
+  remainderTxIds?: ReadonlySet<string>,
+  accountTypeMap?: ReadonlyMap<string, AccountType>,
+  scopedAccountId?: string
 ): {
   slices: CategoryChartSlice[];
   totalIncome: number;
@@ -1399,7 +1534,9 @@ export function computeIncomeBreakdown(
     currencyFilter,
     accountCurrencyMap,
     dayTradeExclusions,
-    remainderTxIds
+    remainderTxIds,
+    accountTypeMap,
+    scopedAccountId
   );
   return { slices, totalIncome: totalAmount };
 }

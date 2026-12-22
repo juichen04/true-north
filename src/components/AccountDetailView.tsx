@@ -6,7 +6,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useMemo } from 'react';
-import type { Account, Transaction } from '../types/lifeos';
+import type { Account, AccountType, Transaction } from '../types/lifeos';
 import {
   BALANCE_ADJUSTMENT_CATEGORY,
   computeAccountMonthlyStats,
@@ -16,6 +16,7 @@ import {
   formatMoney,
   formatMonthLabel,
   getDayTradeExcludedAmount,
+  getTransferCashflowStatusLabel,
   MIN_FINANCE_MONTH,
   normalizeCurrencyCode,
   resolveTransactionCurrency,
@@ -79,6 +80,14 @@ export function AccountDetailView({
     return map;
   }, [allAccounts]);
 
+  const accountTypeMap = useMemo(() => {
+    const map = new Map<string, AccountType>();
+    for (const acc of allAccounts) {
+      map.set(acc.id, acc.type);
+    }
+    return map;
+  }, [allAccounts]);
+
   const stats = useMemo(
     () =>
       computeAccountMonthlyStats(
@@ -86,7 +95,8 @@ export function AccountDetailView({
         transactions,
         monthFilter,
         dayTradeExclusions,
-        dayTradeRemainderTxIds
+        dayTradeRemainderTxIds,
+        accountTypeMap
       ),
     [
       account.id,
@@ -94,52 +104,64 @@ export function AccountDetailView({
       monthFilter,
       dayTradeExclusions,
       dayTradeRemainderTxIds,
+      accountTypeMap,
     ]
   );
 
-  // Scoped strictly to this account for the donut charts (transfers & system categories are excluded inside breakdown functions)
-  const accountOnlyTransactions = useMemo(
-    () => transactions.filter((tx) => tx.accountId === account.id),
+  // Scoped to transactions related to this account (including incoming transfers for income donut)
+  const accountRelatedTransactions = useMemo(
+    () =>
+      transactions.filter(
+        (tx) => tx.accountId === account.id || tx.toAccountId === account.id
+      ),
     [transactions, account.id]
   );
 
   const expenseBreakdown = useMemo(
     () =>
       computeExpenseBreakdown(
-        accountOnlyTransactions,
+        accountRelatedTransactions,
         monthFilter,
         accountCurrency,
         accountCurrencyMap,
         dayTradeExclusions,
-        dayTradeRemainderTxIds
+        dayTradeRemainderTxIds,
+        accountTypeMap,
+        account.id
       ),
     [
-      accountOnlyTransactions,
+      accountRelatedTransactions,
       monthFilter,
       accountCurrency,
       accountCurrencyMap,
       dayTradeExclusions,
       dayTradeRemainderTxIds,
+      accountTypeMap,
+      account.id,
     ]
   );
 
   const incomeBreakdown = useMemo(
     () =>
       computeIncomeBreakdown(
-        accountOnlyTransactions,
+        accountRelatedTransactions,
         monthFilter,
         accountCurrency,
         accountCurrencyMap,
         dayTradeExclusions,
-        dayTradeRemainderTxIds
+        dayTradeRemainderTxIds,
+        accountTypeMap,
+        account.id
       ),
     [
-      accountOnlyTransactions,
+      accountRelatedTransactions,
       monthFilter,
       accountCurrency,
       accountCurrencyMap,
       dayTradeExclusions,
       dayTradeRemainderTxIds,
+      accountTypeMap,
+      account.id,
     ]
   );
 
@@ -297,7 +319,9 @@ export function AccountDetailView({
           className="grid grid-cols-2 lg:grid-cols-4 gap-3"
         >
           <div className="rounded-xl border border-slate-200 bg-white px-4 py-3.5">
-            <div className="text-xs text-slate-500">本月收入（不含當沖）</div>
+            <div className="text-xs text-slate-500">
+              本月收入（含帳戶互轉，不含信用卡還款與當沖）
+            </div>
             <div className="mt-1 text-xl font-semibold font-mono tabular-nums text-emerald-600">
               {formatMoney(stats.monthlyIncome, accountCurrency, true)}
             </div>
@@ -305,7 +329,7 @@ export function AccountDetailView({
 
           <div className="rounded-xl border border-slate-200 bg-white px-4 py-3.5">
             <div className="text-xs text-slate-500">
-              本月支出（含手續費，不含當沖）
+              本月支出（含帳戶互轉與手續費，不含信用卡還款與當沖）
             </div>
             <div className="mt-1 text-xl font-semibold font-mono tabular-nums text-rose-600">
               -{formatMoney(stats.monthlyExpense, accountCurrency)}
@@ -325,7 +349,7 @@ export function AccountDetailView({
 
           <div className="rounded-xl border border-slate-200 bg-white px-4 py-3.5">
             <div className="text-xs text-slate-500">
-              本月轉入與轉出（不計入收支）
+              本月轉入與轉出（信用卡還款預設不計入收支）
             </div>
             <div className="mt-1 space-y-0.5 text-sm font-semibold font-mono tabular-nums">
               <div className="text-emerald-600">
@@ -345,9 +369,11 @@ export function AccountDetailView({
           monthFilter={monthFilter}
           slices={expenseBreakdown.slices}
           totalAmount={expenseBreakdown.totalExpense}
-          transactions={accountOnlyTransactions}
+          transactions={accountRelatedTransactions}
           accountNameMap={accountNameMap}
           accountCurrencyMap={accountCurrencyMap}
+          accountTypeMap={accountTypeMap}
+          scopedAccountId={account.id}
           dayTradeExclusions={dayTradeExclusions}
           dayTradeRemainderTxIds={dayTradeRemainderTxIds}
           categories={expenseCategories}
@@ -363,9 +389,11 @@ export function AccountDetailView({
           monthFilter={monthFilter}
           slices={incomeBreakdown.slices}
           totalAmount={incomeBreakdown.totalIncome}
-          transactions={accountOnlyTransactions}
+          transactions={accountRelatedTransactions}
           accountNameMap={accountNameMap}
           accountCurrencyMap={accountCurrencyMap}
+          accountTypeMap={accountTypeMap}
+          scopedAccountId={account.id}
           dayTradeExclusions={dayTradeExclusions}
           dayTradeRemainderTxIds={dayTradeRemainderTxIds}
           categories={incomeCategories}
@@ -447,6 +475,10 @@ export function AccountDetailView({
                       dayTradeExclusions,
                       dayTradeRemainderTxIds
                     );
+                    const transferStatusLabel = getTransferCashflowStatusLabel(
+                      tx,
+                      accountTypeMap
+                    );
 
                     return (
                       <tr key={tx.id} className="hover:bg-slate-50/70">
@@ -524,7 +556,14 @@ export function AccountDetailView({
                         >
                           {isOutgoingTransfer ? (
                             <div className="space-y-0.5">
-                              <div>-{formatMoney(tx.amount, fromCurrency)}</div>
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                {transferStatusLabel && (
+                                  <span className="text-[11px] font-normal font-sans text-slate-500">
+                                    {transferStatusLabel}
+                                  </span>
+                                )}
+                                <span>-{formatMoney(tx.amount, fromCurrency)}</span>
+                              </div>
                               {tx.toAmount != null &&
                                 Number.isFinite(tx.toAmount) &&
                                 (fromCurrency !== toCurrency ||
@@ -535,7 +574,14 @@ export function AccountDetailView({
                                 )}
                             </div>
                           ) : isIncomingTransfer ? (
-                            formatMoney(incomingAmount, toCurrency, true)
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              {transferStatusLabel && (
+                                <span className="text-[11px] font-normal font-sans text-slate-500">
+                                  {transferStatusLabel}
+                                </span>
+                              )}
+                              <span>{formatMoney(incomingAmount, toCurrency, true)}</span>
+                            </div>
                           ) : tx.type === 'income' ? (
                             formatMoney(tx.amount, fromCurrency, true)
                           ) : (

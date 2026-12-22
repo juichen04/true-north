@@ -164,6 +164,10 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
       };
     });
 
+  const accountTypeMap = new Map<string, AccountType>(
+    accounts.map((acc) => [acc.id, acc.type])
+  );
+
   const rawTransactions = Array.isArray(payload.transactions) ? payload.transactions : [];
   const transactions: Transaction[] = rawTransactions
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
@@ -195,6 +199,18 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
         item.fxRate != null && item.fxRate !== ''
           ? Number(item.fxRate)
           : undefined;
+      const rawCountsAsCashflow =
+        typeof item.countsAsCashflow === 'boolean'
+          ? item.countsAsCashflow
+          : typeof item.counts_as_cashflow === 'boolean'
+            ? item.counts_as_cashflow
+            : undefined;
+      const countsAsCashflow =
+        type === 'transfer'
+          ? rawCountsAsCashflow !== undefined
+            ? rawCountsAsCashflow
+            : !(toAccountId && accountTypeMap.get(toAccountId) === '信用卡')
+          : true;
 
       return {
         id: String(item.id || `imp-tx-${idx}`),
@@ -215,6 +231,9 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
         ...(item.stockTradeId ? { stockTradeId: String(item.stockTradeId) } : {}),
         category: String(item.category ?? '').trim() || '其他',
         note: String(item.note ?? ''),
+        ...(type === 'transfer' || rawCountsAsCashflow !== undefined
+          ? { countsAsCashflow }
+          : {}),
         createdAt: String(item.createdAt || nowIso),
         _hasAccountRef: accountId !== null || Boolean(accountName) || 'accountId' in item,
       };

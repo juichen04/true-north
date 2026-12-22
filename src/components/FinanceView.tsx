@@ -43,6 +43,7 @@ import {
   getDayTradeExcludedAmount,
   getFallbackCategoryName,
   getSortedCategoriesByKind,
+  getTransferCashflowStatusLabel,
   isBalanceSystemCategory,
   isDeletedAccountTransaction,
   isProtectedFallbackCategory,
@@ -51,6 +52,7 @@ import {
   normalizeCurrencyCode,
   PRESET_CURRENCIES,
   resolveTransactionCurrency,
+  resolveTransferCountsAsCashflow,
   roundMoney2,
 } from '../utils/financeMath';
 import { getTaipeiToday } from '../services/storageService';
@@ -190,6 +192,8 @@ export function FinanceView({
     accounts[1]?.id ?? accounts[0]?.id ?? ''
   );
   const [txFxRate, setTxFxRate] = useState('');
+  const [txCountsAsCashflow, setTxCountsAsCashflow] = useState(true);
+  const [txCountsAsCashflowManual, setTxCountsAsCashflowManual] = useState(false);
   const [txCategory, setTxCategory] = useState(
     expenseCategories[0] ?? '其他'
   );
@@ -234,6 +238,14 @@ export function FinanceView({
     return map;
   }, [accounts]);
 
+  const accountTypeMap = useMemo(() => {
+    const map = new Map<string, AccountType>();
+    for (const acc of accounts) {
+      map.set(acc.id, acc.type);
+    }
+    return map;
+  }, [accounts]);
+
   const dayTradeExclusions = useMemo(
     () => computeDayTradeExclusions(stockTrades),
     [stockTrades]
@@ -259,9 +271,17 @@ export function FinanceView({
         transactions,
         monthFilter,
         dayTradeExclusions,
-        dayTradeRemainderTxIds
+        dayTradeRemainderTxIds,
+        accountTypeMap
       ),
-    [accounts, transactions, monthFilter, dayTradeExclusions, dayTradeRemainderTxIds]
+    [
+      accounts,
+      transactions,
+      monthFilter,
+      dayTradeExclusions,
+      dayTradeRemainderTxIds,
+      accountTypeMap,
+    ]
   );
 
   const chartCurrencies = useMemo(() => {
@@ -272,6 +292,9 @@ export function FinanceView({
     for (const tx of transactions) {
       if (tx.date?.startsWith(monthFilter)) {
         codes.push(resolveTransactionCurrency(tx, accountCurrencyMap));
+        if (tx.type === 'transfer' && tx.toAccountId) {
+          codes.push(normalizeCurrencyCode(accountCurrencyMap.get(tx.toAccountId)));
+        }
       }
     }
     if (codes.length === 0) return [DEFAULT_CURRENCY];
@@ -292,7 +315,8 @@ export function FinanceView({
         activeChartCurrency,
         accountCurrencyMap,
         dayTradeExclusions,
-        dayTradeRemainderTxIds
+        dayTradeRemainderTxIds,
+        accountTypeMap
       ),
     [
       transactions,
@@ -301,6 +325,7 @@ export function FinanceView({
       accountCurrencyMap,
       dayTradeExclusions,
       dayTradeRemainderTxIds,
+      accountTypeMap,
     ]
   );
 
@@ -312,7 +337,8 @@ export function FinanceView({
         activeChartCurrency,
         accountCurrencyMap,
         dayTradeExclusions,
-        dayTradeRemainderTxIds
+        dayTradeRemainderTxIds,
+        accountTypeMap
       ),
     [
       transactions,
@@ -321,6 +347,7 @@ export function FinanceView({
       accountCurrencyMap,
       dayTradeExclusions,
       dayTradeRemainderTxIds,
+      accountTypeMap,
     ]
   );
 
@@ -504,14 +531,19 @@ export function FinanceView({
   };
 
   const openNewTxModal = (presetType: TransactionType = 'expense') => {
+    const defaultToAccountId = accounts[1]?.id ?? accounts[0]?.id ?? '';
+    const defaultToIsCreditCard =
+      defaultToAccountId && accountTypeMap.get(defaultToAccountId) === '信用卡';
     setEditingTx(null);
     setTxType(presetType);
     setTxDate(today);
     setTxAmount('');
     setTxFee('0');
     setTxAccountId(accounts[0]?.id ?? '');
-    setTxToAccountId(accounts[1]?.id ?? accounts[0]?.id ?? '');
+    setTxToAccountId(defaultToAccountId);
     setTxFxRate('');
+    setTxCountsAsCashflow(!defaultToIsCreditCard);
+    setTxCountsAsCashflowManual(false);
     setTxCategory(
       presetType === 'income'
         ? incomeCategories[0] ?? '其他收入'
@@ -593,6 +625,12 @@ export function FinanceView({
       setTxFxRate('');
     }
     setTxCategory(tx.category);
+    setTxCountsAsCashflow(
+      tx.type === 'transfer'
+        ? resolveTransferCountsAsCashflow(tx, accountTypeMap)
+        : true
+    );
+    setTxCountsAsCashflowManual(tx.type === 'transfer');
     setTxNote(tx.note ?? '');
     setTxError('');
     setInlineAddCatOpen(false);
@@ -610,7 +648,12 @@ export function FinanceView({
     setInlineAddCatError('');
     if (nextType === 'income') setTxCategory(incomeCategories[0] ?? '其他收入');
     else if (nextType === 'expense') setTxCategory(expenseCategories[0] ?? '其他');
-    else setTxCategory('帳戶互轉');
+    else {
+      setTxCategory('帳戶互轉');
+      if (!editingTx && !txCountsAsCashflowManual) {
+        setTxCountsAsCashflow(accountTypeMap.get(txToAccountId) !== '信用卡');
+      }
+    }
   };
 
   const handleConfirmInlineAddCategory = async () => {
@@ -761,6 +804,9 @@ export function FinanceView({
                 ? editingTx.category
                 : txCategory,
             note: txNote.trim(),
+            ...(editingTx.type === 'transfer'
+              ? { countsAsCashflow: txCountsAsCashflow }
+              : {}),
           }
         : {
             date: txDate,
@@ -787,6 +833,9 @@ export function FinanceView({
                 ? editingTx.category
                 : txCategory,
             note: txNote.trim(),
+            ...(txType === 'transfer'
+              ? { countsAsCashflow: txCountsAsCashflow }
+              : {}),
           };
 
     if (editingTx) {
@@ -953,7 +1002,7 @@ export function FinanceView({
             </div>
             <div className="px-6 py-3.5 border-b lg:border-b-0 lg:border-r border-slate-200">
               <div className="text-xs text-slate-500">
-                {formatMonthLabel(monthFilter)} · {group.currency} 總收入（不含當沖交易）
+                {formatMonthLabel(monthFilter)} · {group.currency} 總收入（含帳戶互轉，不含信用卡還款與當沖）
               </div>
               <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-emerald-600">
                 {formatMoney(group.monthlyIncome, group.currency, true)}
@@ -961,7 +1010,7 @@ export function FinanceView({
             </div>
             <div className="px-6 py-3.5 border-r border-slate-200">
               <div className="text-xs text-slate-500">
-                {formatMonthLabel(monthFilter)} · {group.currency} 總支出（含手續費，不含當沖交易）
+                {formatMonthLabel(monthFilter)} · {group.currency} 總支出（含帳戶互轉與手續費，不含信用卡還款與當沖）
               </div>
               <div className="mt-0.5 text-xl font-semibold font-mono tabular-nums text-rose-600">
                 -{formatMoney(group.monthlyExpense, group.currency)}
@@ -1028,6 +1077,7 @@ export function FinanceView({
           transactions={transactions}
           accountNameMap={accountNameMap}
           accountCurrencyMap={accountCurrencyMap}
+          accountTypeMap={accountTypeMap}
           dayTradeExclusions={dayTradeExclusions}
           dayTradeRemainderTxIds={dayTradeRemainderTxIds}
           categories={expenseCategories}
@@ -1052,6 +1102,7 @@ export function FinanceView({
           transactions={transactions}
           accountNameMap={accountNameMap}
           accountCurrencyMap={accountCurrencyMap}
+          accountTypeMap={accountTypeMap}
           dayTradeExclusions={dayTradeExclusions}
           dayTradeRemainderTxIds={dayTradeRemainderTxIds}
           categories={incomeCategories}
@@ -1274,6 +1325,10 @@ export function FinanceView({
                       dayTradeExclusions,
                       dayTradeRemainderTxIds
                     );
+                    const transferStatusLabel = getTransferCashflowStatusLabel(
+                      tx,
+                      accountTypeMap
+                    );
 
                     return (
                       <tr key={tx.id} className="hover:bg-slate-50/70">
@@ -1370,9 +1425,16 @@ export function FinanceView({
                             : showCrossTransfer
                             ? (
                               <div className="space-y-0.5">
-                                <div>
-                                  {formatMoney(tx.amount, fromCurrency)} →{' '}
-                                  {formatMoney(tx.toAmount!, toCurrency)}
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  {transferStatusLabel && (
+                                    <span className="text-[11px] font-normal font-sans text-slate-500">
+                                      {transferStatusLabel}
+                                    </span>
+                                  )}
+                                  <span>
+                                    {formatMoney(tx.amount, fromCurrency)} →{' '}
+                                    {formatMoney(tx.toAmount!, toCurrency)}
+                                  </span>
                                 </div>
                                 {tx.fxRate != null && tx.fxRate > 0 && (
                                   <div className="text-[11px] font-normal text-slate-500">
@@ -1381,7 +1443,16 @@ export function FinanceView({
                                 )}
                               </div>
                             )
-                            : formatMoney(tx.amount, fromCurrency)}
+                            : (
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                {transferStatusLabel && (
+                                  <span className="text-[11px] font-normal font-sans text-slate-500">
+                                    {transferStatusLabel}
+                                  </span>
+                                )}
+                                <span>{formatMoney(tx.amount, fromCurrency)}</span>
+                              </div>
+                            )}
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1">
@@ -1967,7 +2038,15 @@ export function FinanceView({
                         id="tx-to"
                         disabled={isEditingDeletedAccountTx}
                         value={txToAccountId}
-                        onChange={(e) => setTxToAccountId(e.target.value)}
+                        onChange={(e) => {
+                          const nextToId = e.target.value;
+                          setTxToAccountId(nextToId);
+                          if (!txCountsAsCashflowManual) {
+                            setTxCountsAsCashflow(
+                              accountTypeMap.get(nextToId) !== '信用卡'
+                            );
+                          }
+                        }}
                         className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
                       >
                         {!accounts.some((a) => a.id === txToAccountId) && (
@@ -2002,6 +2081,30 @@ export function FinanceView({
                         className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
                       />
                     </div>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 space-y-1">
+                    <label
+                      htmlFor="tx-counts-as-cashflow"
+                      className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer select-none"
+                    >
+                      <input
+                        id="tx-counts-as-cashflow"
+                        type="checkbox"
+                        checked={txCountsAsCashflow}
+                        onChange={(e) => {
+                          setTxCountsAsCashflow(e.target.checked);
+                          setTxCountsAsCashflowManual(true);
+                        }}
+                        className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-500 cursor-pointer"
+                      />
+                      <span>計入收支統計</span>
+                    </label>
+                    {accountTypeMap.get(txToAccountId) === '信用卡' && (
+                      <p className="text-[11px] text-slate-500 pl-6">
+                        信用卡還款：消費已於刷卡時計入支出，此筆預設不重複計入
+                      </p>
+                    )}
                   </div>
 
                   {isCrossCurrencyTransfer && !isEditingDeletedAccountTx && (

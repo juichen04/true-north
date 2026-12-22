@@ -66,6 +66,7 @@ export interface Transaction {
   stockTradeId?: string; // linked stock trade id (cascade delete)
   category: string;
   note?: string;
+  countsAsCashflow?: boolean; // for transfer: whether to include in income/expense cashflow stats (defaults to true, except false for credit card repayments)
   createdAt: string;
 }
 

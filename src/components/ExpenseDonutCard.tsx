@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
-import type { CategoryKind, Transaction } from '../types/lifeos';
+import type { AccountType, CategoryKind, Transaction } from '../types/lifeos';
 import {
   DEFAULT_CURRENCY,
   formatMoney,
@@ -17,9 +17,13 @@ import {
   getDayTradeExcludedAmount,
   getEffectiveTransactionAmount,
   getFallbackCategoryName,
+  getTransferDestinationAmount,
   isBalanceSystemCategory,
   normalizeCurrencyCode,
   resolveTransactionCurrency,
+  resolveTransferCountsAsCashflow,
+  TRANSFER_IN_CATEGORY,
+  TRANSFER_OUT_CATEGORY,
   type ExpenseCategorySlice,
 } from '../utils/financeMath';
 
@@ -33,6 +37,8 @@ interface ExpenseDonutCardProps {
   transactions: Transaction[];
   accountNameMap: Map<string, string>;
   accountCurrencyMap?: Map<string, string>;
+  accountTypeMap?: ReadonlyMap<string, AccountType>;
+  scopedAccountId?: string;
   dayTradeExclusions?: ReadonlyMap<string, number>;
   dayTradeRemainderTxIds?: ReadonlySet<string>;
   expenseCategories?: string[];
@@ -128,6 +134,8 @@ export function ExpenseDonutCard({
   transactions,
   accountNameMap,
   accountCurrencyMap,
+  accountTypeMap,
+  scopedAccountId,
   dayTradeExclusions,
   dayTradeRemainderTxIds,
   expenseCategories,
@@ -166,12 +174,44 @@ export function ExpenseDonutCard({
     [slices, detailCategory]
   );
 
+  const isTransferDetailCategory =
+    detailCategory === TRANSFER_OUT_CATEGORY ||
+    detailCategory === TRANSFER_IN_CATEGORY;
+
   const detailTransactions = useMemo(() => {
     if (!detailCategory) return [];
     return transactions
       .filter((tx) => {
-        if (tx.type !== kind) return false;
         if (!tx.date.startsWith(monthFilter)) return false;
+
+        if (tx.type === 'transfer') {
+          if (!resolveTransferCountsAsCashflow(tx, accountTypeMap)) return false;
+          if (!isIncome && detailCategory === TRANSFER_OUT_CATEGORY) {
+            if (scopedAccountId && tx.accountId !== scopedAccountId) return false;
+            if (
+              accountCurrencyMap &&
+              resolveTransactionCurrency(tx, accountCurrencyMap) !== resolvedCurrency
+            ) {
+              return false;
+            }
+            return true;
+          }
+          if (isIncome && detailCategory === TRANSFER_IN_CATEGORY) {
+            if (scopedAccountId && tx.toAccountId !== scopedAccountId) return false;
+            if (accountCurrencyMap) {
+              const toCode = tx.toAccountId
+                ? normalizeCurrencyCode(accountCurrencyMap.get(tx.toAccountId))
+                : resolveTransactionCurrency(tx, accountCurrencyMap);
+              if (toCode !== resolvedCurrency) return false;
+            }
+            return true;
+          }
+          return false;
+        }
+
+        if (isTransferDetailCategory) return false;
+        if (tx.type !== kind) return false;
+        if (scopedAccountId && tx.accountId !== scopedAccountId) return false;
         if (isBalanceSystemCategory(tx.category)) return false;
         if (
           accountCurrencyMap &&
@@ -189,16 +229,31 @@ export function ExpenseDonutCard({
   }, [
     transactions,
     kind,
+    isIncome,
     monthFilter,
     fallbackCategory,
     detailCategory,
+    isTransferDetailCategory,
     accountCurrencyMap,
+    accountTypeMap,
+    scopedAccountId,
     resolvedCurrency,
   ]);
 
+  const getRowDisplayAmount = (tx: Transaction) =>
+    isIncome && tx.type === 'transfer' ? getTransferDestinationAmount(tx) : tx.amount;
+
   const detailTotal = useMemo(
-    () => detailTransactions.reduce((sum, tx) => sum + tx.amount, 0),
-    [detailTransactions]
+    () =>
+      detailTransactions.reduce(
+        (sum, tx) =>
+          sum +
+          (isIncome && tx.type === 'transfer'
+            ? getTransferDestinationAmount(tx)
+            : tx.amount),
+        0
+      ),
+    [detailTransactions, isIncome]
   );
 
   const detailEffectiveTotal = useMemo(
@@ -206,14 +261,18 @@ export function ExpenseDonutCard({
       detailTransactions.reduce(
         (sum, tx) =>
           sum +
-          getEffectiveTransactionAmount(
-            tx,
-            dayTradeExclusions,
-            dayTradeRemainderTxIds
-          ),
+          (tx.type === 'transfer'
+            ? isIncome
+              ? getTransferDestinationAmount(tx)
+              : tx.amount
+            : getEffectiveTransactionAmount(
+                tx,
+                dayTradeExclusions,
+                dayTradeRemainderTxIds
+              )),
         0
       ),
-    [detailTransactions, dayTradeExclusions, dayTradeRemainderTxIds]
+    [detailTransactions, isIncome, dayTradeExclusions, dayTradeRemainderTxIds]
   );
 
   const detailExcludedTotal = Math.max(0, detailTotal - detailEffectiveTotal);
@@ -306,7 +365,7 @@ export function ExpenseDonutCard({
             當月{kindLabel}分類分析（{resolvedCurrency}）
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            {formatMonthLabel(monthFilter)} · {resolvedCurrency} · 僅統計{kindLabel}項目（已排除帳戶互轉、{otherKindLabel}、餘額調整與當沖交易）· 點擊分類可檢視明細與備註
+            {formatMonthLabel(monthFilter)} · {resolvedCurrency} · 統計{kindLabel}項目（含計入收支的帳戶互轉；信用卡還款預設不計入，已排除{otherKindLabel}、餘額調整與當沖交易）· 點擊分類可檢視明細與備註
           </p>
         </div>
 
@@ -536,7 +595,7 @@ export function ExpenseDonutCard({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {onBatchUpdateCategory && (
+                  {onBatchUpdateCategory && !isTransferDetailCategory && (
                     <>
                       <span className="text-xs text-slate-600 whitespace-nowrap">
                         轉移至
@@ -659,7 +718,21 @@ export function ExpenseDonutCard({
                             {tx.date}
                           </td>
                           <td className="px-4 py-3 text-xs whitespace-nowrap">
-                            {tx.accountId && accountNameMap.get(tx.accountId) ? (
+                            {tx.type === 'transfer' ? (
+                              <span className="text-slate-600">
+                                {tx.accountId && accountNameMap.get(tx.accountId)
+                                  ? accountNameMap.get(tx.accountId)
+                                  : tx.accountName
+                                    ? `${tx.accountName}(已刪除)`
+                                    : '已刪除帳戶'}
+                                {' → '}
+                                {tx.toAccountId && accountNameMap.get(tx.toAccountId)
+                                  ? accountNameMap.get(tx.toAccountId)
+                                  : tx.toAccountName
+                                    ? `${tx.toAccountName}(已刪除)`
+                                    : '已刪除帳戶'}
+                              </span>
+                            ) : tx.accountId && accountNameMap.get(tx.accountId) ? (
                               <span className="text-slate-600">
                                 {accountNameMap.get(tx.accountId)}
                               </span>
@@ -691,8 +764,8 @@ export function ExpenseDonutCard({
                             }`}
                           >
                             {isIncome
-                              ? formatMoney(tx.amount, resolvedCurrency, true)
-                              : `-${formatMoney(tx.amount, resolvedCurrency)}`}
+                              ? formatMoney(getRowDisplayAmount(tx), resolvedCurrency, true)
+                              : `-${formatMoney(getRowDisplayAmount(tx), resolvedCurrency)}`}
                           </td>
                           <td className="px-4 py-3 text-center whitespace-nowrap">
                             <CategoryDetailRowActions

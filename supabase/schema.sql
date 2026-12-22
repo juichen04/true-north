@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS public.transactions (
   category TEXT NOT NULL,
   date DATE NOT NULL,
   note TEXT DEFAULT '',
+  counts_as_cashflow BOOLEAN NOT NULL DEFAULT true,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -249,6 +250,24 @@ ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS category TEXT;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS date DATE;
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS note TEXT DEFAULT '';
 ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- 帳戶互轉計入收支統計欄位 (可重複執行；首次遷移時回填既有資料，不影響帳戶餘額 trigger)
+ALTER TABLE public.transactions ADD COLUMN IF NOT EXISTS counts_as_cashflow BOOLEAN;
+
+UPDATE public.transactions t
+SET counts_as_cashflow = false
+FROM public.accounts a
+WHERE t.counts_as_cashflow IS NULL
+  AND t.type = 'transfer'
+  AND t.to_account_id = a.id
+  AND a.type = '信用卡';
+
+UPDATE public.transactions
+SET counts_as_cashflow = true
+WHERE counts_as_cashflow IS NULL;
+
+ALTER TABLE public.transactions ALTER COLUMN counts_as_cashflow SET DEFAULT true;
+ALTER TABLE public.transactions ALTER COLUMN counts_as_cashflow SET NOT NULL;
 
 DO $$
 DECLARE

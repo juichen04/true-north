@@ -84,21 +84,26 @@ import {
   getMarketDefaults,
   getSortedCategoriesByKind,
   getTimeBlockCategoryColor,
+  getTransferCashflowStatusLabel,
   groupPairedTradesForDisplay,
   INITIAL_BALANCE_CATEGORY,
   isBalanceSystemCategory,
   isDeletedAccountTransaction,
   isJpNonLotWarning,
+  isReservedCategory,
   isValidCurrencyCode,
   parseOptionalStockFee,
   parseStockFeeAndTax,
   renameCategoryWithTimeBlocksLocal,
   renameCategoryWithTransactionsLocal,
   reorderCategoryLocal,
+  resolveTransferCountsAsCashflow,
   roundMoney2,
   stepStockTradeMonth,
   STOCK_FEE_TAX_FORMAT_ERROR,
   STOCK_TRADE_CATEGORY,
+  TRANSFER_IN_CATEGORY,
+  TRANSFER_OUT_CATEGORY,
   updateDayTradePairWithLinkedLocal,
   updateStockTradeWithLinkedLocal,
   validateCategoryName,
@@ -347,8 +352,8 @@ test('applyTransactionToAccounts & financeSummary handle transfers with fees and
 
   const summary = computeFinanceSummary(accounts, txs, '2026-11');
   assert.equal(summary.netWorth, 34685);
-  assert.equal(summary.monthlyIncome, 10000);
-  assert.equal(summary.monthlyExpense, 315);
+  assert.equal(summary.monthlyIncome, 15000); // 10000 salary + 5000 transfer in
+  assert.equal(summary.monthlyExpense, 5315); // 300 expense + 5000 transfer out + 15 fee
   assert.equal(summary.monthlyNet, 9685);
 });
 
@@ -894,14 +899,15 @@ test('computeExpenseBreakdown and computeFinanceSummary exclude 餘額校正 and
   ];
 
   const breakdown = computeExpenseBreakdown(txs, '2025-08');
-  assert.equal(breakdown.totalExpense, 1000);
-  assert.equal(breakdown.slices.length, 2);
-  assert.equal(breakdown.slices[0].category, '吃');
-  assert.equal(breakdown.slices[1].category, '交通');
+  assert.equal(breakdown.totalExpense, 11000); // 1000 expenses + 10000 transfer out
+  assert.equal(breakdown.slices.length, 3);
+  assert.equal(breakdown.slices[0].category, TRANSFER_OUT_CATEGORY);
+  assert.equal(breakdown.slices[1].category, '吃');
+  assert.equal(breakdown.slices[2].category, '交通');
 
   const summary = computeFinanceSummary(accounts, txs, '2025-08');
-  assert.equal(summary.monthlyIncome, 50000);
-  assert.equal(summary.monthlyExpense, 1015);
+  assert.equal(summary.monthlyIncome, 60000); // 50000 income + 10000 transfer in
+  assert.equal(summary.monthlyExpense, 11015); // 1000 expenses + 10000 transfer out + 15 fee
   assert.equal(summary.monthlyNet, 48985);
 });
 
@@ -1123,12 +1129,13 @@ test('computeExpenseBreakdown, computeStockPortfolio full sell, and formatCurren
     },
   ];
   const breakdown = computeExpenseBreakdown(txs, '2026-10');
-  assert.equal(breakdown.totalExpense, 1000);
-  assert.equal(breakdown.slices.length, 2);
-  assert.equal(breakdown.slices[0].category, '吃');
-  assert.equal(breakdown.slices[0].percentage, 70);
-  assert.equal(breakdown.slices[1].category, '其他');
-  assert.equal(breakdown.slices[1].percentage, 30);
+  assert.equal(breakdown.totalExpense, 6000); // 700 + 300 + 5000 transfer out
+  assert.equal(breakdown.slices.length, 3);
+  assert.equal(breakdown.slices[0].category, TRANSFER_OUT_CATEGORY);
+  assert.equal(breakdown.slices[1].category, '吃');
+  assert.equal(breakdown.slices[1].amount, 700);
+  assert.equal(breakdown.slices[2].category, '其他');
+  assert.equal(breakdown.slices[2].amount, 300);
 
   const portfolio = computeStockPortfolio(
     [
@@ -2003,11 +2010,11 @@ test('deleteAccountWithModeLocal keep preserves transactions with accountName sn
   assert.equal(keptTransferIn.toAccountName, '國泰活存');
   assert.equal(isDeletedAccountTransaction(keptTransferIn), true);
 
-  // 統計：淨資產扣除已刪除帳戶餘額 (8000 + 20000 = 28000)，收支與支出分類仍保留該月所有紀錄
+  // 統計：淨資產扣除已刪除帳戶餘額 (8000 + 20000 = 28000)，收支與支出分類仍保留該月所有紀錄（含帳戶互轉）
   const summary = computeFinanceSummary(kept.accounts, kept.transactions, '2026-12');
   assert.equal(summary.netWorth, 28000);
-  assert.equal(summary.monthlyIncome, 50000);
-  assert.equal(summary.monthlyExpense, 1200 + 15 + 10);
+  assert.equal(summary.monthlyIncome, 50000 + 5000 + 10000);
+  assert.equal(summary.monthlyExpense, 1200 + 15 + 10 + 5000 + 10000);
 
   // CSV 與 JSON 匯出匯入皆保留帳戶名稱快照與 accountId=null
   const lifeosAfterKeep: LifeOSData = {
@@ -3718,13 +3725,13 @@ test('computeIncomeBreakdown aggregates income categories, excludes system/expen
   ];
 
   const incomeBd = computeIncomeBreakdown(txs, '2026-12');
-  assert.equal(incomeBd.totalIncome, 105000);
+  assert.equal(incomeBd.totalIncome, 108000); // 105000 regular + 3000 transfer in
   assert.deepEqual(
     incomeBd.slices.map((s) => s.category),
-    ['薪資收入', '獎金紅利', '股息配息', '其他收入']
+    ['薪資收入', '獎金紅利', '股息配息', '其他收入', TRANSFER_IN_CATEGORY]
   );
-  assert.equal(incomeBd.slices[0].percentage, (65000 / 105000) * 100);
-  assert.equal(new Set(incomeBd.slices.map((s) => s.color)).size, 4);
+  assert.equal(incomeBd.slices[0].percentage, (65000 / 108000) * 100);
+  assert.equal(new Set(incomeBd.slices.map((s) => s.color)).size, 5);
 
   // All 10 default expense categories and all 6 default income categories each have unique colors
   const expenseColors = DEFAULT_EXPENSE_CATEGORY_NAMES.map((c) => getCategoryChartColor(c));
@@ -5389,7 +5396,7 @@ test('day-trade net PnL linked tx rules, exclusion from stats, remainder tx pres
   const remainderTxIds = buildDayTradeRemainderTxIds(state.transactions, state.stockTrades);
   assert.equal(remainderTxIds.has(createdAsym.excessTx!.id), true);
 
-  // Overall finance summary: income = 50000 (當沖損益 13800 excluded!), expense = 100100 + 15 + 300 = 100415
+  // Overall finance summary: income = 50000 + 10000 transfer in (當沖損益 13800 excluded!), expense = 100100 + 10000 transfer out + 15 + 300 = 110415
   const summary = computeFinanceSummary(
     state.accounts,
     state.transactions,
@@ -5397,8 +5404,8 @@ test('day-trade net PnL linked tx rules, exclusion from stats, remainder tx pres
     exclusions,
     remainderTxIds
   );
-  assert.equal(summary.monthlyIncome, 50000);
-  assert.equal(summary.monthlyExpense, 100415);
+  assert.equal(summary.monthlyIncome, 60000);
+  assert.equal(summary.monthlyExpense, 110415);
 
   const incomeBreakdown = computeIncomeBreakdown(
     state.transactions,
@@ -5408,8 +5415,9 @@ test('day-trade net PnL linked tx rules, exclusion from stats, remainder tx pres
     exclusions,
     remainderTxIds
   );
-  assert.equal(incomeBreakdown.totalIncome, 50000);
+  assert.equal(incomeBreakdown.totalIncome, 60000);
   assert.equal(incomeBreakdown.slices.some((s) => s.category === DAY_TRADE_PNL_CATEGORY), false);
+  assert.equal(incomeBreakdown.slices.find((s) => s.category === TRANSFER_IN_CATEGORY)?.amount, 10000);
 
   const expenseBreakdown = computeExpenseBreakdown(
     state.transactions,
@@ -5419,10 +5427,11 @@ test('day-trade net PnL linked tx rules, exclusion from stats, remainder tx pres
     exclusions,
     remainderTxIds
   );
-  assert.equal(expenseBreakdown.totalExpense, 100400); // transfers excluded from category chart
+  assert.equal(expenseBreakdown.totalExpense, 110400); // 100100 stock + 300 food + 10000 transfer out
   assert.equal(expenseBreakdown.slices.find((s) => s.category === STOCK_TRADE_CATEGORY)?.amount, 100100);
+  assert.equal(expenseBreakdown.slices.find((s) => s.category === TRANSFER_OUT_CATEGORY)?.amount, 10000);
 
-  // AccountDetail stats for acc-main in 2026-12: income 50000, expense 100100 + 15 fee = 100115, transferOut 10000, transferIn 0
+  // AccountDetail stats for acc-main in 2026-12: income 50000, expense 100100 + 10000 transfer out + 15 fee = 110115
   const mainDecStats = computeAccountMonthlyStats(
     'acc-main',
     state.transactions,
@@ -5431,12 +5440,12 @@ test('day-trade net PnL linked tx rules, exclusion from stats, remainder tx pres
     remainderTxIds
   );
   assert.equal(mainDecStats.monthlyIncome, 50000);
-  assert.equal(mainDecStats.monthlyExpense, 100115);
-  assert.equal(mainDecStats.monthlyNet, -50115);
+  assert.equal(mainDecStats.monthlyExpense, 110115);
+  assert.equal(mainDecStats.monthlyNet, -60115);
   assert.equal(mainDecStats.monthlyTransferOut, 10000);
   assert.equal(mainDecStats.monthlyTransferIn, 0);
 
-  // AccountDetail stats for acc-other in 2026-12: income 0, expense 300, transferIn 10000, transferOut 0
+  // AccountDetail stats for acc-other in 2026-12: income 10000 transfer in, expense 300, transferIn 10000, transferOut 0
   const otherDecStats = computeAccountMonthlyStats(
     'acc-other',
     state.transactions,
@@ -5444,7 +5453,7 @@ test('day-trade net PnL linked tx rules, exclusion from stats, remainder tx pres
     exclusions,
     remainderTxIds
   );
-  assert.equal(otherDecStats.monthlyIncome, 0);
+  assert.equal(otherDecStats.monthlyIncome, 10000);
   assert.equal(otherDecStats.monthlyExpense, 300);
   assert.equal(otherDecStats.monthlyTransferIn, 10000);
   assert.equal(otherDecStats.monthlyTransferOut, 0);
@@ -5910,6 +5919,191 @@ test('getErrorMessage extracts Error, PostgrestError fields, strings, and falls 
   assert.equal(getErrorMessage({}, '雲端同步失敗'), '雲端同步失敗');
   assert.equal(getErrorMessage(null, '雲端同步失敗'), '雲端同步失敗');
   assert.equal(getErrorMessage('   ', '雲端同步失敗'), '雲端同步失敗');
+});
+
+test('transfer countsAsCashflow rules: bank-to-bank, credit card repayment default/manual toggle, fee, cross-currency, balance isolation, legacy backup, and reserved categories', () => {
+  const accounts: Account[] = [
+    { id: 'bank-a', name: '國泰活存', type: '銀行活存', balance: 50000, currency: 'TWD' },
+    { id: 'bank-b', name: '台新活存', type: '銀行活存', balance: 10000, currency: 'TWD' },
+    { id: 'cc-1', name: '玉山信用卡', type: '信用卡', balance: -5000, currency: 'TWD' },
+    { id: 'usd-1', name: '美元活存', type: '銀行活存', balance: 1000, currency: 'USD' },
+  ];
+  const accountTypeMap = new Map(accounts.map((a) => [a.id, a.type]));
+  const accountCurrencyMap = new Map(accounts.map((a) => [a.id, a.currency]));
+
+  // 1. Bank-to-bank transfer counts as expense (source) and income (destination), plus fee as source expense
+  const bankTransfer: Transaction = {
+    id: 'tr-bank',
+    date: '2026-12-10',
+    type: 'transfer',
+    amount: 8000,
+    fee: 15,
+    accountId: 'bank-a',
+    toAccountId: 'bank-b',
+    category: '帳戶互轉',
+    createdAt: '2026-12-10T01:00:00Z',
+  };
+  assert.equal(resolveTransferCountsAsCashflow(bankTransfer, accountTypeMap), true);
+  assert.equal(getTransferCashflowStatusLabel(bankTransfer, accountTypeMap), '計入收支');
+
+  const bankSummary = computeFinanceSummary(accounts, [bankTransfer], '2026-12');
+  assert.equal(bankSummary.monthlyExpense, 8015);
+  assert.equal(bankSummary.monthlyIncome, 8000);
+  assert.equal(bankSummary.monthlyNet, -15);
+
+  const bankExpBd = computeExpenseBreakdown([bankTransfer], '2026-12', 'TWD', accountCurrencyMap, undefined, undefined, accountTypeMap);
+  assert.equal(bankExpBd.totalExpense, 8000);
+  assert.equal(bankExpBd.slices[0].category, TRANSFER_OUT_CATEGORY);
+  const bankIncBd = computeIncomeBreakdown([bankTransfer], '2026-12', 'TWD', accountCurrencyMap, undefined, undefined, accountTypeMap);
+  assert.equal(bankIncBd.totalIncome, 8000);
+  assert.equal(bankIncBd.slices[0].category, TRANSFER_IN_CATEGORY);
+
+  // 2. Bank-to-credit-card repayment defaults to NOT counting (countsAsCashflow omitted -> false)
+  const ccRepayDefault: Transaction = {
+    id: 'tr-cc-default',
+    date: '2026-12-11',
+    type: 'transfer',
+    amount: 3000,
+    fee: 10,
+    accountId: 'bank-a',
+    toAccountId: 'cc-1',
+    category: '帳戶互轉',
+    createdAt: '2026-12-11T01:00:00Z',
+  };
+  assert.equal(resolveTransferCountsAsCashflow(ccRepayDefault, accountTypeMap), false);
+  assert.equal(getTransferCashflowStatusLabel(ccRepayDefault, accountTypeMap), '還款不計入');
+
+  const ccDefaultSummary = computeFinanceSummary(accounts, [ccRepayDefault], '2026-12');
+  assert.equal(ccDefaultSummary.monthlyIncome, 0);
+  assert.equal(ccDefaultSummary.monthlyExpense, 0);
+  assert.equal(ccDefaultSummary.monthlyNet, 0);
+  assert.equal(
+    computeExpenseBreakdown([ccRepayDefault], '2026-12', 'TWD', accountCurrencyMap, undefined, undefined, accountTypeMap).slices.length,
+    0
+  );
+  assert.equal(
+    computeIncomeBreakdown([ccRepayDefault], '2026-12', 'TWD', accountCurrencyMap, undefined, undefined, accountTypeMap).slices.length,
+    0
+  );
+
+  // Balances still update identically whether countsAsCashflow is false or true
+  const balFalse = applyTransactionToAccounts(accounts, { ...ccRepayDefault, countsAsCashflow: false }, 1);
+  const balTrue = applyTransactionToAccounts(accounts, { ...ccRepayDefault, countsAsCashflow: true }, 1);
+  assert.deepEqual(balFalse, balTrue);
+  assert.equal(balFalse.find((a) => a.id === 'bank-a')!.balance, 50000 - 3010);
+  assert.equal(balFalse.find((a) => a.id === 'cc-1')!.balance, -5000 + 3000);
+
+  // 3. Manually checked credit card repayment (countsAsCashflow: true) counts both sides + fee
+  const ccRepayIncluded: Transaction = { ...ccRepayDefault, id: 'tr-cc-inc', countsAsCashflow: true };
+  assert.equal(getTransferCashflowStatusLabel(ccRepayIncluded, accountTypeMap), '計入收支');
+  const ccIncSummary = computeFinanceSummary(accounts, [ccRepayIncluded], '2026-12');
+  assert.equal(ccIncSummary.monthlyIncome, 3000);
+  assert.equal(ccIncSummary.monthlyExpense, 3010);
+
+  // Manually unchecked bank-to-bank transfer shows 未計入 and is excluded from stats
+  const bankExcluded: Transaction = { ...bankTransfer, id: 'tr-bank-off', countsAsCashflow: false };
+  assert.equal(getTransferCashflowStatusLabel(bankExcluded, accountTypeMap), '未計入');
+  assert.equal(computeFinanceSummary(accounts, [bankExcluded], '2026-12').monthlyExpense, 0);
+
+  // 4. Cross-currency transfer counts each side in its own native currency without conversion
+  const fxTransfer: Transaction = {
+    id: 'tr-fx',
+    date: '2026-12-12',
+    type: 'transfer',
+    amount: 32000,
+    toAmount: 1000,
+    fxRate: 1 / 32,
+    fee: 100,
+    accountId: 'bank-a',
+    toAccountId: 'usd-1',
+    category: '帳戶互轉',
+    countsAsCashflow: true,
+    createdAt: '2026-12-12T01:00:00Z',
+  };
+  const byCur = computeFinanceSummaryByCurrency(accounts, [fxTransfer], '2026-12');
+  const twd = byCur.find((b) => b.currency === 'TWD')!;
+  const usd = byCur.find((b) => b.currency === 'USD')!;
+  assert.equal(twd.monthlyExpense, 32100);
+  assert.equal(twd.monthlyIncome, 0);
+  assert.equal(usd.monthlyIncome, 1000);
+  assert.equal(usd.monthlyExpense, 0);
+
+  const twdExpBd = computeExpenseBreakdown([fxTransfer], '2026-12', 'TWD', accountCurrencyMap, undefined, undefined, accountTypeMap);
+  const usdIncBd = computeIncomeBreakdown([fxTransfer], '2026-12', 'USD', accountCurrencyMap, undefined, undefined, accountTypeMap);
+  assert.equal(twdExpBd.totalExpense, 32000);
+  assert.equal(usdIncBd.totalIncome, 1000);
+
+  // AccountDetailView scoped stats include incoming transfer on destination account only
+  const bankBStats = computeAccountMonthlyStats('bank-b', [bankTransfer], '2026-12', undefined, undefined, accountTypeMap);
+  assert.equal(bankBStats.monthlyIncome, 8000);
+  assert.equal(bankBStats.monthlyExpense, 0);
+  const bankBIncBd = computeIncomeBreakdown([bankTransfer], '2026-12', 'TWD', accountCurrencyMap, undefined, undefined, accountTypeMap, 'bank-b');
+  const bankBExpBd = computeExpenseBreakdown([bankTransfer], '2026-12', 'TWD', accountCurrencyMap, undefined, undefined, accountTypeMap, 'bank-b');
+  assert.equal(bankBIncBd.totalIncome, 8000);
+  assert.equal(bankBExpBd.totalExpense, 0);
+
+  // 5. Legacy backup without countsAsCashflow defaults credit card repayment to false, others to true
+  const legacyBackupJson = JSON.stringify({
+    version: '1.0',
+    data: {
+      accounts,
+      transactions: [
+        { ...bankTransfer, countsAsCashflow: undefined },
+        { ...ccRepayDefault, countsAsCashflow: undefined },
+        { ...ccRepayIncluded, countsAsCashflow: true },
+      ],
+    },
+  });
+  const parsed = parseJsonBackup(legacyBackupJson);
+  assert.equal(parsed.transactions.find((t) => t.id === 'tr-bank')!.countsAsCashflow, true);
+  assert.equal(parsed.transactions.find((t) => t.id === 'tr-cc-default')!.countsAsCashflow, false);
+  assert.equal(parsed.transactions.find((t) => t.id === 'tr-cc-inc')!.countsAsCashflow, true);
+
+  // 6. Reserved system categories: fixed colors & blocked from category management
+  assert.equal(isReservedCategory(TRANSFER_OUT_CATEGORY), true);
+  assert.equal(isReservedCategory(TRANSFER_IN_CATEGORY), true);
+  assert.equal(
+    (DEFAULT_EXPENSE_CATEGORY_NAMES as readonly string[]).includes(TRANSFER_OUT_CATEGORY),
+    false
+  );
+  assert.equal(
+    (DEFAULT_INCOME_CATEGORY_NAMES as readonly string[]).includes(TRANSFER_IN_CATEGORY),
+    false
+  );
+  assert.equal(validateCategoryName('expense', TRANSFER_OUT_CATEGORY, []).valid, false);
+  assert.equal(validateCategoryName('income', TRANSFER_IN_CATEGORY, []).valid, false);
+
+  const outColorAlone = bankExpBd.slices[0].color;
+  const inColorAlone = bankIncBd.slices[0].color;
+  const withManyExp = computeExpenseBreakdown(
+    [
+      bankTransfer,
+      { id: 'e1', date: '2026-12-01', type: 'expense', amount: 100, accountId: 'bank-a', category: '吃', createdAt: '' },
+      { id: 'e2', date: '2026-12-02', type: 'expense', amount: 200, accountId: 'bank-a', category: '交通', createdAt: '' },
+    ],
+    '2026-12',
+    'TWD',
+    accountCurrencyMap,
+    undefined,
+    undefined,
+    accountTypeMap
+  );
+  const withManyInc = computeIncomeBreakdown(
+    [
+      bankTransfer,
+      { id: 'i1', date: '2026-12-01', type: 'income', amount: 50000, accountId: 'bank-a', category: '薪資收入', createdAt: '' },
+    ],
+    '2026-12',
+    'TWD',
+    accountCurrencyMap,
+    undefined,
+    undefined,
+    accountTypeMap
+  );
+  assert.equal(withManyExp.slices.find((s) => s.category === TRANSFER_OUT_CATEGORY)!.color, outColorAlone);
+  assert.equal(withManyInc.slices.find((s) => s.category === TRANSFER_IN_CATEGORY)!.color, inColorAlone);
+  assert.equal(outColorAlone, getCategoryChartColor(TRANSFER_OUT_CATEGORY));
+  assert.equal(inColorAlone, getCategoryChartColor(TRANSFER_IN_CATEGORY));
 });
 
 

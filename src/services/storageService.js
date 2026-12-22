@@ -423,6 +423,9 @@ function mapTransactionRow(row) {
     stockTradeId: row.stock_trade_id ?? undefined,
     category: row.category,
     note: row.note ?? '',
+    ...(typeof row.counts_as_cashflow === 'boolean'
+      ? { countsAsCashflow: row.counts_as_cashflow }
+      : {}),
     createdAt: row.created_at,
   };
 }
@@ -1173,6 +1176,8 @@ export const storageService = {
         category: tx.category,
         date: tx.date,
         note: tx.note || '',
+        counts_as_cashflow:
+          typeof tx.countsAsCashflow === 'boolean' ? tx.countsAsCashflow : true,
       })
       .select()
       .single();
@@ -1219,6 +1224,8 @@ export const storageService = {
       category: tx.category,
       date: tx.date,
       note: tx.note || '',
+      counts_as_cashflow:
+        typeof tx.countsAsCashflow === 'boolean' ? tx.countsAsCashflow : true,
     }));
 
     const { data, error } = await supabase
@@ -1276,6 +1283,9 @@ export const storageService = {
     }
     if (tx.stockTradeId !== undefined) {
       updateFields.stock_trade_id = tx.stockTradeId || null;
+    }
+    if (tx.countsAsCashflow !== undefined) {
+      updateFields.counts_as_cashflow = Boolean(tx.countsAsCashflow);
     }
 
     const { data, error } = await supabase
@@ -2172,6 +2182,8 @@ export const storageService = {
         category: tx.category,
         date: tx.date,
         note: tx.note || '',
+        counts_as_cashflow:
+          typeof tx.countsAsCashflow === 'boolean' ? tx.countsAsCashflow : true,
       });
     }
     if (txRows.length > 0) {
