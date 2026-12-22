@@ -285,6 +285,7 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
         price: Number.isFinite(price) ? price : 0,
         fee: Math.max(0, Number(item.fee ?? 0) || 0),
         tax: Math.max(0, Number(item.tax ?? 0) || 0),
+        settleDays: Number(item.settleDays ?? item.settle_days) === 1 ? (1 as const) : (2 as const),
         note: String(item.note ?? ''),
         createdAt: String(item.createdAt || nowIso),
       };

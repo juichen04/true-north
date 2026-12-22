@@ -709,6 +709,7 @@ export const storageService = {
         price: Number(row.price),
         fee: Number(row.fee ?? 0),
         tax: Number(row.tax ?? 0),
+        settleDays: Number(row.settle_days) === 1 ? 1 : 2,
         note: row.note ?? '',
         createdAt: row.created_at,
       })),
@@ -1357,6 +1358,7 @@ export const storageService = {
         price: trade.price,
         fee: trade.fee ?? 0,
         tax: trade.tax ?? 0,
+        settle_days: Number(trade.settleDays) === 1 ? 1 : 2,
         note: trade.note || '',
       })
       .select()
@@ -1372,6 +1374,7 @@ export const storageService = {
       price: Number(data.price),
       fee: Number(data.fee ?? 0),
       tax: Number(data.tax ?? 0),
+      settleDays: Number(data.settle_days) === 1 ? 1 : 2,
       note: data.note ?? '',
       createdAt: data.created_at,
     };
@@ -1404,6 +1407,7 @@ export const storageService = {
         price: trade.price,
         fee: trade.fee ?? 0,
         tax: trade.tax ?? 0,
+        settle_days: Number(trade.settleDays) === 1 ? 1 : 2,
         note: trade.note || '',
       })
       .eq('id', id)
@@ -1422,6 +1426,7 @@ export const storageService = {
       price: Number(data.price),
       fee: Number(data.fee ?? 0),
       tax: Number(data.tax ?? 0),
+      settleDays: Number(data.settle_days) === 1 ? 1 : 2,
       note: data.note ?? '',
       createdAt: data.created_at,
     };
@@ -1879,6 +1884,7 @@ export const storageService = {
         price: st.price,
         fee: st.fee ?? 0,
         tax: st.tax ?? 0,
+        settle_days: Number(st.settleDays) === 1 ? 1 : 2,
         note: st.note || '',
       };
     });

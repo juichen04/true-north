@@ -91,6 +91,7 @@ export interface StockTrade {
   price: number;
   fee: number;
   tax: number;
+  settleDays?: 1 | 2;
   note?: string;
   createdAt: string;
 }

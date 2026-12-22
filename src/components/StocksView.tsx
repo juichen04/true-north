@@ -16,9 +16,12 @@ import type {
   Transaction,
 } from '../types/lifeos';
 import {
+  computeSettlementDate,
   computeStockPortfolio,
   formatCurrency,
-  parseOptionalStockFee,
+  formatStockFeeTaxInput,
+  normalizeStockSettleDays,
+  parseStockFeeAndTax,
   validateStockTradesChronology,
   validateStockUnitPrice,
 } from '../utils/financeMath';
@@ -78,6 +81,7 @@ export function StocksView({
   const [symbol, setSymbol] = useState('');
   const [name, setName] = useState('');
   const [date, setDate] = useState(today);
+  const [settleDays, setSettleDays] = useState<1 | 2>(2);
   const [shares, setShares] = useState('');
   const [price, setPrice] = useState('');
   const [fee, setFee] = useState('');
@@ -146,6 +150,7 @@ export function StocksView({
     setSymbol('');
     setName('');
     setDate(today);
+    setSettleDays(2);
     setShares('');
     setPrice('');
     setFee('');
@@ -162,9 +167,10 @@ export function StocksView({
     setSymbol(trade.symbol);
     setName(trade.name);
     setDate(trade.date);
+    setSettleDays(normalizeStockSettleDays(trade.settleDays));
     setShares(String(trade.shares));
     setPrice(String(trade.price));
-    setFee(trade.fee > 0 ? String(trade.fee) : '');
+    setFee(formatStockFeeTaxInput(trade.fee, trade.tax, trade.side));
     setNote(trade.note ?? '');
     const existingLinkedTx = transactions.find(
       (t) => t.stockTradeId === trade.id && Boolean(t.accountId)
@@ -218,7 +224,7 @@ export function StocksView({
       return;
     }
 
-    const feeValidation = parseOptionalStockFee(fee);
+    const feeValidation = parseStockFeeAndTax(fee, side);
     if (!feeValidation.valid) {
       setFormError(feeValidation.message);
       return;
@@ -229,8 +235,6 @@ export function StocksView({
       return;
     }
 
-    const preservedTax = editingTrade ? editingTrade.tax : 0;
-
     const tradePayload: Omit<StockTrade, 'id' | 'createdAt'> = {
       symbol: sym,
       name: name.trim() || sym,
@@ -239,7 +243,8 @@ export function StocksView({
       shares: sh,
       price: priceValidation.price,
       fee: feeValidation.fee,
-      tax: preservedTax,
+      tax: feeValidation.tax,
+      settleDays: normalizeStockSettleDays(settleDays),
       note: note.trim(),
     };
 
@@ -275,12 +280,14 @@ export function StocksView({
     Number(shares) > 0 && Number(price) > 0
       ? Number(shares) * Number(price)
       : 0;
-  const previewFee = Math.max(0, Number(fee.trim() || '0') || 0);
-  const previewTax = editingTrade ? editingTrade.tax : 0;
+  const parsedFeePreview = parseStockFeeAndTax(fee, side);
+  const previewFee = parsedFeePreview.valid ? parsedFeePreview.fee : 0;
+  const previewTax = parsedFeePreview.valid ? parsedFeePreview.tax : 0;
   const previewSettlement =
     side === 'buy'
       ? previewGross + previewFee + previewTax
       : Math.max(0, previewGross - previewFee - previewTax);
+  const previewSettlementDate = computeSettlementDate(date, settleDays);
 
   return (
     <div className="flex flex-col h-full">
@@ -623,7 +630,9 @@ export function StocksView({
                         className="hover:bg-slate-50/70 dark:hover:bg-zinc-800/30"
                       >
                         <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500 dark:text-zinc-400 whitespace-nowrap">
-                          {t.date}
+                          {t.side === 'dividend'
+                            ? t.date
+                            : `成交 ${t.date} · 交割 ${computeSettlementDate(t.date, t.settleDays ?? 2)}`}
                         </td>
                         <td className="px-4 py-3 text-xs font-semibold whitespace-nowrap">
                           {t.side === 'buy' ? (
@@ -862,31 +871,93 @@ export function StocksView({
                 </div>
               </div>
 
-              {/* Manual Fee Input */}
+              {side !== 'dividend' && (
+                <div>
+                  <span className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1">
+                    交割
+                  </span>
+                  <div
+                    role="radiogroup"
+                    aria-label="交割日設定"
+                    className="grid grid-cols-2 gap-1.5 rounded-lg bg-slate-100 p-1 dark:bg-zinc-800"
+                  >
+                    {([1, 2] as const).map((days) => (
+                      <button
+                        key={days}
+                        type="button"
+                        role="radio"
+                        aria-checked={settleDays === days}
+                        onClick={() => setSettleDays(days)}
+                        className={`py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                          settleDays === days
+                            ? 'bg-white text-slate-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-50'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-zinc-300'
+                        }`}
+                      >
+                        T+{days}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Fee & Tax Combined Input (single fee for dividend) */}
               <div>
                 <label
                   htmlFor="st-fee"
                   className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
                 >
-                  {side === 'dividend' ? '匯費等手續費' : '手續費'}
+                  {side === 'dividend' ? '匯費等手續費' : '手續費＋交易稅'}
                 </label>
                 <input
                   id="st-fee"
-                  type="number"
-                  min="0"
-                  step="any"
+                  type="text"
                   value={fee}
-                  placeholder="0"
+                  placeholder={side === 'dividend' ? '0' : '例如 20+5'}
                   onChange={(e) => setFee(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                 />
                 <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-                  請自行輸入實際手續費（若要把證交稅算進成本，可一併加進此欄）
+                  {side === 'dividend'
+                    ? '請輸入匯費等手續費（僅接受非負數字）'
+                    : '格式:手續費+交易稅,例如 20+5;不需要稅就只填手續費'}
                 </p>
-                {editingTrade && editingTrade.tax > 0 && (
-                  <p className="mt-1 text-xs font-mono text-slate-500 dark:text-zinc-400">
-                    此筆原有證交稅：{formatCurrency(editingTrade.tax)}
-                  </p>
+              </div>
+
+              {/* Cost Preview */}
+              <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 text-xs space-y-1.5 dark:border-zinc-800 dark:bg-zinc-950/60">
+                <div className="flex items-center justify-between text-slate-500 dark:text-zinc-400">
+                  <span>成交金額</span>
+                  <span className="font-mono tabular-nums text-slate-700 dark:text-zinc-200">
+                    {formatCurrency(previewGross)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-slate-500 dark:text-zinc-400">
+                  <span>手續費</span>
+                  <span className="font-mono tabular-nums text-slate-700 dark:text-zinc-200">
+                    {side === 'buy' ? '+' : '-'}
+                    {formatCurrency(previewFee)}
+                  </span>
+                </div>
+                {side !== 'dividend' && (
+                  <div className="flex items-center justify-between text-slate-500 dark:text-zinc-400">
+                    <span>交易稅</span>
+                    <span className="font-mono tabular-nums text-slate-700 dark:text-zinc-200">
+                      {side === 'buy' ? '+' : '-'}
+                      {formatCurrency(previewTax)}
+                    </span>
+                  </div>
+                )}
+                <div className="flex items-center justify-between border-t border-slate-200 pt-1.5 font-semibold text-slate-900 dark:border-zinc-800 dark:text-zinc-100">
+                  <span>合計</span>
+                  <span className="font-mono tabular-nums">
+                    {formatCurrency(previewSettlement)}
+                  </span>
+                </div>
+                {side !== 'dividend' && (
+                  <div className="pt-0.5 font-mono tabular-nums text-slate-500 dark:text-zinc-400">
+                    成交 {date} · 交割 {previewSettlementDate}
+                  </div>
                 )}
               </div>
 
@@ -929,8 +1000,10 @@ export function StocksView({
                         </select>
                         <p className="text-xs text-slate-500 dark:text-zinc-400">
                           {side === 'buy'
-                            ? `將從此帳戶扣款（含手續費）：-${formatCurrency(previewSettlement)}`
-                            : `將入帳至此帳戶（已扣除手續費與稅）：+${formatCurrency(previewSettlement)}`}
+                            ? `將從此帳戶扣款（含手續費與交易稅）：-${formatCurrency(previewSettlement)}（交割日 ${previewSettlementDate}）`
+                            : side === 'sell'
+                              ? `將入帳至此帳戶（已扣除手續費與交易稅）：+${formatCurrency(previewSettlement)}（交割日 ${previewSettlementDate}）`
+                              : `將入帳至此帳戶（已扣除匯費等手續費）：+${formatCurrency(previewSettlement)}（發放日 ${date}）`}
                         </p>
                       </>
                     )}

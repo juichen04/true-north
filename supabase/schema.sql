@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS public.stocks (
   price NUMERIC NOT NULL CHECK (price > 0),
   fee NUMERIC NOT NULL DEFAULT 0 CHECK (fee >= 0),
   tax NUMERIC NOT NULL DEFAULT 0 CHECK (tax >= 0),
+  settle_days INTEGER NOT NULL DEFAULT 2 CHECK (settle_days IN (1, 2)),
   note TEXT DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -288,8 +289,16 @@ ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS shares NUMERIC;
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS price NUMERIC;
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS fee NUMERIC NOT NULL DEFAULT 0;
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS tax NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS settle_days INTEGER NOT NULL DEFAULT 2;
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS note TEXT DEFAULT '';
 ALTER TABLE public.stocks ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+UPDATE public.stocks
+SET settle_days = 2
+WHERE settle_days IS NULL OR settle_days NOT IN (1, 2);
+
+ALTER TABLE public.stocks ALTER COLUMN settle_days SET DEFAULT 2;
+ALTER TABLE public.stocks ALTER COLUMN settle_days SET NOT NULL;
 
 -- 升級 stocks.side CHECK 約束以支援現金股利 ('dividend')
 DO $$
@@ -308,6 +317,25 @@ BEGIN
 
   ALTER TABLE public.stocks
     ADD CONSTRAINT stocks_side_check CHECK (side IN ('buy', 'sell', 'dividend'));
+END $$;
+
+-- 升級 stocks.settle_days CHECK 約束（限定 T+1 或 T+2）
+DO $$
+DECLARE
+  r RECORD;
+BEGIN
+  FOR r IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'public.stocks'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ILIKE '%settle_days%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.stocks DROP CONSTRAINT %I', r.conname);
+  END LOOP;
+
+  ALTER TABLE public.stocks
+    ADD CONSTRAINT stocks_settle_days_check CHECK (settle_days IN (1, 2));
 END $$;
 
 -- stock_prices 補齊欄位

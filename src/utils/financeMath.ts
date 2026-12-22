@@ -3,6 +3,7 @@ import type {
   CategoryKind,
   FinanceCategory,
   StockHolding,
+  StockSide,
   StockTrade,
   Transaction,
 } from '../types/lifeos';
@@ -788,6 +789,108 @@ export function validateStockUnitPrice(
   return { valid: true, price: num };
 }
 
+export const STOCK_FEE_TAX_FORMAT_ERROR = '格式請輸入 手續費 或 手續費+交易稅';
+
+export function normalizeStockSettleDays(value: unknown): 1 | 2 {
+  return Number(value) === 1 ? 1 : 2;
+}
+
+/**
+ * Shifts a YYYY-MM-DD trade execution date forward by `settleDays` business days,
+ * skipping only Saturdays and Sundays.
+ */
+export function computeSettlementDate(
+  tradeDate: string,
+  settleDays: number = 2
+): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(tradeDate.trim());
+  if (!match) return tradeDate;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return tradeDate;
+  }
+
+  let remaining = normalizeStockSettleDays(settleDays);
+  while (remaining > 0) {
+    dt.setUTCDate(dt.getUTCDate() + 1);
+    const weekday = dt.getUTCDay();
+    if (weekday !== 0 && weekday !== 6) {
+      remaining -= 1;
+    }
+  }
+
+  const y = String(dt.getUTCFullYear()).padStart(4, '0');
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function formatStockFeeTaxInput(
+  fee: number,
+  tax: number,
+  side: StockSide = 'buy'
+): string {
+  const safeFee = Number.isFinite(fee) && fee > 0 ? fee : 0;
+  const safeTax = Number.isFinite(tax) && tax > 0 ? tax : 0;
+  if (side === 'dividend') {
+    return safeFee > 0 ? String(safeFee) : '';
+  }
+  if (safeTax > 0) {
+    return `${safeFee}+${safeTax}`;
+  }
+  return safeFee > 0 ? String(safeFee) : '';
+}
+
+export function parseStockFeeAndTax(
+  rawInput: string | number,
+  side: StockSide = 'buy'
+):
+  | { valid: true; fee: number; tax: number }
+  | { valid: false; message: string } {
+  if (side === 'dividend') {
+    const parsed = parseOptionalStockFee(rawInput);
+    if (!parsed.valid) return parsed;
+    return { valid: true, fee: parsed.fee, tax: 0 };
+  }
+
+  const text = (typeof rawInput === 'number' ? String(rawInput) : rawInput).trim();
+  if (!text) {
+    return { valid: true, fee: 0, tax: 0 };
+  }
+
+  const normalized = text.replace(/＋/g, '+');
+  const parts = normalized.split('+');
+  if (parts.length > 2) {
+    return { valid: false, message: STOCK_FEE_TAX_FORMAT_ERROR };
+  }
+
+  const parsedParts: number[] = [];
+  for (const part of parts) {
+    const seg = part.trim();
+    if (!seg || !/^\d+(?:\.\d+)?$/.test(seg)) {
+      return { valid: false, message: STOCK_FEE_TAX_FORMAT_ERROR };
+    }
+    const num = Number(seg);
+    if (!Number.isFinite(num) || num < 0) {
+      return { valid: false, message: STOCK_FEE_TAX_FORMAT_ERROR };
+    }
+    parsedParts.push(num);
+  }
+
+  return {
+    valid: true,
+    fee: parsedParts[0] ?? 0,
+    tax: parsedParts[1] ?? 0,
+  };
+}
+
 export function parseOptionalStockFee(
   rawFee: string | number
 ): { valid: true; fee: number } | { valid: false; message: string } {
@@ -865,7 +968,7 @@ export function createLinkedStockTransactionPayload(
   trade: Pick<
     StockTrade,
     'symbol' | 'name' | 'date' | 'side' | 'shares' | 'price' | 'fee' | 'tax'
-  > & { id?: string },
+  > & { id?: string; settleDays?: 1 | 2 },
   accountId: string
 ): Omit<Transaction, 'id' | 'createdAt'> | null {
   if (!accountId) return null;
@@ -875,19 +978,21 @@ export function createLinkedStockTransactionPayload(
   const sym = trade.symbol.trim().toUpperCase();
   const label = trade.name?.trim() ? `${sym} ${trade.name.trim()}` : sym;
   const stockTradeField = trade.id ? { stockTradeId: trade.id } : {};
+  const settlementDate = computeSettlementDate(trade.date, trade.settleDays ?? 2);
 
   if (trade.side === 'buy') {
     const amount = Math.round((gross + fee + tax) * 100) / 100;
     if (amount <= 0) return null;
+    const costNote = tax > 0 ? `含手續費 ${fee}、稅 ${tax}` : `含手續費 ${fee}`;
     return {
-      date: trade.date,
+      date: settlementDate,
       type: 'expense',
       amount,
       fee: 0,
       accountId,
       ...stockTradeField,
       category: '投資交易',
-      note: `${label} 買入 ${trade.shares} 股 @ ${trade.price}（含手續費 ${fee}）`,
+      note: `${label} 買入 ${trade.shares} 股 @ ${trade.price}（${costNote}）`,
     };
   }
 
@@ -895,7 +1000,7 @@ export function createLinkedStockTransactionPayload(
     const amount = Math.round((gross - fee - tax) * 100) / 100;
     if (amount <= 0) return null;
     return {
-      date: trade.date,
+      date: settlementDate,
       type: 'income',
       amount,
       fee: 0,

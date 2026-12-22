@@ -30,6 +30,7 @@ import {
   BALANCE_ADJUSTMENT_CATEGORY,
   computeFinanceSummary,
   computeIncomeBreakdown,
+  computeSettlementDate,
   computeStockPortfolio,
   createBalanceAdjustmentPayload,
   createDefaultCategories,
@@ -42,13 +43,16 @@ import {
   deleteStockTradeWithLinkedLocal,
   ensureDefaultCategories,
   formatCurrency,
+  formatStockFeeTaxInput,
   getCategoryChartColor,
   getSortedCategoriesByKind,
   INITIAL_BALANCE_CATEGORY,
   isDeletedAccountTransaction,
   parseOptionalStockFee,
+  parseStockFeeAndTax,
   renameCategoryWithTransactionsLocal,
   reorderCategoryLocal,
+  STOCK_FEE_TAX_FORMAT_ERROR,
   STOCK_TRADE_CATEGORY,
   updateStockTradeWithLinkedLocal,
   validateCategoryName,
@@ -1373,7 +1377,7 @@ test('createLinkedStockTransactionPayload calculates gross +/- fees & tax and re
       'sec-acc'
     ),
     {
-      date: '2026-12-01',
+      date: '2026-12-03', // 2026-12-01 (Tue) + T+2 business days
       type: 'expense',
       amount: 100085,
       fee: 0,
@@ -1398,7 +1402,7 @@ test('createLinkedStockTransactionPayload calculates gross +/- fees & tax and re
       'sec-acc'
     ),
     {
-      date: '2026-12-05',
+      date: '2026-12-08', // 2026-12-05 (Sat) + T+2 business days -> Tue
       type: 'income',
       amount: 189648,
       fee: 0,
@@ -1432,6 +1436,118 @@ test('createLinkedStockTransactionPayload calculates gross +/- fees & tax and re
       note: '0056 元大高股息 現金股利（2000 股 × 1.07）',
     }
   );
+});
+
+test('parseStockFeeAndTax and formatStockFeeTaxInput handle single values, a+b, fullwidth plus, blanks, and invalid formats', () => {
+  assert.deepEqual(parseStockFeeAndTax('20', 'buy'), { valid: true, fee: 20, tax: 0 });
+  assert.deepEqual(parseStockFeeAndTax('20+5', 'sell'), { valid: true, fee: 20, tax: 5 });
+  assert.deepEqual(parseStockFeeAndTax('20＋5', 'sell'), { valid: true, fee: 20, tax: 5 });
+  assert.deepEqual(parseStockFeeAndTax('  20 ＋  5  ', 'buy'), { valid: true, fee: 20, tax: 5 });
+  assert.deepEqual(parseStockFeeAndTax('', 'buy'), { valid: true, fee: 0, tax: 0 });
+  assert.deepEqual(parseStockFeeAndTax('   ', 'sell'), { valid: true, fee: 0, tax: 0 });
+
+  assert.deepEqual(parseStockFeeAndTax('20+5+1', 'buy'), {
+    valid: false,
+    message: STOCK_FEE_TAX_FORMAT_ERROR,
+  });
+  assert.deepEqual(parseStockFeeAndTax('-1', 'buy'), {
+    valid: false,
+    message: STOCK_FEE_TAX_FORMAT_ERROR,
+  });
+  assert.deepEqual(parseStockFeeAndTax('20+-5', 'sell'), {
+    valid: false,
+    message: STOCK_FEE_TAX_FORMAT_ERROR,
+  });
+  assert.deepEqual(parseStockFeeAndTax('20+', 'buy'), {
+    valid: false,
+    message: STOCK_FEE_TAX_FORMAT_ERROR,
+  });
+  assert.deepEqual(parseStockFeeAndTax('+5', 'sell'), {
+    valid: false,
+    message: STOCK_FEE_TAX_FORMAT_ERROR,
+  });
+  assert.deepEqual(parseStockFeeAndTax('abc', 'buy'), {
+    valid: false,
+    message: STOCK_FEE_TAX_FORMAT_ERROR,
+  });
+
+  // Dividend accepts single non-negative number only
+  assert.deepEqual(parseStockFeeAndTax('10', 'dividend'), { valid: true, fee: 10, tax: 0 });
+  assert.equal(parseStockFeeAndTax('10+5', 'dividend').valid, false);
+  assert.equal(parseStockFeeAndTax('-1', 'dividend').valid, false);
+
+  // Legacy edit formatting
+  assert.equal(formatStockFeeTaxInput(20, 5, 'sell'), '20+5');
+  assert.equal(formatStockFeeTaxInput(20, 0, 'buy'), '20');
+  assert.equal(formatStockFeeTaxInput(0, 5, 'sell'), '0+5');
+  assert.equal(formatStockFeeTaxInput(0, 0, 'buy'), '');
+  assert.equal(formatStockFeeTaxInput(10, 0, 'dividend'), '10');
+});
+
+test('computeSettlementDate skips only weekends and linked transactions sync date on settleDays or trade date update', () => {
+  // Friday 2026-12-25
+  assert.equal(computeSettlementDate('2026-12-25', 1), '2026-12-28'); // Monday
+  assert.equal(computeSettlementDate('2026-12-25', 2), '2026-12-29'); // Tuesday
+  // Saturday 2026-12-26
+  assert.equal(computeSettlementDate('2026-12-26', 1), '2026-12-28'); // Monday
+  assert.equal(computeSettlementDate('2026-12-26', 2), '2026-12-29'); // Tuesday
+  // Sunday 2026-12-27
+  assert.equal(computeSettlementDate('2026-12-27', 1), '2026-12-28'); // Monday
+  assert.equal(computeSettlementDate('2026-12-27', 2), '2026-12-29'); // Tuesday
+
+  // Linked transaction date syncing without duplication
+  const initialAccounts: Account[] = [
+    { id: 'sec', name: '投資證券', type: '投資證券', balance: 500000, currency: 'TWD' },
+  ];
+  const trade: StockTrade = {
+    id: 'st-settle',
+    symbol: '2330',
+    name: '台積電',
+    date: '2026-12-25', // Friday
+    side: 'buy',
+    shares: 10,
+    price: 1000,
+    fee: 20,
+    tax: 5,
+    settleDays: 2,
+    createdAt: '2026-12-25T09:00:00Z',
+  };
+  const payload = createLinkedStockTransactionPayload(trade, 'sec');
+  assert.ok(payload);
+  assert.equal(payload.date, '2026-12-29');
+  assert.equal(payload.amount, 10025);
+  assert.equal(payload.note, '2330 台積電 買入 10 股 @ 1000（含手續費 20、稅 5）');
+
+  const initialTx: Transaction = {
+    ...payload,
+    id: 'tx-settle-1',
+    stockTradeId: 'st-settle',
+    createdAt: '2026-12-25T09:00:01Z',
+  };
+  let state = addStockTradeWithLinkedLocal(
+    { accounts: initialAccounts, transactions: [], stockTrades: [] },
+    trade,
+    initialTx
+  );
+  assert.equal(state.transactions.length, 1);
+  assert.equal(state.transactions[0].date, '2026-12-29');
+
+  // Switch settleDays 2 -> 1 (in-place update, no duplicate)
+  state = updateStockTradeWithLinkedLocal(state, { ...trade, settleDays: 1 }, 'sec');
+  assert.equal(state.transactions.length, 1);
+  assert.equal(state.transactions[0].id, 'tx-settle-1');
+  assert.equal(state.transactions[0].date, '2026-12-28');
+
+  // Change trade date to Saturday 2026-12-26 with T+2 -> Tuesday 2026-12-29
+  state = updateStockTradeWithLinkedLocal(
+    state,
+    { ...trade, date: '2026-12-26', settleDays: 2 },
+    'sec'
+  );
+  assert.equal(state.transactions.length, 1);
+  assert.equal(state.transactions[0].id, 'tx-settle-1');
+  assert.equal(state.transactions[0].date, '2026-12-29');
+  assert.equal(state.accounts[0].balance, 489975);
 });
 
 test('editing a transaction in local mode accurately reverses old impact and applies updated account/type/amount', () => {
