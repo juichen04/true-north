@@ -1,5 +1,6 @@
 import type {
   Account,
+  AccountType,
   CategoryKind,
   FinanceCategory,
   StockHolding,
@@ -8,6 +9,7 @@ import type {
   StockSide,
   StockTrade,
   Transaction,
+  TransactionType,
 } from '../types/lifeos';
 
 export const PRESET_CURRENCIES = ['TWD', 'USD', 'JPY', 'HKD', 'CNY', 'EUR'] as const;
@@ -3157,4 +3159,547 @@ export function computeStockTradePeriodStats(
     byCurrency,
   };
 }
+
+export interface LinkedStockDateInfo {
+  tradeDate: string;
+  settlementDate: string;
+  hasSettleDays: boolean;
+  tradeSettleText: string | null;
+  isStaleDate: boolean;
+}
+
+export interface MergedDayTradeRawLeg {
+  id: string;
+  date: string;
+  side: 'buy' | 'sell';
+  symbol: string;
+  name: string;
+  shares: number;
+  price: number;
+  fee: number;
+  tax: number;
+  amount: number;
+  currency: string;
+  note?: string;
+  dateInfo: LinkedStockDateInfo | null;
+  canEdit: false;
+  canDelete: false;
+  readOnly: true;
+}
+
+export type TransactionDisplayRow =
+  | {
+      kind: 'transaction';
+      id: string;
+      date: string;
+      sortCreatedAt: string;
+      type: TransactionType;
+      category: string;
+      tx: Transaction;
+      displayAmount: number;
+      excludedDayTradeAmount: number;
+      isDayTradeRemainder: boolean;
+      remainderShares?: number;
+      originalShares?: number;
+      stockDateInfo: LinkedStockDateInfo | null;
+      canEdit: true;
+      canDelete: true;
+    }
+  | {
+      kind: 'merged-daytrade';
+      id: string;
+      date: string;
+      sortCreatedAt: string;
+      type: 'income' | 'expense';
+      category: string;
+      symbol: string;
+      name: string;
+      matchedShares: number;
+      signedNetPnL: number;
+      amount: number;
+      currency: string;
+      accountId: string | null;
+      accountName?: string;
+      accountIds: string[];
+      accountLabels: string[];
+      displayTitle: string;
+      tradeSettleText: string | null;
+      hasStaleDate: boolean;
+      rawLegs: MergedDayTradeRawLeg[];
+      canEdit: false;
+      canDelete: false;
+    };
+
+/**
+ * Inspects a linked transaction's date against its source stock trade's execution & settlement dates.
+ * Does not mutate any transaction data; used purely for display labels & stale-date indicators.
+ */
+export function getLinkedStockDateInfo(
+  tx: Pick<Transaction, 'date' | 'stockTradeId'>,
+  stockById: ReadonlyMap<string, StockTrade>
+): LinkedStockDateInfo | null {
+  if (!tx.stockTradeId) return null;
+  const trade = stockById.get(tx.stockTradeId);
+  if (!trade || trade.side === 'dividend' || !trade.date) return null;
+
+  const hasSettleDays =
+    trade.settleDays != null && Number.isFinite(Number(trade.settleDays));
+  const settlementDate = computeSettlementDate(trade.date, trade.settleDays ?? 2);
+  return {
+    tradeDate: trade.date,
+    settlementDate,
+    hasSettleDays,
+    tradeSettleText: hasSettleDays
+      ? `成交 ${trade.date} · 交割 ${settlementDate}`
+      : null,
+    isStaleDate: tx.date !== settlementDate,
+  };
+}
+
+/**
+ * Builds display-only transaction rows for FinanceView and AccountDetailView.
+ * - Groups day-trade linked transactions (excludedRatio > 0) by (symbol, trade.date, currency)
+ *   using the stock trade execution date (`stocks.date`), NOT `tx.date`.
+ * - Merges same-day buy & sell into one read-only '當沖淨損益' row (expandable to inspect raw legs).
+ * - Preserves unmatched excess shares and cross-day/regular transactions as normal editable rows.
+ * - Leaves account balances, summary totals, and chart breakdowns completely untouched.
+ */
+export function buildTransactionDisplayRows(params: {
+  transactions: Transaction[];
+  stockTrades: StockTrade[];
+  dayTradeExclusions?: ReadonlyMap<string, number>;
+  dayTradeRemainderTxIds?: ReadonlySet<string>;
+  accountCurrencyMap?: ReadonlyMap<string, string>;
+  accountNameMap?: ReadonlyMap<string, string>;
+}): TransactionDisplayRow[] {
+  const {
+    transactions,
+    stockTrades,
+    accountCurrencyMap,
+    accountNameMap,
+  } = params;
+
+  const exclusions =
+    params.dayTradeExclusions ?? computeDayTradeExclusions(stockTrades);
+  const remainderTxIds =
+    params.dayTradeRemainderTxIds ??
+    buildDayTradeRemainderTxIds(transactions, stockTrades);
+
+  const stockById = new Map<string, StockTrade>();
+  const stockBuckets = new Map<
+    string,
+    { date: string; symbol: string; name: string; currency: string; buys: StockTrade[]; sells: StockTrade[] }
+  >();
+
+  for (const st of stockTrades) {
+    stockById.set(st.id, st);
+    if (st.side !== 'buy' && st.side !== 'sell') continue;
+    if (!st.date || !st.symbol) continue;
+    const sym = st.symbol.trim().toUpperCase();
+    const cur = normalizeCurrencyCode(st.currency);
+    const key = `${st.date}\u0000${sym}\u0000${cur}`;
+    const bucket = stockBuckets.get(key) ?? {
+      date: st.date,
+      symbol: sym,
+      name: st.name?.trim() || sym,
+      currency: cur,
+      buys: [],
+      sells: [],
+    };
+    if (st.name?.trim() && bucket.name === bucket.symbol) {
+      bucket.name = st.name.trim();
+    }
+    if (st.side === 'buy') bucket.buys.push(st);
+    else bucket.sells.push(st);
+    stockBuckets.set(key, bucket);
+  }
+
+  const candidateGroups = new Map<string, Transaction[]>();
+  const normalRows: TransactionDisplayRow[] = [];
+
+  for (const tx of transactions) {
+    const stockDateInfo = getLinkedStockDateInfo(tx, stockById);
+
+    if (remainderTxIds.has(tx.id)) {
+      normalRows.push({
+        kind: 'transaction',
+        id: tx.id,
+        date: tx.date,
+        sortCreatedAt: tx.createdAt || '',
+        type: tx.type,
+        category: tx.category,
+        tx,
+        displayAmount: tx.amount,
+        excludedDayTradeAmount: 0,
+        isDayTradeRemainder: true,
+        stockDateInfo,
+        canEdit: true,
+        canDelete: true,
+      });
+      continue;
+    }
+
+    const trade = tx.stockTradeId ? stockById.get(tx.stockTradeId) : undefined;
+    const ratio = trade ? exclusions.get(trade.id) ?? 0 : 0;
+
+    if (
+      trade &&
+      (trade.side === 'buy' || trade.side === 'sell') &&
+      ratio > 0 &&
+      trade.date &&
+      trade.symbol
+    ) {
+      const sym = trade.symbol.trim().toUpperCase();
+      const cur = normalizeCurrencyCode(trade.currency);
+      const key = `${trade.date}\u0000${sym}\u0000${cur}`;
+      const list = candidateGroups.get(key) ?? [];
+      list.push(tx);
+      candidateGroups.set(key, list);
+      continue;
+    }
+
+    normalRows.push({
+      kind: 'transaction',
+      id: tx.id,
+      date: tx.date,
+      sortCreatedAt: tx.createdAt || '',
+      type: tx.type,
+      category: tx.category,
+      tx,
+      displayAmount: tx.amount,
+      excludedDayTradeAmount: 0,
+      isDayTradeRemainder: false,
+      stockDateInfo,
+      canEdit: true,
+      canDelete: true,
+    });
+  }
+
+  const mergedAndExcessRows: TransactionDisplayRow[] = [];
+
+  for (const [key, groupTxs] of candidateGroups.entries()) {
+    const bucket = stockBuckets.get(key);
+    const hasBuyLinked = groupTxs.some(
+      (tx) =>
+        tx.category !== DAY_TRADE_PNL_CATEGORY &&
+        stockById.get(tx.stockTradeId ?? '')?.side === 'buy'
+    );
+    const hasSellLinked = groupTxs.some(
+      (tx) =>
+        tx.category !== DAY_TRADE_PNL_CATEGORY &&
+        stockById.get(tx.stockTradeId ?? '')?.side === 'sell'
+    );
+    const hasDayTradePnlTx = groupTxs.some(
+      (tx) => tx.category === DAY_TRADE_PNL_CATEGORY
+    );
+
+    const canMerge =
+      Boolean(bucket) &&
+      (bucket?.buys.length ?? 0) > 0 &&
+      (bucket?.sells.length ?? 0) > 0 &&
+      (hasDayTradePnlTx || (hasBuyLinked && hasSellLinked));
+
+    if (!canMerge || !bucket) {
+      for (const tx of groupTxs) {
+        normalRows.push({
+          kind: 'transaction',
+          id: tx.id,
+          date: tx.date,
+          sortCreatedAt: tx.createdAt || '',
+          type: tx.type,
+          category: tx.category,
+          tx,
+          displayAmount: tx.amount,
+          excludedDayTradeAmount: getDayTradeExcludedAmount(
+            tx,
+            exclusions,
+            remainderTxIds
+          ),
+          isDayTradeRemainder: false,
+          stockDateInfo: getLinkedStockDateInfo(tx, stockById),
+          canEdit: true,
+          canDelete: true,
+        });
+      }
+      continue;
+    }
+
+    let totalBuyShares = 0;
+    let totalBuyGross = 0;
+    let totalBuyCost = 0;
+    for (const b of bucket.buys) {
+      totalBuyShares += b.shares;
+      totalBuyGross += b.shares * b.price;
+      totalBuyCost += (b.fee ?? 0) + (b.tax ?? 0);
+    }
+
+    let totalSellShares = 0;
+    let totalSellGross = 0;
+    let totalSellCost = 0;
+    for (const s of bucket.sells) {
+      totalSellShares += s.shares;
+      totalSellGross += s.shares * s.price;
+      totalSellCost += (s.fee ?? 0) + (s.tax ?? 0);
+    }
+
+    const matchedShares = Math.min(totalBuyShares, totalSellShares);
+    if (matchedShares <= 0 || totalBuyShares <= 0 || totalSellShares <= 0) {
+      for (const tx of groupTxs) {
+        normalRows.push({
+          kind: 'transaction',
+          id: tx.id,
+          date: tx.date,
+          sortCreatedAt: tx.createdAt || '',
+          type: tx.type,
+          category: tx.category,
+          tx,
+          displayAmount: tx.amount,
+          excludedDayTradeAmount: 0,
+          isDayTradeRemainder: false,
+          stockDateInfo: getLinkedStockDateInfo(tx, stockById),
+          canEdit: true,
+          canDelete: true,
+        });
+      }
+      continue;
+    }
+
+    const avgBuyPrice = totalBuyGross / totalBuyShares;
+    const avgSellPrice = totalSellGross / totalSellShares;
+    const matchedFees =
+      totalBuyCost * (matchedShares / totalBuyShares) +
+      totalSellCost * (matchedShares / totalSellShares);
+
+    const repTx = groupTxs[0];
+    const displayCurrency = accountCurrencyMap
+      ? normalizeCurrencyCode(
+          repTx.accountId
+            ? accountCurrencyMap.get(repTx.accountId)
+            : bucket.currency
+        )
+      : bucket.currency;
+
+    let effectiveFxRate = 1;
+    if (bucket.currency !== displayCurrency) {
+      const candidateFx = [...bucket.buys, ...bucket.sells].find(
+        (t) => t.fxRate != null && Number.isFinite(t.fxRate) && t.fxRate > 0
+      )?.fxRate;
+      if (candidateFx) effectiveFxRate = candidateFx;
+    }
+
+    const rawNetPnL =
+      matchedShares * (avgSellPrice - avgBuyPrice) - matchedFees;
+    const signedNetPnL = roundMoney2(rawNetPnL * effectiveFxRate);
+    const isIncome = signedNetPnL >= 0;
+
+    const labelPrefix =
+      bucket.name && bucket.name !== bucket.symbol
+        ? `${bucket.symbol} ${bucket.name}`
+        : bucket.symbol;
+    const displayTitle = `${labelPrefix} 當沖淨損益 · 配對 ${matchedShares} 股`;
+
+    const allGroupTrades = [...bucket.buys, ...bucket.sells].sort(
+      compareStockTradesChronologically
+    );
+    const hasSettleDays = allGroupTrades.some(
+      (t) => t.settleDays != null && Number.isFinite(Number(t.settleDays))
+    );
+    const firstTrade = allGroupTrades[0];
+    const groupSettlementDate = computeSettlementDate(
+      bucket.date,
+      firstTrade?.settleDays ?? 2
+    );
+    const tradeSettleText = hasSettleDays
+      ? `成交 ${bucket.date} · 交割 ${groupSettlementDate}`
+      : null;
+
+    let hasStaleDate = false;
+    const txByStockTradeId = new Map<string, Transaction[]>();
+    for (const tx of groupTxs) {
+      const info = getLinkedStockDateInfo(tx, stockById);
+      if (info?.isStaleDate) hasStaleDate = true;
+      if (tx.stockTradeId) {
+        const list = txByStockTradeId.get(tx.stockTradeId) ?? [];
+        list.push(tx);
+        txByStockTradeId.set(tx.stockTradeId, list);
+      }
+    }
+
+    const rawLegs: MergedDayTradeRawLeg[] = [];
+    if (hasBuyLinked || hasSellLinked) {
+      const sortedLegTxs = groupTxs
+        .filter((tx) => tx.category !== DAY_TRADE_PNL_CATEGORY)
+        .slice()
+        .sort((a, b) => {
+          const stA = stockById.get(a.stockTradeId ?? '');
+          const stB = stockById.get(b.stockTradeId ?? '');
+          if (stA && stB) {
+            const cmp = compareStockTradesChronologically(stA, stB);
+            if (cmp !== 0) return cmp;
+          }
+          return (a.createdAt || '').localeCompare(b.createdAt || '');
+        });
+
+      for (const tx of sortedLegTxs) {
+        const st = stockById.get(tx.stockTradeId ?? '');
+        if (!st || (st.side !== 'buy' && st.side !== 'sell')) continue;
+        const legCur = accountCurrencyMap
+          ? normalizeCurrencyCode(
+              tx.accountId ? accountCurrencyMap.get(tx.accountId) : st.currency
+            )
+          : normalizeCurrencyCode(st.currency);
+        rawLegs.push({
+          id: tx.id,
+          date: tx.date,
+          side: st.side,
+          symbol: st.symbol.trim().toUpperCase(),
+          name: st.name?.trim() || st.symbol.trim().toUpperCase(),
+          shares: st.shares,
+          price: st.price,
+          fee: st.fee ?? 0,
+          tax: st.tax ?? 0,
+          amount: tx.amount,
+          currency: legCur,
+          note: tx.note,
+          dateInfo: getLinkedStockDateInfo(tx, stockById),
+          canEdit: false,
+          canDelete: false,
+          readOnly: true,
+        });
+      }
+    } else {
+      for (const st of allGroupTrades) {
+        if (st.side !== 'buy' && st.side !== 'sell') continue;
+        const linkedForTrade = txByStockTradeId.get(st.id)?.[0];
+        const expectedDate = computeSettlementDate(st.date, st.settleDays ?? 2);
+        const legDate = linkedForTrade?.date ?? expectedDate;
+        const gross = st.shares * st.price;
+        const cost = (st.fee ?? 0) + (st.tax ?? 0);
+        const rawLegAmt = st.side === 'buy' ? gross + cost : Math.max(0, gross - cost);
+        const legAmount = roundMoney2(rawLegAmt * effectiveFxRate);
+        const dateInfo: LinkedStockDateInfo = {
+          tradeDate: st.date,
+          settlementDate: expectedDate,
+          hasSettleDays:
+            st.settleDays != null && Number.isFinite(Number(st.settleDays)),
+          tradeSettleText:
+            st.settleDays != null
+              ? `成交 ${st.date} · 交割 ${expectedDate}`
+              : null,
+          isStaleDate: legDate !== expectedDate,
+        };
+        if (dateInfo.isStaleDate) hasStaleDate = true;
+        rawLegs.push({
+          id: st.id,
+          date: legDate,
+          side: st.side,
+          symbol: st.symbol.trim().toUpperCase(),
+          name: st.name?.trim() || st.symbol.trim().toUpperCase(),
+          shares: st.shares,
+          price: st.price,
+          fee: st.fee ?? 0,
+          tax: st.tax ?? 0,
+          amount: legAmount,
+          currency: displayCurrency,
+          note: st.note || undefined,
+          dateInfo,
+          canEdit: false,
+          canDelete: false,
+          readOnly: true,
+        });
+      }
+    }
+
+    const accountIdSet = new Set<string>();
+    const accountLabels: string[] = [];
+    const seenLabel = new Set<string>();
+    for (const tx of groupTxs) {
+      if (tx.accountId) accountIdSet.add(tx.accountId);
+      const active = tx.accountId ? accountNameMap?.get(tx.accountId) : undefined;
+      const label = active
+        ? active
+        : tx.accountName
+        ? `${tx.accountName}(已刪除)`
+        : '已刪除帳戶';
+      if (!seenLabel.has(label)) {
+        seenLabel.add(label);
+        accountLabels.push(label);
+      }
+    }
+
+    const sortCreatedAt = groupTxs.reduce(
+      (max, tx) =>
+        (tx.createdAt || '') > max ? tx.createdAt || '' : max,
+      ''
+    );
+
+    mergedAndExcessRows.push({
+      kind: 'merged-daytrade',
+      id: `merged-dt:${bucket.date}:${bucket.symbol}:${bucket.currency}`,
+      date: bucket.date,
+      sortCreatedAt,
+      type: isIncome ? 'income' : 'expense',
+      category: DAY_TRADE_PNL_CATEGORY,
+      symbol: bucket.symbol,
+      name: bucket.name,
+      matchedShares,
+      signedNetPnL,
+      amount: Math.abs(signedNetPnL),
+      currency: displayCurrency,
+      accountId: repTx.accountId,
+      accountName: repTx.accountName,
+      accountIds: Array.from(accountIdSet),
+      accountLabels,
+      displayTitle,
+      tradeSettleText,
+      hasStaleDate,
+      rawLegs,
+      canEdit: false,
+      canDelete: false,
+    });
+
+    // Emit separate independent normal row(s) for any unmatched excess shares on legacy full-leg transactions.
+    for (const tx of groupTxs) {
+      if (tx.category === DAY_TRADE_PNL_CATEGORY) continue;
+      const trade = tx.stockTradeId ? stockById.get(tx.stockTradeId) : undefined;
+      if (!trade) continue;
+      const tradeRatio = exclusions.get(trade.id) ?? 0;
+      if (tradeRatio >= 1 - 1e-9) continue;
+
+      const remainingAmount = getEffectiveTransactionAmount(
+        tx,
+        exclusions,
+        remainderTxIds
+      );
+      if (remainingAmount <= 0) continue;
+
+      const remShares = roundShares6(trade.shares * (1 - tradeRatio));
+      const excludedAmount = Math.max(0, roundMoney2(tx.amount - remainingAmount));
+
+      mergedAndExcessRows.push({
+        kind: 'transaction',
+        id: `${tx.id}__remainder`,
+        date: tx.date,
+        sortCreatedAt: tx.createdAt || '',
+        type: tx.type,
+        category: tx.category,
+        tx,
+        displayAmount: remainingAmount,
+        excludedDayTradeAmount: excludedAmount,
+        isDayTradeRemainder: true,
+        remainderShares: remShares > 0 ? remShares : undefined,
+        originalShares: trade.shares,
+        stockDateInfo: getLinkedStockDateInfo(tx, stockById),
+        canEdit: true,
+        canDelete: true,
+      });
+    }
+  }
+
+  return [...normalRows, ...mergedAndExcessRows].sort((a, b) => {
+    if (a.date !== b.date) return b.date.localeCompare(a.date);
+    return b.sortCreatedAt.localeCompare(a.sortCreatedAt);
+  });
+}
+
 

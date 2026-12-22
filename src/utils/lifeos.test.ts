@@ -6,6 +6,8 @@ import {
   CategoryDetailRowActions,
   triggerDetailRowEdit,
 } from '../components/ExpenseDonutCard';
+import { AccountDetailView } from '../components/AccountDetailView';
+import { FinanceView } from '../components/FinanceView';
 import { StocksView } from '../components/StocksView';
 import { TimeBlockModal } from '../components/TimeBlockModal';
 import { TimeboxingView } from '../components/TimeboxingView';
@@ -46,6 +48,7 @@ import {
   buildDayTradeRemainderTxIds,
   buildStockPriceKey,
   buildStockTradeAvailableMonths,
+  buildTransactionDisplayRows,
   compareStockTradesChronologically,
   computeAccountMonthlyStats,
   computeDayTradeExclusions,
@@ -81,6 +84,7 @@ import {
   getCategoryChartColor,
   getDayTradeExcludedAmount,
   getEffectiveTransactionAmount,
+  getLinkedStockDateInfo,
   getMarketDefaults,
   getSortedCategoriesByKind,
   getTimeBlockCategoryColor,
@@ -5987,8 +5991,10 @@ test('transfer countsAsCashflow rules: bank-to-bank, credit card repayment defau
   );
 
   // Balances still update identically whether countsAsCashflow is false or true
-  const balFalse = applyTransactionToAccounts(accounts, { ...ccRepayDefault, countsAsCashflow: false }, 1);
-  const balTrue = applyTransactionToAccounts(accounts, { ...ccRepayDefault, countsAsCashflow: true }, 1);
+  const txCountsFalse: Transaction = { ...ccRepayDefault, countsAsCashflow: false };
+  const txCountsTrue: Transaction = { ...ccRepayDefault, countsAsCashflow: true };
+  const balFalse = applyTransactionToAccounts(accounts, txCountsFalse, 1);
+  const balTrue = applyTransactionToAccounts(accounts, txCountsTrue, 1);
   assert.deepEqual(balFalse, balTrue);
   assert.equal(balFalse.find((a) => a.id === 'bank-a')!.balance, 50000 - 3010);
   assert.equal(balFalse.find((a) => a.id === 'cc-1')!.balance, -5000 + 3000);
@@ -6105,6 +6111,411 @@ test('transfer countsAsCashflow rules: bank-to-bank, credit card repayment defau
   assert.equal(outColorAlone, getCategoryChartColor(TRANSFER_OUT_CATEGORY));
   assert.equal(inColorAlone, getCategoryChartColor(TRANSFER_IN_CATEGORY));
 });
+
+test('stock-linked transaction display merges same-day trades, preserves remainders & balances, and shows stale date badge', () => {
+  const secAcc: Account = {
+    id: 'sec-1',
+    name: '永豐證券戶',
+    type: '投資證券',
+    balance: 100000,
+    currency: 'TWD',
+  };
+  const accountCurrencyMap = new Map<string, string>([['sec-1', 'TWD']]);
+  const accountNameMap = new Map<string, string>([['sec-1', '永豐證券戶']]);
+
+  // 1. Same-day buy 1000 @ 50 (fee 71), sell 1000 @ 52 (fee 74 + tax 78 = 152) -> net = 2000 - 223 = +1777
+  const dtBuy: StockTrade = {
+    id: 'st-dt-b1',
+    symbol: '2344',
+    name: '華邦電',
+    date: '2026-12-10',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'buy',
+    shares: 1000,
+    price: 50,
+    fee: 71,
+    tax: 0,
+    createdAt: '2026-12-10T01:00:00Z',
+  };
+  const dtSell: StockTrade = {
+    id: 'st-dt-s1',
+    symbol: '2344',
+    name: '華邦電',
+    date: '2026-12-10',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'sell',
+    shares: 1000,
+    price: 52,
+    fee: 74,
+    tax: 78,
+    createdAt: '2026-12-10T02:00:00Z',
+  };
+  const dtBuyTx: Transaction = {
+    id: 'tx-dt-b1',
+    date: '2026-12-14',
+    type: 'expense',
+    amount: 50071,
+    accountId: 'sec-1',
+    stockTradeId: 'st-dt-b1',
+    category: '投資交易',
+    createdAt: '2026-12-10T01:00:01Z',
+  };
+  const dtSellTx: Transaction = {
+    id: 'tx-dt-s1',
+    date: '2026-12-14',
+    type: 'income',
+    amount: 51848,
+    accountId: 'sec-1',
+    stockTradeId: 'st-dt-s1',
+    category: '投資交易',
+    createdAt: '2026-12-10T02:00:01Z',
+  };
+
+  const rows1 = buildTransactionDisplayRows({
+    transactions: [dtBuyTx, dtSellTx],
+    stockTrades: [dtBuy, dtSell],
+    accountCurrencyMap,
+    accountNameMap,
+  });
+  assert.equal(rows1.length, 1);
+  assert.equal(rows1[0].kind, 'merged-daytrade');
+  if (rows1[0].kind === 'merged-daytrade') {
+    assert.equal(rows1[0].date, '2026-12-10');
+    assert.equal(rows1[0].type, 'income');
+    assert.equal(rows1[0].signedNetPnL, 1777);
+    assert.equal(rows1[0].amount, 1777);
+    assert.equal(rows1[0].displayTitle, '2344 華邦電 當沖淨損益 · 配對 1000 股');
+    assert.equal(rows1[0].tradeSettleText, '成交 2026-12-10 · 交割 2026-12-14');
+    assert.equal(rows1[0].hasStaleDate, false);
+    assert.equal(rows1[0].canEdit, false);
+    assert.equal(rows1[0].canDelete, false);
+    assert.equal(rows1[0].rawLegs.length, 2);
+    assert.equal(rows1[0].rawLegs.every((l) => l.readOnly && !l.canEdit && !l.canDelete), true);
+  }
+
+  // Same-day losing trade -> expense (red) sign
+  const loseSell: StockTrade = {
+    ...dtSell,
+    id: 'st-lose-s',
+    date: '2026-12-11',
+    price: 48,
+    fee: 68,
+    tax: 72,
+  };
+  const loseBuy: StockTrade = {
+    ...dtBuy,
+    id: 'st-lose-b',
+    date: '2026-12-11',
+    price: 50,
+    fee: 71,
+  };
+  const loseRows = buildTransactionDisplayRows({
+    transactions: [
+      { ...dtBuyTx, id: 'tx-lose-b', stockTradeId: 'st-lose-b', date: '2026-12-15' },
+      { ...dtSellTx, id: 'tx-lose-s', stockTradeId: 'st-lose-s', date: '2026-12-15', amount: 47860 },
+    ],
+    stockTrades: [loseBuy, loseSell],
+    accountCurrencyMap,
+    accountNameMap,
+  });
+  assert.equal(loseRows.length, 1);
+  if (loseRows[0].kind === 'merged-daytrade') {
+    // net = 1000 * (48 - 50) - (71 + 68 + 72) = -2000 - 211 = -2211
+    assert.equal(loseRows[0].type, 'expense');
+    assert.equal(loseRows[0].signedNetPnL, -2211);
+    assert.equal(loseRows[0].amount, 2211);
+  }
+
+  // 2. Buy 4000 @ 50 (fee 200), Sell 3000 @ 52 (fee 150, tax 150) -> 3000 merged + 1000 remainder
+  const asymBuy: StockTrade = {
+    id: 'st-asym-b',
+    symbol: '2330',
+    name: '台積電',
+    date: '2026-12-15',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'buy',
+    shares: 4000,
+    price: 50,
+    fee: 200,
+    tax: 0,
+    createdAt: '2026-12-15T01:00:00Z',
+  };
+  const asymSell: StockTrade = {
+    id: 'st-asym-s',
+    symbol: '2330',
+    name: '台積電',
+    date: '2026-12-15',
+    settleDays: 2,
+    market: 'TW',
+    currency: 'TWD',
+    side: 'sell',
+    shares: 3000,
+    price: 52,
+    fee: 150,
+    tax: 150,
+    createdAt: '2026-12-15T02:00:00Z',
+  };
+  const asymBuyTx: Transaction = {
+    id: 'tx-asym-b',
+    date: '2026-12-17',
+    type: 'expense',
+    amount: 200200,
+    accountId: 'sec-1',
+    stockTradeId: 'st-asym-b',
+    category: '投資交易',
+    createdAt: '2026-12-15T01:00:01Z',
+  };
+  const asymSellTx: Transaction = {
+    id: 'tx-asym-s',
+    date: '2026-12-17',
+    type: 'income',
+    amount: 155700,
+    accountId: 'sec-1',
+    stockTradeId: 'st-asym-s',
+    category: '投資交易',
+    createdAt: '2026-12-15T02:00:01Z',
+  };
+
+  const asymRows = buildTransactionDisplayRows({
+    transactions: [asymBuyTx, asymSellTx],
+    stockTrades: [asymBuy, asymSell],
+    accountCurrencyMap,
+    accountNameMap,
+  });
+  // Expect 2 rows: 1 merged (3000 shares) + 1 remaining buy (1000 shares)
+  assert.equal(asymRows.length, 2);
+  const mergedAsym = asymRows.find((r) => r.kind === 'merged-daytrade');
+  const remAsym = asymRows.find((r) => r.kind === 'transaction');
+  assert.ok(mergedAsym && mergedAsym.kind === 'merged-daytrade');
+  assert.ok(remAsym && remAsym.kind === 'transaction');
+  if (mergedAsym && mergedAsym.kind === 'merged-daytrade') {
+    // 3000 * (52 - 50) - (200 * 3000/4000 + 300 * 3000/3000) = 6000 - (150 + 300) = 5550
+    assert.equal(mergedAsym.matchedShares, 3000);
+    assert.equal(mergedAsym.signedNetPnL, 5550);
+    assert.equal(mergedAsym.canEdit, false);
+    assert.equal(mergedAsym.canDelete, false);
+  }
+  if (remAsym && remAsym.kind === 'transaction') {
+    assert.equal(remAsym.tx.id, 'tx-asym-b');
+    assert.equal(remAsym.displayAmount, 50050);
+    assert.equal(remAsym.remainderShares, 1000);
+    assert.equal(remAsym.originalShares, 4000);
+    assert.equal(remAsym.canEdit, true);
+    assert.equal(remAsym.canDelete, true);
+  }
+
+  // 3. Zero net PnL on matched shares -> still displays merged row with amount 0
+  const zeroBuy: StockTrade = {
+    ...dtBuy,
+    id: 'st-zero-b',
+    symbol: '2884',
+    name: '玉山金',
+    date: '2026-12-16',
+    shares: 1000,
+    price: 30,
+    fee: 0,
+    tax: 0,
+  };
+  const zeroSell: StockTrade = {
+    ...dtSell,
+    id: 'st-zero-s',
+    symbol: '2884',
+    name: '玉山金',
+    date: '2026-12-16',
+    shares: 1000,
+    price: 30,
+    fee: 0,
+    tax: 0,
+  };
+  const zeroRows = buildTransactionDisplayRows({
+    transactions: [
+      { ...dtBuyTx, id: 'tx-z-b', date: '2026-12-18', amount: 30000, stockTradeId: 'st-zero-b' },
+      { ...dtSellTx, id: 'tx-z-s', date: '2026-12-18', amount: 30000, stockTradeId: 'st-zero-s' },
+    ],
+    stockTrades: [zeroBuy, zeroSell],
+    accountCurrencyMap,
+    accountNameMap,
+  });
+  assert.equal(zeroRows.length, 1);
+  assert.equal(zeroRows[0].kind, 'merged-daytrade');
+  if (zeroRows[0].kind === 'merged-daytrade') {
+    assert.equal(zeroRows[0].signedNetPnL, 0);
+    assert.equal(zeroRows[0].amount, 0);
+    assert.equal(zeroRows[0].type, 'income');
+  }
+
+  // 4. Cross-day buy & sell -> NOT merged, preserves 2 separate editable rows
+  const crossBuy: StockTrade = {
+    ...dtBuy,
+    id: 'st-cross-b',
+    symbol: '2317',
+    name: '鴻海',
+    date: '2026-12-08',
+  };
+  const crossSell: StockTrade = {
+    ...dtSell,
+    id: 'st-cross-s',
+    symbol: '2317',
+    name: '鴻海',
+    date: '2026-12-09',
+  };
+  const crossRows = buildTransactionDisplayRows({
+    transactions: [
+      { ...dtBuyTx, id: 'tx-c-b', date: '2026-12-10', stockTradeId: 'st-cross-b' },
+      { ...dtSellTx, id: 'tx-c-s', date: '2026-12-11', stockTradeId: 'st-cross-s' },
+    ],
+    stockTrades: [crossBuy, crossSell],
+    accountCurrencyMap,
+    accountNameMap,
+  });
+  assert.equal(crossRows.length, 2);
+  assert.equal(crossRows.every((r) => r.kind === 'transaction' && r.canEdit && r.canDelete), true);
+
+  // 5. Account balances remain unchanged before & after display merging
+  const balanceBefore = applyTransactionsBatchToAccounts([secAcc], [dtBuyTx, dtSellTx], 1);
+  const balanceAfter = applyTransactionsBatchToAccounts([secAcc], [dtBuyTx, dtSellTx], 1);
+  assert.equal(balanceBefore[0].balance, 100000 - 50071 + 51848);
+  assert.equal(balanceAfter[0].balance, balanceBefore[0].balance);
+
+  // 6. Legacy data: buy tx.date = 2026-12-22, sell tx.date = 2026-12-24, both stocks.date = 2026-12-22
+  // Pairs using stocks.date (2026-12-22), merges accurately, flags stale date without mutating tx.date!
+  const legacyBuy: StockTrade = {
+    ...dtBuy,
+    id: 'st-leg-b',
+    symbol: '2603',
+    name: '長榮',
+    date: '2026-12-22',
+    settleDays: 2, // expected settlement = 2026-12-24
+    shares: 1000,
+    price: 200,
+    fee: 285,
+    tax: 0,
+  };
+  const legacySell: StockTrade = {
+    ...dtSell,
+    id: 'st-leg-s',
+    symbol: '2603',
+    name: '長榮',
+    date: '2026-12-22',
+    settleDays: 2, // expected settlement = 2026-12-24
+    shares: 1000,
+    price: 205,
+    fee: 292,
+    tax: 307,
+  };
+  const legacyBuyTx: Transaction = {
+    id: 'tx-leg-b',
+    date: '2026-12-22', // stale! does not match 2026-12-24
+    type: 'expense',
+    amount: 200285,
+    accountId: 'sec-1',
+    stockTradeId: 'st-leg-b',
+    category: '投資交易',
+    createdAt: '2026-12-22T01:00:00Z',
+  };
+  const legacySellTx: Transaction = {
+    id: 'tx-leg-s',
+    date: '2026-12-24', // matches 2026-12-24
+    type: 'income',
+    amount: 204401,
+    accountId: 'sec-1',
+    stockTradeId: 'st-leg-s',
+    category: '投資交易',
+    createdAt: '2026-12-22T02:00:00Z',
+  };
+
+  const legacyRows = buildTransactionDisplayRows({
+    transactions: [legacyBuyTx, legacySellTx],
+    stockTrades: [legacyBuy, legacySell],
+    accountCurrencyMap,
+    accountNameMap,
+  });
+  assert.equal(legacyRows.length, 1);
+  assert.equal(legacyRows[0].kind, 'merged-daytrade');
+  if (legacyRows[0].kind === 'merged-daytrade') {
+    assert.equal(legacyRows[0].date, '2026-12-22');
+    // 1000*(205-200) - (285+292+307) = 5000 - 884 = 4116
+    assert.equal(legacyRows[0].signedNetPnL, 4116);
+    assert.equal(legacyRows[0].tradeSettleText, '成交 2026-12-22 · 交割 2026-12-24');
+    assert.equal(legacyRows[0].hasStaleDate, true);
+    assert.equal(legacyRows[0].rawLegs[0].dateInfo?.isStaleDate, true);
+    assert.equal(legacyRows[0].rawLegs[1].dateInfo?.isStaleDate, false);
+  }
+  // Original tx.date must NOT be auto-modified
+  assert.equal(legacyBuyTx.date, '2026-12-22');
+
+  // Verify standalone date info on non-daytrade cross-day transaction with stale date
+  const stockById = new Map<string, StockTrade>([[crossBuy.id, crossBuy]]);
+  const staleCrossTx: Transaction = {
+    ...dtBuyTx,
+    id: 'tx-cross-stale',
+    date: '2026-12-08', // expected settlement for 2026-12-08 + 2d is 2026-12-10
+    stockTradeId: crossBuy.id,
+  };
+  const dateInfo = getLinkedStockDateInfo(staleCrossTx, stockById);
+  assert.ok(dateInfo);
+  assert.equal(dateInfo.tradeSettleText, '成交 2026-12-08 · 交割 2026-12-10');
+  assert.equal(dateInfo.isStaleDate, true);
+
+  // SSR render smoke check: both AccountDetailView and FinanceView render merged row & stale tag without crashing
+  const noop = () => {};
+  const noopAsync = async () => ({ id: 'cat', kind: 'expense' as const, name: 'x', sortOrder: 0, createdAt: '' });
+  const financeHtml = renderToStaticMarkup(
+    createElement(FinanceView, {
+      accounts: [secAcc],
+      transactions: [legacyBuyTx, legacySellTx, staleCrossTx],
+      stockTrades: [legacyBuy, legacySell, crossBuy],
+      categories: [],
+      onSaveAccount: noop,
+      onDeleteAccount: noop,
+      onAddTransaction: noop,
+      onUpdateTransaction: noop,
+      onBatchAddTransactions: async () => {},
+      onBatchUpdateCategory: noop,
+      onBatchDeleteTransactions: noop,
+      onDeleteTransaction: noop,
+      onAddCategory: noopAsync,
+      onRenameCategory: async () => {},
+      onDeleteCategory: async () => {},
+      onReorderCategory: noop,
+    })
+  );
+  assert.equal(financeHtml.includes('2603 長榮 當沖淨損益 · 配對 1000 股'), true);
+  assert.equal(financeHtml.includes('成交 2026-12-22 · 交割 2026-12-24'), true);
+  assert.equal(financeHtml.includes('舊日期，待校正'), true);
+
+  const detailHtml = renderToStaticMarkup(
+    createElement(AccountDetailView, {
+      account: secAcc,
+      allAccounts: [secAcc],
+      transactions: [legacyBuyTx, legacySellTx, staleCrossTx],
+      stockTrades: [legacyBuy, legacySell, crossBuy],
+      expenseCategories: ['投資交易'],
+      incomeCategories: ['投資交易'],
+      dayTradeExclusions: computeDayTradeExclusions([legacyBuy, legacySell, crossBuy]),
+      dayTradeRemainderTxIds: new Set<string>(),
+      monthFilter: '2026-12',
+      availableMonths: ['2026-12'],
+      maxMonth: '2026-12',
+      currentMonth: '2026-12',
+      onBack: noop,
+      onChangeMonth: noop,
+      onEditTransaction: noop,
+      onDeleteTransaction: noop,
+      onBatchUpdateCategory: noop,
+      onBatchDeleteTransactions: noop,
+    })
+  );
+  assert.equal(detailHtml.includes('2603 長榮 當沖淨損益 · 配對 1000 股'), true);
+  assert.equal(detailHtml.includes('舊日期，待校正'), true);
+});
+
 
 
 

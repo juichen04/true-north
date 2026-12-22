@@ -1,26 +1,27 @@
 import {
   ArrowLeft,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Pencil,
   Trash2,
 } from 'lucide-react';
-import { useMemo } from 'react';
-import type { Account, AccountType, Transaction } from '../types/lifeos';
+import { Fragment, useMemo, useState } from 'react';
+import type { Account, AccountType, StockTrade, Transaction } from '../types/lifeos';
 import {
   BALANCE_ADJUSTMENT_CATEGORY,
+  buildTransactionDisplayRows,
+  clampFinanceMonth,
   computeAccountMonthlyStats,
   computeExpenseBreakdown,
   computeIncomeBreakdown,
   DAY_TRADE_PNL_CATEGORY,
   formatMoney,
   formatMonthLabel,
-  getDayTradeExcludedAmount,
   getTransferCashflowStatusLabel,
   MIN_FINANCE_MONTH,
   normalizeCurrencyCode,
   resolveTransactionCurrency,
-  clampFinanceMonth,
 } from '../utils/financeMath';
 import { ExpenseDonutCard } from './ExpenseDonutCard';
 import { MonthPickerField } from './ui/MonthPickerField';
@@ -29,6 +30,7 @@ interface AccountDetailViewProps {
   account: Account;
   allAccounts: Account[];
   transactions: Transaction[];
+  stockTrades?: StockTrade[];
   expenseCategories: string[];
   incomeCategories: string[];
   dayTradeExclusions: ReadonlyMap<string, number>;
@@ -49,6 +51,7 @@ export function AccountDetailView({
   account,
   allAccounts,
   transactions,
+  stockTrades = [],
   expenseCategories,
   incomeCategories,
   dayTradeExclusions,
@@ -65,6 +68,18 @@ export function AccountDetailView({
   onBatchDeleteTransactions,
 }: AccountDetailViewProps) {
   const accountCurrency = normalizeCurrencyCode(account.currency);
+  const [expandedDayTradeIds, setExpandedDayTradeIds] = useState<Set<string>>(
+    () => new Set()
+  );
+
+  const toggleExpandDayTrade = (rowId: string) => {
+    setExpandedDayTradeIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowId)) next.delete(rowId);
+      else next.add(rowId);
+      return next;
+    });
+  };
 
   const accountNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -165,17 +180,30 @@ export function AccountDetailView({
     ]
   );
 
-  const monthTransactions = useMemo(() => {
-    return transactions
-      .filter((tx) => {
-        if (!tx.date.startsWith(monthFilter)) return false;
-        return tx.accountId === account.id || tx.toAccountId === account.id;
-      })
-      .sort((a, b) => {
-        if (a.date !== b.date) return b.date.localeCompare(a.date);
-        return (b.createdAt || '').localeCompare(a.createdAt || '');
-      });
-  }, [transactions, monthFilter, account.id]);
+  const allAccountDisplayRows = useMemo(
+    () =>
+      buildTransactionDisplayRows({
+        transactions: accountRelatedTransactions,
+        stockTrades,
+        dayTradeExclusions,
+        dayTradeRemainderTxIds,
+        accountCurrencyMap,
+        accountNameMap,
+      }),
+    [
+      accountRelatedTransactions,
+      stockTrades,
+      dayTradeExclusions,
+      dayTradeRemainderTxIds,
+      accountCurrencyMap,
+      accountNameMap,
+    ]
+  );
+
+  const monthDisplayRows = useMemo(
+    () => allAccountDisplayRows.filter((row) => row.date.startsWith(monthFilter)),
+    [allAccountDisplayRows, monthFilter]
+  );
 
   const currentMonthIdx = availableMonths.indexOf(monthFilter);
   const canGoPrevMonth =
@@ -407,12 +435,12 @@ export function AccountDetailView({
         <section aria-label="帳戶交易明細" className="space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-semibold text-slate-900">
-              {formatMonthLabel(monthFilter)} 帳戶明細（{monthTransactions.length} 筆）
+              {formatMonthLabel(monthFilter)} 帳戶明細（{monthDisplayRows.length} 筆）
             </h2>
           </div>
 
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-            {monthTransactions.length === 0 ? (
+            {monthDisplayRows.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-500">
                 {formatMonthLabel(monthFilter)} 此帳戶尚無交易紀錄。
               </div>
@@ -429,7 +457,159 @@ export function AccountDetailView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-sm">
-                  {monthTransactions.map((tx) => {
+                  {monthDisplayRows.map((row) => {
+                    if (row.kind === 'merged-daytrade') {
+                      const isExpanded = expandedDayTradeIds.has(row.id);
+                      const isPositiveOrZero = row.signedNetPnL >= 0;
+                      return (
+                        <Fragment key={row.id}>
+                          <tr
+                            role="button"
+                            tabIndex={0}
+                            aria-expanded={isExpanded}
+                            onClick={() => toggleExpandDayTrade(row.id)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                toggleExpandDayTrade(row.id);
+                              }
+                            }}
+                            className="cursor-pointer hover:bg-slate-50/80 focus-visible:outline-none focus-visible:bg-slate-50"
+                          >
+                            <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap">
+                              {row.date}
+                            </td>
+                            <td className="px-4 py-3 text-xs font-semibold whitespace-nowrap">
+                              <span
+                                className={
+                                  isPositiveOrZero
+                                    ? 'text-emerald-600'
+                                    : 'text-rose-600'
+                                }
+                              >
+                                當沖淨損益
+                              </span>
+                            </td>
+                            <td className="px-4 py-3">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span className="font-medium text-slate-900">
+                                  {row.displayTitle}
+                                </span>
+                                {row.hasStaleDate && (
+                                  <span className="text-[11px] font-medium text-amber-600">
+                                    舊日期，待校正
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-slate-400">
+                                {row.tradeSettleText && (
+                                  <span className="font-mono">
+                                    {row.tradeSettleText}
+                                  </span>
+                                )}
+                                <span>
+                                  {isExpanded
+                                    ? '點擊收合原始買賣'
+                                    : `點擊展開原始買賣（${row.rawLegs.length} 筆唯讀）`}
+                                </span>
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
+                              {account.name}
+                            </td>
+                            <td
+                              className={`px-4 py-3 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
+                                isPositiveOrZero
+                                  ? 'text-emerald-600'
+                                  : 'text-rose-600'
+                              }`}
+                            >
+                              {formatMoney(row.signedNetPnL, row.currency, true)}
+                            </td>
+                            <td className="px-4 py-3 text-right whitespace-nowrap text-slate-400">
+                              {isExpanded ? (
+                                <ChevronDown
+                                  className="inline-block h-4 w-4"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <ChevronRight
+                                  className="inline-block h-4 w-4"
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </td>
+                          </tr>
+                          {isExpanded &&
+                            row.rawLegs.map((leg) => (
+                              <tr
+                                key={`${row.id}__leg__${leg.id}`}
+                                className="bg-slate-50/80 text-xs text-slate-600"
+                              >
+                                <td className="pl-7 pr-4 py-2.5 font-mono tabular-nums text-slate-500 whitespace-nowrap border-l-2 border-l-slate-300">
+                                  {leg.date}
+                                </td>
+                                <td className="px-4 py-2.5 font-semibold whitespace-nowrap">
+                                  <span
+                                    className={
+                                      leg.side === 'buy'
+                                        ? 'text-rose-600'
+                                        : 'text-emerald-600'
+                                    }
+                                  >
+                                    {leg.side === 'buy' ? '買進' : '賣出'}
+                                  </span>
+                                </td>
+                                <td className="px-4 py-2.5">
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-800">
+                                    <span>
+                                      {leg.symbol} {leg.name}{' '}
+                                      {leg.side === 'buy' ? '買進' : '賣出'}{' '}
+                                      {leg.shares.toLocaleString('zh-TW')} 股 @{' '}
+                                      {leg.price}
+                                    </span>
+                                    {(leg.fee > 0 || leg.tax > 0) && (
+                                      <span className="text-[11px] text-slate-500">
+                                        手續費 {leg.fee}
+                                        {leg.tax > 0 ? ` · 稅 ${leg.tax}` : ''}
+                                      </span>
+                                    )}
+                                    {leg.dateInfo?.isStaleDate && (
+                                      <span className="text-[11px] font-medium text-amber-600">
+                                        舊日期，待校正
+                                      </span>
+                                    )}
+                                  </div>
+                                  {leg.dateInfo?.tradeSettleText && (
+                                    <div className="text-[11px] font-mono text-slate-400">
+                                      {leg.dateInfo.tradeSettleText}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-4 py-2.5 text-slate-500 whitespace-nowrap">
+                                  {account.name}
+                                </td>
+                                <td
+                                  className={`px-4 py-2.5 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
+                                    leg.side === 'buy'
+                                      ? 'text-rose-600'
+                                      : 'text-emerald-600'
+                                  }`}
+                                >
+                                  {leg.side === 'buy'
+                                    ? `-${formatMoney(leg.amount, leg.currency)}`
+                                    : formatMoney(leg.amount, leg.currency, true)}
+                                </td>
+                                <td className="px-4 py-2.5 text-right whitespace-nowrap text-[11px] text-slate-400">
+                                  唯讀
+                                </td>
+                              </tr>
+                            ))}
+                        </Fragment>
+                      );
+                    }
+
+                    const tx = row.tx;
                     const isTransfer = tx.type === 'transfer';
                     const isOutgoingTransfer =
                       isTransfer && tx.accountId === account.id;
@@ -470,18 +650,13 @@ export function AccountDetailView({
                       tx.category === BALANCE_ADJUSTMENT_CATEGORY;
                     const isDayTradePnL =
                       tx.category === DAY_TRADE_PNL_CATEGORY;
-                    const dayTradeExcludedAmount = getDayTradeExcludedAmount(
-                      tx,
-                      dayTradeExclusions,
-                      dayTradeRemainderTxIds
-                    );
                     const transferStatusLabel = getTransferCashflowStatusLabel(
                       tx,
                       accountTypeMap
                     );
 
                     return (
-                      <tr key={tx.id} className="hover:bg-slate-50/70">
+                      <tr key={row.id} className="hover:bg-slate-50/70">
                         <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap">
                           {tx.date}
                         </td>
@@ -515,16 +690,33 @@ export function AccountDetailView({
                             <span className="font-medium text-slate-900">
                               {tx.category}
                             </span>
-                            {dayTradeExcludedAmount > 0 && (
+                            {row.remainderShares != null && row.originalShares != null ? (
                               <span className="text-[11px] font-normal text-slate-500">
-                                含當沖{' '}
-                                {formatMoney(dayTradeExcludedAmount, fromCurrency)}
-                                ，未計入統計
+                                未配對 {row.remainderShares.toLocaleString('zh-TW')} 股（原{' '}
+                                {row.originalShares.toLocaleString('zh-TW')} 股）
+                              </span>
+                            ) : (
+                              row.excludedDayTradeAmount > 0 && (
+                                <span className="text-[11px] font-normal text-slate-500">
+                                  含當沖{' '}
+                                  {formatMoney(row.excludedDayTradeAmount, fromCurrency)}
+                                  ，未計入統計
+                                </span>
+                              )
+                            )}
+                            {row.stockDateInfo?.isStaleDate && (
+                              <span className="text-[11px] font-medium text-amber-600">
+                                舊日期，待校正
                               </span>
                             )}
                           </div>
                           {tx.note && (
                             <div className="text-xs text-slate-500">{tx.note}</div>
+                          )}
+                          {row.stockDateInfo?.tradeSettleText && (
+                            <div className="text-[11px] font-mono text-slate-400">
+                              {row.stockDateInfo.tradeSettleText}
+                            </div>
                           )}
                         </td>
                         <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
@@ -583,9 +775,9 @@ export function AccountDetailView({
                               <span>{formatMoney(incomingAmount, toCurrency, true)}</span>
                             </div>
                           ) : tx.type === 'income' ? (
-                            formatMoney(tx.amount, fromCurrency, true)
+                            formatMoney(row.displayAmount, fromCurrency, true)
                           ) : (
-                            `-${formatMoney(tx.amount, fromCurrency)}`
+                            `-${formatMoney(row.displayAmount, fromCurrency)}`
                           )}
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap">
