@@ -979,6 +979,7 @@ export function FinanceView({
           }}
           onBatchUpdateCategory={onBatchUpdateCategory}
           onBatchDeleteTransactions={onBatchDeleteTransactions}
+          onEditTransaction={openEditTxModal}
           onDeleteTransaction={onDeleteTransaction}
         />
 
@@ -1001,6 +1002,7 @@ export function FinanceView({
           }}
           onBatchUpdateCategory={onBatchUpdateCategory}
           onBatchDeleteTransactions={onBatchDeleteTransactions}
+          onEditTransaction={openEditTxModal}
           onDeleteTransaction={onDeleteTransaction}
         />
 

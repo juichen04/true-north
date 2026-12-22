@@ -1,5 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createElement, isValidElement, type ReactElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  CategoryDetailRowActions,
+  triggerDetailRowEdit,
+} from '../components/ExpenseDonutCard';
 import {
   slotToTime,
   formatSlotRange,
@@ -4475,5 +4481,102 @@ test('StatementImport inline category helpers validate names, keep orphaned cate
   );
   assert.deepEqual(sameIds, [preview.rows[1].rowId]);
 });
+
+test('ExpenseDonutCard detail row actions show pencil only outside batch mode, keep pencil left of trash, close detail before editing, and pass exact transaction', () => {
+  const sampleTx: Transaction = {
+    id: 'tx-edit-1',
+    date: '2026-12-15',
+    type: 'expense',
+    amount: 240,
+    accountId: 'acc-1',
+    category: '吃',
+    note: '牛肉麵晚餐',
+    createdAt: '2026-12-15T12:00:00Z',
+  };
+
+  // Non-batch mode: pencil appears left of trash with expected aria-label and hover classes; no checkbox
+  const nonBatchHtml = renderToStaticMarkup(
+    createElement(CategoryDetailRowActions, {
+      tx: sampleTx,
+      fallbackLabel: '吃',
+      isEditMode: false,
+      isChecked: false,
+      onToggleRow: () => {},
+      onEditClick: () => {},
+      onDeleteTransaction: () => {},
+    })
+  );
+  const editIdx = nonBatchHtml.indexOf('aria-label="編輯 2026-12-15 牛肉麵晚餐"');
+  const deleteIdx = nonBatchHtml.indexOf('aria-label="刪除 2026-12-15 牛肉麵晚餐"');
+  assert.ok(editIdx !== -1, 'pencil button should render in non-batch mode');
+  assert.ok(deleteIdx !== -1, 'delete button should render in non-batch mode');
+  assert.ok(editIdx < deleteIdx, 'pencil button should appear to the left of trash button');
+  assert.ok(nonBatchHtml.includes('text-slate-400'));
+  assert.ok(nonBatchHtml.includes('hover:bg-slate-900'));
+  assert.ok(!nonBatchHtml.includes('type="checkbox"'));
+
+  // Non-batch mode without note falls back to category label in aria-label
+  const noNoteTx: Transaction = { ...sampleTx, id: 'tx-edit-2', note: '' };
+  const noNoteHtml = renderToStaticMarkup(
+    createElement(CategoryDetailRowActions, {
+      tx: noNoteTx,
+      fallbackLabel: '吃',
+      isEditMode: false,
+      isChecked: false,
+      onToggleRow: () => {},
+      onEditClick: () => {},
+      onDeleteTransaction: () => {},
+    })
+  );
+  assert.ok(noNoteHtml.includes('aria-label="編輯 2026-12-15 吃"'));
+
+  // Batch mode: checkbox renders, neither pencil nor trash renders
+  const batchHtml = renderToStaticMarkup(
+    createElement(CategoryDetailRowActions, {
+      tx: sampleTx,
+      fallbackLabel: '吃',
+      isEditMode: true,
+      isChecked: false,
+      onToggleRow: () => {},
+      onEditClick: () => {},
+      onDeleteTransaction: () => {},
+    })
+  );
+  assert.ok(batchHtml.includes('type="checkbox"'));
+  assert.ok(batchHtml.includes('aria-label="勾選 2026-12-15 牛肉麵晚餐"'));
+  assert.ok(!batchHtml.includes('aria-label="編輯 2026-12-15 牛肉麵晚餐"'));
+  assert.ok(!batchHtml.includes('aria-label="刪除 2026-12-15 牛肉麵晚餐"'));
+
+  // Clicking pencil closes detail modal first and forwards the exact transaction object
+  const events: Array<{ step: 'close' } | { step: 'edit'; tx: Transaction }> = [];
+  let editedTx: Transaction | undefined;
+  const rowElement = CategoryDetailRowActions({
+    tx: sampleTx,
+    fallbackLabel: '吃',
+    isEditMode: false,
+    isChecked: false,
+    onToggleRow: () => {},
+    onEditClick: (tx) =>
+      triggerDetailRowEdit(
+        tx,
+        () => events.push({ step: 'close' }),
+        (received) => {
+          editedTx = received;
+          events.push({ step: 'edit', tx: received });
+        }
+      ),
+    onDeleteTransaction: () => {},
+  });
+  assert.ok(isValidElement(rowElement));
+  const containerProps = (rowElement as ReactElement<{ children: ReactElement[] }>).props;
+  const editButton = containerProps.children[0] as ReactElement<{ onClick: () => void }>;
+  editButton.props.onClick();
+
+  assert.equal(events.length, 2);
+  assert.equal(events[0].step, 'close');
+  assert.equal(events[1].step, 'edit');
+  assert.equal(editedTx, sampleTx);
+});
+
 
 

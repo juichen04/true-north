@@ -2,6 +2,7 @@ import {
   ArrowRight,
   CheckCircle2,
   ChevronRight,
+  Pencil,
   PieChart as PieChartIcon,
   Trash2,
   X,
@@ -39,7 +40,81 @@ interface ExpenseDonutCardProps {
   onSelectCategory?: (category: string | null) => void;
   onBatchUpdateCategory?: (ids: string[], newCategory: string) => void;
   onBatchDeleteTransactions?: (ids: string[]) => void;
+  onEditTransaction?: (tx: Transaction) => void;
   onDeleteTransaction?: (id: string) => void;
+}
+
+export function triggerDetailRowEdit(
+  tx: Transaction,
+  closeDetail: () => void,
+  onEditTransaction?: (tx: Transaction) => void
+) {
+  if (!onEditTransaction) return;
+  closeDetail();
+  onEditTransaction(tx);
+}
+
+interface CategoryDetailRowActionsProps {
+  tx: Transaction;
+  fallbackLabel: string;
+  isEditMode: boolean;
+  isChecked: boolean;
+  onToggleRow: (id: string, checked: boolean) => void;
+  onEditClick?: (tx: Transaction) => void;
+  onDeleteTransaction?: (id: string) => void;
+}
+
+export function CategoryDetailRowActions({
+  tx,
+  fallbackLabel,
+  isEditMode,
+  isChecked,
+  onToggleRow,
+  onEditClick,
+  onDeleteTransaction,
+}: CategoryDetailRowActionsProps) {
+  const rowLabel = `${tx.date} ${tx.note || fallbackLabel}`;
+
+  if (isEditMode) {
+    return (
+      <input
+        type="checkbox"
+        aria-label={`勾選 ${rowLabel}`}
+        checked={isChecked}
+        onChange={(e) => onToggleRow(tx.id, e.target.checked)}
+        className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-500 cursor-pointer"
+      />
+    );
+  }
+
+  if (!onEditClick && !onDeleteTransaction) {
+    return null;
+  }
+
+  return (
+    <div className="inline-flex items-center justify-center gap-1">
+      {onEditClick && (
+        <button
+          type="button"
+          onClick={() => onEditClick(tx)}
+          aria-label={`編輯 ${rowLabel}`}
+          className="p-1.5 rounded text-slate-400 hover:bg-slate-900 hover:text-white transition-colors"
+        >
+          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      )}
+      {onDeleteTransaction && (
+        <button
+          type="button"
+          onClick={() => onDeleteTransaction(tx.id)}
+          aria-label={`刪除 ${rowLabel}`}
+          className="p-1.5 rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600 transition-colors"
+        >
+          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  );
 }
 
 export function ExpenseDonutCard({
@@ -59,6 +134,7 @@ export function ExpenseDonutCard({
   onSelectCategory,
   onBatchUpdateCategory,
   onBatchDeleteTransactions,
+  onEditTransaction,
   onDeleteTransaction,
 }: ExpenseDonutCardProps) {
   const [hoveredCategory, setHoveredCategory] = useState<string | null>(null);
@@ -205,6 +281,10 @@ export function ExpenseDonutCard({
     onBatchDeleteTransactions(selectedIds);
     setSelectedIds([]);
     setActionFeedback(`已刪除 ${count} 筆紀錄`);
+  };
+
+  const handleEditSingleTransaction = (tx: Transaction) => {
+    triggerDetailRowEdit(tx, () => setDetailCategory(null), onEditTransaction);
   };
 
   return (
@@ -544,7 +624,7 @@ export function ExpenseDonutCard({
                             onClick={handleEnterEditMode}
                             className="inline-flex items-center justify-center rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900"
                           >
-                            編輯
+                            批次編輯
                           </button>
                         )}
                       </th>
@@ -606,28 +686,19 @@ export function ExpenseDonutCard({
                               : `-${formatMoney(tx.amount, resolvedCurrency)}`}
                           </td>
                           <td className="px-4 py-3 text-center whitespace-nowrap">
-                            {isEditMode ? (
-                              <input
-                                type="checkbox"
-                                aria-label={`勾選 ${tx.date} ${tx.note || detailCategory}`}
-                                checked={isChecked}
-                                onChange={(e) =>
-                                  handleToggleRow(tx.id, e.target.checked)
-                                }
-                                className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-500 cursor-pointer"
-                              />
-                            ) : (
-                              onDeleteTransaction && (
-                                <button
-                                  type="button"
-                                  onClick={() => onDeleteTransaction(tx.id)}
-                                  aria-label={`刪除 ${tx.date} ${tx.note || detailCategory}`}
-                                  className="p-1.5 rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                </button>
-                              )
-                            )}
+                            <CategoryDetailRowActions
+                              tx={tx}
+                              fallbackLabel={detailCategory}
+                              isEditMode={isEditMode}
+                              isChecked={isChecked}
+                              onToggleRow={handleToggleRow}
+                              onEditClick={
+                                onEditTransaction
+                                  ? handleEditSingleTransaction
+                                  : undefined
+                              }
+                              onDeleteTransaction={onDeleteTransaction}
+                            />
                           </td>
                         </tr>
                       );
