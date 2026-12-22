@@ -1485,12 +1485,20 @@ export const storageService = {
    * 原子建立一組當沖交易（買進與賣出共用 pair_id）及選填的兩筆連動資金交易
    * @param {any} buyTrade
    * @param {any} sellTrade
-   * @param {any | null} [buyLinkedTx]
-   * @param {any | null} [sellLinkedTx]
+   * @param {any | null} [netLinkedTx]
+   * @param {any | null} [excessLinkedTx]
+   * @param {'buy' | 'sell' | null} [excessLeg]
    * @param {string | null} [userId]
-   * @returns {Promise<{ pairId: string, buy: import('../types/lifeos').StockTrade, sell: import('../types/lifeos').StockTrade, buyTx: import('../types/lifeos').Transaction | null, sellTx: import('../types/lifeos').Transaction | null }>}
+   * @returns {Promise<{ pairId: string, buy: import('../types/lifeos').StockTrade, sell: import('../types/lifeos').StockTrade, netTx: import('../types/lifeos').Transaction | null, excessTx: import('../types/lifeos').Transaction | null }>}
    */
-  async createDayTradePair(buyTrade, sellTrade, buyLinkedTx = null, sellLinkedTx = null, userId = null) {
+  async createDayTradePair(
+    buyTrade,
+    sellTrade,
+    netLinkedTx = null,
+    excessLinkedTx = null,
+    excessLeg = null,
+    userId = null
+  ) {
     const pairId = buyTrade.pairId || sellTrade.pairId || makeUuid();
     const buyId = makeUuid();
     const sellId = makeUuid();
@@ -1519,7 +1527,7 @@ export const storageService = {
       note: trade.note || '',
     });
 
-    const toDbTxPayload = (tx, id, stockTradeId) =>
+    const toDbTxPayload = (tx, id, stockTradeId, fallbackCategory) =>
       tx
         ? {
             id,
@@ -1529,7 +1537,7 @@ export const storageService = {
             account_id: tx.accountId,
             account_name: tx.accountName || null,
             stock_trade_id: stockTradeId,
-            category: tx.category || '投資交易',
+            category: tx.category || fallbackCategory,
             date: tx.date,
             note: tx.note || '',
           }
@@ -1550,19 +1558,20 @@ export const storageService = {
         pairId,
         createdAt: nowIso,
       };
-      const savedBuyTx = buyLinkedTx
+      const savedNetTx = netLinkedTx
         ? {
-            ...buyLinkedTx,
+            ...netLinkedTx,
             id: makeUuid(),
             stockTradeId: buyId,
             createdAt: nowIso,
           }
         : null;
-      const savedSellTx = sellLinkedTx
+      const excessTargetId = excessLeg === 'sell' ? sellId : buyId;
+      const savedExcessTx = excessLinkedTx
         ? {
-            ...sellLinkedTx,
+            ...excessLinkedTx,
             id: makeUuid(),
-            stockTradeId: sellId,
+            stockTradeId: excessTargetId,
             createdAt: nowIso,
           }
         : null;
@@ -1570,38 +1579,49 @@ export const storageService = {
         pairId,
         buy: savedBuy,
         sell: savedSell,
-        buyTx: savedBuyTx,
-        sellTx: savedSellTx,
+        netTx: savedNetTx,
+        excessTx: savedExcessTx,
       };
     }
 
+    const excessTargetId = excessLeg === 'sell' ? sellId : buyId;
     const { data, error } = await supabase.rpc('create_day_trade_pair', {
       p_buy: toDbStockPayload(buyTrade, buyId, 'buy'),
       p_sell: toDbStockPayload(sellTrade, sellId, 'sell'),
-      p_buy_tx: toDbTxPayload(buyLinkedTx, makeUuid(), buyId),
-      p_sell_tx: toDbTxPayload(sellLinkedTx, makeUuid(), sellId),
+      p_net_tx: toDbTxPayload(netLinkedTx, makeUuid(), buyId, '當沖損益'),
+      p_excess_tx: toDbTxPayload(excessLinkedTx, makeUuid(), excessTargetId, '投資交易'),
+      p_excess_leg: excessLinkedTx ? (excessLeg === 'sell' ? 'sell' : 'buy') : null,
     });
     if (error) throw error;
     return {
       pairId: data.pair_id,
       buy: mapStockRow(data.buy),
       sell: mapStockRow(data.sell),
-      buyTx: data.buy_tx ? mapTransactionRow(data.buy_tx) : null,
-      sellTx: data.sell_tx ? mapTransactionRow(data.sell_tx) : null,
+      netTx: data.net_tx ? mapTransactionRow(data.net_tx) : null,
+      excessTx: data.excess_tx ? mapTransactionRow(data.excess_tx) : null,
     };
   },
 
   /**
-   * 原子更新一組當沖交易（買進與賣出）及選填的兩筆連動資金交易
+   * 原子更新一組當沖交易（買進與賣出）並重建其連動資金交易（淨損益＋選填剩餘股數）
    * @param {string} pairId
    * @param {any} buyTrade
    * @param {any} sellTrade
-   * @param {any | null} [buyLinkedTx]
-   * @param {any | null} [sellLinkedTx]
+   * @param {any | null} [netLinkedTx]
+   * @param {any | null} [excessLinkedTx]
+   * @param {'buy' | 'sell' | null} [excessLeg]
    * @param {string | null} [userId]
-   * @returns {Promise<{ pairId: string, buy: import('../types/lifeos').StockTrade, sell: import('../types/lifeos').StockTrade, buyTx: import('../types/lifeos').Transaction | null, sellTx: import('../types/lifeos').Transaction | null }>}
+   * @returns {Promise<{ pairId: string, buy: import('../types/lifeos').StockTrade, sell: import('../types/lifeos').StockTrade, netTx: import('../types/lifeos').Transaction | null, excessTx: import('../types/lifeos').Transaction | null }>}
    */
-  async updateDayTradePair(pairId, buyTrade, sellTrade, buyLinkedTx = null, sellLinkedTx = null, userId = null) {
+  async updateDayTradePair(
+    pairId,
+    buyTrade,
+    sellTrade,
+    netLinkedTx = null,
+    excessLinkedTx = null,
+    excessLeg = null,
+    userId = null
+  ) {
     const nowIso = new Date().toISOString();
 
     const toDbStockPayload = (trade, forcedSide) => ({
@@ -1626,7 +1646,7 @@ export const storageService = {
       note: trade.note || '',
     });
 
-    const toDbTxPayload = (tx) =>
+    const toDbTxPayload = (tx, fallbackCategory) =>
       tx
         ? {
             id: tx.id || makeUuid(),
@@ -1635,13 +1655,14 @@ export const storageService = {
             fee: 0,
             account_id: tx.accountId,
             account_name: tx.accountName || null,
-            category: tx.category || '投資交易',
+            category: tx.category || fallbackCategory,
             date: tx.date,
             note: tx.note || '',
           }
         : null;
 
     if (!supabase || !userId) {
+      const excessTargetId = excessLeg === 'sell' ? sellTrade.id : buyTrade.id;
       return {
         pairId,
         buy: {
@@ -1656,20 +1677,20 @@ export const storageService = {
           pairId,
           createdAt: sellTrade.createdAt || nowIso,
         },
-        buyTx: buyLinkedTx
+        netTx: netLinkedTx
           ? {
-              ...buyLinkedTx,
-              id: buyLinkedTx.id || makeUuid(),
+              ...netLinkedTx,
+              id: netLinkedTx.id || makeUuid(),
               stockTradeId: buyTrade.id,
-              createdAt: buyLinkedTx.createdAt || nowIso,
+              createdAt: netLinkedTx.createdAt || nowIso,
             }
           : null,
-        sellTx: sellLinkedTx
+        excessTx: excessLinkedTx
           ? {
-              ...sellLinkedTx,
-              id: sellLinkedTx.id || makeUuid(),
-              stockTradeId: sellTrade.id,
-              createdAt: sellLinkedTx.createdAt || nowIso,
+              ...excessLinkedTx,
+              id: excessLinkedTx.id || makeUuid(),
+              stockTradeId: excessTargetId,
+              createdAt: excessLinkedTx.createdAt || nowIso,
             }
           : null,
       };
@@ -1679,16 +1700,17 @@ export const storageService = {
       p_pair_id: pairId,
       p_buy: toDbStockPayload(buyTrade, 'buy'),
       p_sell: toDbStockPayload(sellTrade, 'sell'),
-      p_buy_tx: toDbTxPayload(buyLinkedTx),
-      p_sell_tx: toDbTxPayload(sellLinkedTx),
+      p_net_tx: toDbTxPayload(netLinkedTx, '當沖損益'),
+      p_excess_tx: toDbTxPayload(excessLinkedTx, '投資交易'),
+      p_excess_leg: excessLinkedTx ? (excessLeg === 'sell' ? 'sell' : 'buy') : null,
     });
     if (error) throw error;
     return {
       pairId: data.pair_id,
       buy: mapStockRow(data.buy),
       sell: mapStockRow(data.sell),
-      buyTx: data.buy_tx ? mapTransactionRow(data.buy_tx) : null,
-      sellTx: data.sell_tx ? mapTransactionRow(data.sell_tx) : null,
+      netTx: data.net_tx ? mapTransactionRow(data.net_tx) : null,
+      excessTx: data.excess_tx ? mapTransactionRow(data.excess_tx) : null,
     };
   },
 

@@ -43,6 +43,7 @@ import {
   applyTransactionsBatchToAccounts,
   applyTransactionToAccounts,
   createBalanceAdjustmentPayload,
+  createDayTradePairLinkedTransactionPayloads,
   createInitialBalancePayload,
   createLinkedStockTransactionPayload,
   deleteAccountWithModeLocal,
@@ -1037,43 +1038,46 @@ export default function App() {
         ? data.accounts.find((a) => a.id === linkedAccountId)
         : undefined;
 
-      const rawBuyTx = linkedAccountId
-        ? createLinkedStockTransactionPayload(
+      const builtLinked = linkedAccountId
+        ? createDayTradePairLinkedTransactionPayloads(
             pair.buy,
-            linkedAccountId,
-            linkedAccount?.currency
-          )
-        : null;
-      const rawSellTx = linkedAccountId
-        ? createLinkedStockTransactionPayload(
             pair.sell,
             linkedAccountId,
             linkedAccount?.currency
           )
-        : null;
+        : { netTx: null, excessTx: null, excessLeg: null };
 
-      if (linkedAccountId && (!rawBuyTx || !rawSellTx)) {
+      if (linkedAccountId && !builtLinked) {
         throw new Error('當沖連動資金交易金額計算失敗，請確認單價、手續費與匯率');
       }
 
-      const buyTxPayload = rawBuyTx ? enrichTxAccountNames(rawBuyTx) : null;
-      const sellTxPayload = rawSellTx ? enrichTxAccountNames(rawSellTx) : null;
+      const netTxPayload = builtLinked?.netTx
+        ? enrichTxAccountNames(builtLinked.netTx)
+        : null;
+      const excessTxPayload = builtLinked?.excessTx
+        ? enrichTxAccountNames(builtLinked.excessTx)
+        : null;
 
       const saved = await storageService.createDayTradePair(
         pair.buy,
         pair.sell,
-        buyTxPayload,
-        sellTxPayload,
+        netTxPayload,
+        excessTxPayload,
+        builtLinked?.excessLeg ?? null,
         userId
       );
 
-      if (useCloud && userId && saved.buyTx && saved.sellTx) {
+      const createdTxs = [saved.netTx, saved.excessTx].filter(
+        (tx): tx is Transaction => Boolean(tx)
+      );
+
+      if (useCloud && userId && createdTxs.length > 0) {
         const freshAccounts = await storageService.fetchAccounts(userId);
         setData((prev) => ({
           ...prev,
           accounts: freshAccounts,
-          transactions: [saved.sellTx!, saved.buyTx!, ...prev.transactions],
-          stockTrades: [saved.sell, saved.buy, ...prev.stockTrades],
+          transactions: [...createdTxs, ...prev.transactions],
+          stockTrades: [saved.buy, saved.sell, ...prev.stockTrades],
           stockPrices: {
             ...prev.stockPrices,
             [saved.buy.symbol]: prev.stockPrices[saved.buy.symbol] ?? saved.sell.price,
@@ -1085,8 +1089,8 @@ export default function App() {
             prev,
             saved.buy,
             saved.sell,
-            saved.buyTx,
-            saved.sellTx
+            saved.netTx,
+            saved.excessTx
           );
           return {
             ...prev,
@@ -1120,27 +1124,25 @@ export default function App() {
       const linkedAccount = linkedAccountId
         ? data.accounts.find((a) => a.id === linkedAccountId)
         : undefined;
-      const rawBuyTx = linkedAccountId
-        ? createLinkedStockTransactionPayload(
+      const builtLinked = linkedAccountId
+        ? createDayTradePairLinkedTransactionPayloads(
             { ...pair.buy, id: existingPair.buy.id },
-            linkedAccountId,
-            linkedAccount?.currency
-          )
-        : null;
-      const rawSellTx = linkedAccountId
-        ? createLinkedStockTransactionPayload(
             { ...pair.sell, id: existingPair.sell.id },
             linkedAccountId,
             linkedAccount?.currency
           )
-        : null;
+        : { netTx: null, excessTx: null, excessLeg: null };
 
-      if (linkedAccountId && (!rawBuyTx || !rawSellTx)) {
+      if (linkedAccountId && !builtLinked) {
         throw new Error('當沖連動資金交易金額計算失敗，請確認單價、手續費與匯率');
       }
 
-      const buyTxPayload = rawBuyTx ? enrichTxAccountNames(rawBuyTx) : null;
-      const sellTxPayload = rawSellTx ? enrichTxAccountNames(rawSellTx) : null;
+      const netTxPayload = builtLinked?.netTx
+        ? enrichTxAccountNames(builtLinked.netTx)
+        : null;
+      const excessTxPayload = builtLinked?.excessTx
+        ? enrichTxAccountNames(builtLinked.excessTx)
+        : null;
 
       const updated = await storageService.updateDayTradePair(
         pairId,
@@ -1156,34 +1158,33 @@ export default function App() {
           pairId,
           createdAt: existingPair.sell.createdAt,
         },
-        buyTxPayload,
-        sellTxPayload,
+        netTxPayload,
+        excessTxPayload,
+        builtLinked?.excessLeg ?? null,
         userId
       );
 
       if (useCloud && userId) {
         const pairIds = new Set([existingPair.buy.id, existingPair.sell.id]);
         const didTouchTx = Boolean(
-          updated.buyTx ||
-            updated.sellTx ||
+          updated.netTx ||
+            updated.excessTx ||
             data.transactions.some((t) => t.stockTradeId && pairIds.has(t.stockTradeId))
         );
         const freshAccounts = didTouchTx
           ? await storageService.fetchAccounts(userId)
           : data.accounts;
+        const createdTxs = [updated.netTx, updated.excessTx].filter(
+          (tx): tx is Transaction => Boolean(tx)
+        );
         setData((prev) => {
           const remainingTx = prev.transactions.filter(
             (t) => !t.stockTradeId || !pairIds.has(t.stockTradeId)
           );
-          const nextTx = [
-            ...(updated.sellTx ? [updated.sellTx] : []),
-            ...(updated.buyTx ? [updated.buyTx] : []),
-            ...remainingTx,
-          ];
           return {
             ...prev,
             accounts: didTouchTx ? freshAccounts : prev.accounts,
-            transactions: nextTx,
+            transactions: [...createdTxs, ...remainingTx],
             stockTrades: prev.stockTrades.map((t) => {
               if (t.id === updated.buy.id) return updated.buy;
               if (t.id === updated.sell.id) return updated.sell;
@@ -1199,8 +1200,8 @@ export default function App() {
             updated.buy,
             updated.sell,
             linkedAccountId,
-            updated.buyTx,
-            updated.sellTx
+            updated.netTx,
+            updated.excessTx
           ),
         }));
       }

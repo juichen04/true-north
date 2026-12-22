@@ -144,11 +144,13 @@ export const MIN_FINANCE_MONTH = '2025-06';
 export const BALANCE_ADJUSTMENT_CATEGORY = '餘額校正';
 export const INITIAL_BALANCE_CATEGORY = '初始餘額';
 export const STOCK_TRADE_CATEGORY = '投資交易';
+export const DAY_TRADE_PNL_CATEGORY = '當沖損益';
 
 export const RESERVED_CATEGORIES = [
   INITIAL_BALANCE_CATEGORY,
   BALANCE_ADJUSTMENT_CATEGORY,
   STOCK_TRADE_CATEGORY,
+  DAY_TRADE_PNL_CATEGORY,
 ] as const;
 
 export const ADD_CATEGORY_OPTION_VALUE = '__ADD_CATEGORY__';
@@ -736,7 +738,8 @@ export function isBalanceSystemCategory(category?: string | null): boolean {
   const trimmed = (category || '').trim();
   return (
     trimmed === INITIAL_BALANCE_CATEGORY ||
-    trimmed === BALANCE_ADJUSTMENT_CATEGORY
+    trimmed === BALANCE_ADJUSTMENT_CATEGORY ||
+    trimmed === DAY_TRADE_PNL_CATEGORY
   );
 }
 
@@ -814,12 +817,85 @@ export function computeDayTradeExclusions(
 }
 
 /**
+ * Identifies linked '投資交易' transactions that already represent ONLY the remainder
+ * shares of an asymmetric day-trade pair (not legacy full-leg transactions), so they are
+ * not double-excluded when computing cashflow statistics.
+ */
+export function buildDayTradeRemainderTxIds(
+  transactions: Transaction[],
+  stockTrades: StockTrade[]
+): Set<string> {
+  const remainderIds = new Set<string>();
+  if (transactions.length === 0 || stockTrades.length === 0) return remainderIds;
+
+  const stockById = new Map<string, StockTrade>();
+  const pairsByPairId = new Map<string, { buy?: StockTrade; sell?: StockTrade }>();
+  for (const st of stockTrades) {
+    stockById.set(st.id, st);
+    if (!st.pairId) continue;
+    const entry = pairsByPairId.get(st.pairId) ?? {};
+    if (st.side === 'buy') entry.buy = st;
+    else if (st.side === 'sell') entry.sell = st;
+    pairsByPairId.set(st.pairId, entry);
+  }
+
+  const pairBuyIdsWithNetTx = new Set<string>();
+  for (const tx of transactions) {
+    if (tx.category === DAY_TRADE_PNL_CATEGORY && tx.stockTradeId) {
+      pairBuyIdsWithNetTx.add(tx.stockTradeId);
+    }
+  }
+
+  for (const tx of transactions) {
+    if (!tx.stockTradeId || tx.category === DAY_TRADE_PNL_CATEGORY) continue;
+    const trade = stockById.get(tx.stockTradeId);
+    if (!trade?.pairId) continue;
+    const pair = pairsByPairId.get(trade.pairId);
+    if (!pair?.buy || !pair?.sell) continue;
+    if (Math.abs(pair.buy.shares - pair.sell.shares) <= 1e-9) continue;
+
+    if (pairBuyIdsWithNetTx.has(pair.buy.id)) {
+      remainderIds.add(tx.id);
+      continue;
+    }
+
+    // Also handle the netPnL === 0 case where no '當沖損益' transaction was created.
+    const fx =
+      trade.fxRate != null && Number.isFinite(trade.fxRate) && trade.fxRate > 0
+        ? trade.fxRate
+        : 1;
+    if (trade.side === 'buy' && pair.buy.shares > pair.sell.shares) {
+      const remShares = pair.buy.shares - pair.sell.shares;
+      const ratio = remShares / pair.buy.shares;
+      const fullCost = pair.buy.shares * pair.buy.price + (pair.buy.fee ?? 0) + (pair.buy.tax ?? 0);
+      const expectedRem = roundMoney2(fullCost * ratio * fx);
+      if (Math.abs(tx.amount - expectedRem) <= 1) {
+        remainderIds.add(tx.id);
+      }
+    } else if (trade.side === 'sell' && pair.sell.shares > pair.buy.shares) {
+      const remShares = pair.sell.shares - pair.buy.shares;
+      const ratio = remShares / pair.sell.shares;
+      const fullProceeds =
+        pair.sell.shares * pair.sell.price - (pair.sell.fee ?? 0) - (pair.sell.tax ?? 0);
+      const expectedRem = roundMoney2(fullProceeds * ratio * fx);
+      if (Math.abs(tx.amount - expectedRem) <= 1) {
+        remainderIds.add(tx.id);
+      }
+    }
+  }
+
+  return remainderIds;
+}
+
+/**
  * Returns the effective cashflow statistics amount after subtracting any day-trade portion.
  */
 export function getEffectiveTransactionAmount(
-  tx: Pick<Transaction, 'amount' | 'stockTradeId'>,
-  dayTradeExclusions?: ReadonlyMap<string, number>
+  tx: Pick<Transaction, 'amount' | 'stockTradeId'> & { id?: string },
+  dayTradeExclusions?: ReadonlyMap<string, number>,
+  remainderTxIds?: ReadonlySet<string>
 ): number {
+  if (tx.id && remainderTxIds?.has(tx.id)) return tx.amount;
   if (!dayTradeExclusions || !tx.stockTradeId) return tx.amount;
   const ratio = dayTradeExclusions.get(tx.stockTradeId);
   if (ratio == null || !Number.isFinite(ratio) || ratio <= 0) return tx.amount;
@@ -833,25 +909,28 @@ export function getEffectiveTransactionAmount(
  * Returns the excluded day-trade portion of a transaction's amount (0 if not excluded).
  */
 export function getDayTradeExcludedAmount(
-  tx: Pick<Transaction, 'amount' | 'stockTradeId'>,
-  dayTradeExclusions?: ReadonlyMap<string, number>
+  tx: Pick<Transaction, 'amount' | 'stockTradeId'> & { id?: string },
+  dayTradeExclusions?: ReadonlyMap<string, number>,
+  remainderTxIds?: ReadonlySet<string>
 ): number {
+  if (tx.id && remainderTxIds?.has(tx.id)) return 0;
   if (!dayTradeExclusions || !tx.stockTradeId) return 0;
   const ratio = dayTradeExclusions.get(tx.stockTradeId);
   if (ratio == null || !Number.isFinite(ratio) || ratio <= 0) return 0;
-  const effective = getEffectiveTransactionAmount(tx, dayTradeExclusions);
+  const effective = getEffectiveTransactionAmount(tx, dayTradeExclusions, remainderTxIds);
   return Math.max(0, roundMoney2(tx.amount - effective));
 }
 
 /**
  * Computes total net worth (sum of account balances, never credit limits) and monthly cashflow totals
- * (including transfer fees, excluding opening balance, balance adjustment, and day-trade portions).
+ * (including transfer fees, excluding opening balance, balance adjustment, day-trade PnL, and day-trade portions).
  */
 export function computeFinanceSummary(
   accounts: Account[],
   transactions: Transaction[],
   monthPrefix: string, // e.g. '2026-11'
-  dayTradeExclusions?: ReadonlyMap<string, number>
+  dayTradeExclusions?: ReadonlyMap<string, number>,
+  remainderTxIds?: ReadonlySet<string>
 ) {
   const netWorth = accounts.reduce((sum, acc) => sum + acc.balance, 0);
 
@@ -862,10 +941,10 @@ export function computeFinanceSummary(
     if (!tx.date.startsWith(monthPrefix)) continue;
     if (isBalanceSystemCategory(tx.category)) continue;
     if (tx.type === 'income') {
-      const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions);
+      const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions, remainderTxIds);
       if (effectiveAmount > 0) monthlyIncome += effectiveAmount;
     } else if (tx.type === 'expense') {
-      const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions);
+      const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions, remainderTxIds);
       if (effectiveAmount > 0) monthlyExpense += effectiveAmount;
     } else if (tx.type === 'transfer' && tx.fee && tx.fee > 0) {
       monthlyExpense += tx.fee;
@@ -898,13 +977,14 @@ export function resolveTransactionCurrency(
 
 /**
  * Computes net worth and monthly cashflow totals grouped strictly by account currency
- * without cross-currency summing (excluding opening balance, balance adjustment, and day-trade portions).
+ * without cross-currency summing (excluding opening balance, balance adjustment, day-trade PnL, and day-trade portions).
  */
 export function computeFinanceSummaryByCurrency(
   accounts: Account[],
   transactions: Transaction[],
   monthPrefix: string,
-  dayTradeExclusions?: ReadonlyMap<string, number>
+  dayTradeExclusions?: ReadonlyMap<string, number>,
+  remainderTxIds?: ReadonlySet<string>
 ): CurrencyFinanceSummary[] {
   const accountCurrencyMap = new Map<string, string>();
   const buckets = new Map<string, CurrencyFinanceSummary>();
@@ -938,10 +1018,10 @@ export function computeFinanceSummaryByCurrency(
     const code = resolveTransactionCurrency(tx, accountCurrencyMap);
     const bucket = ensureBucket(code);
     if (tx.type === 'income') {
-      const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions);
+      const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions, remainderTxIds);
       if (effectiveAmount > 0) bucket.monthlyIncome += effectiveAmount;
     } else if (tx.type === 'expense') {
-      const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions);
+      const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions, remainderTxIds);
       if (effectiveAmount > 0) bucket.monthlyExpense += effectiveAmount;
     } else if (tx.type === 'transfer' && tx.fee && tx.fee > 0) {
       bucket.monthlyExpense += tx.fee;
@@ -963,6 +1043,76 @@ export function computeFinanceSummaryByCurrency(
       monthlyNet: roundMoney2(b.monthlyIncome - b.monthlyExpense),
     };
   });
+}
+
+export interface AccountMonthlyStats {
+  monthlyIncome: number;
+  monthlyExpense: number;
+  monthlyNet: number;
+  monthlyTransferIn: number;
+  monthlyTransferOut: number;
+}
+
+/**
+ * Computes monthly income, expense (incl. outgoing transfer fees), net cashflow, and
+ * separate transfer-in / transfer-out totals for a single account.
+ */
+export function computeAccountMonthlyStats(
+  accountId: string,
+  transactions: Transaction[],
+  monthPrefix: string,
+  dayTradeExclusions?: ReadonlyMap<string, number>,
+  remainderTxIds?: ReadonlySet<string>
+): AccountMonthlyStats {
+  let monthlyIncome = 0;
+  let monthlyExpense = 0;
+  let monthlyTransferIn = 0;
+  let monthlyTransferOut = 0;
+
+  for (const tx of transactions) {
+    if (!tx.date.startsWith(monthPrefix)) continue;
+
+    if (tx.type === 'transfer') {
+      if (tx.accountId === accountId) {
+        monthlyTransferOut += tx.amount;
+        if (tx.fee && tx.fee > 0) {
+          monthlyExpense += tx.fee;
+        }
+      }
+      if (tx.toAccountId === accountId) {
+        const credited =
+          tx.toAmount != null && Number.isFinite(tx.toAmount)
+            ? tx.toAmount
+            : tx.amount;
+        monthlyTransferIn += credited;
+      }
+      continue;
+    }
+
+    if (tx.accountId !== accountId) continue;
+    if (isBalanceSystemCategory(tx.category)) continue;
+
+    const effectiveAmount = getEffectiveTransactionAmount(
+      tx,
+      dayTradeExclusions,
+      remainderTxIds
+    );
+    if (effectiveAmount <= 0) continue;
+
+    if (tx.type === 'income') {
+      monthlyIncome += effectiveAmount;
+    } else if (tx.type === 'expense') {
+      monthlyExpense += effectiveAmount;
+    }
+  }
+
+  return {
+    monthlyIncome: roundMoney2(monthlyIncome),
+    monthlyExpense: roundMoney2(monthlyExpense),
+    monthlyNet: roundMoney2(monthlyIncome - monthlyExpense),
+    monthlyTransferIn: roundMoney2(monthlyTransferIn),
+    monthlyTransferOut: roundMoney2(monthlyTransferOut),
+  };
 }
 
 /**
@@ -1000,7 +1150,7 @@ function buildDistinctCategoryColorMap(categories: string[]): Map<string, string
 
 /**
  * Aggregates expense-only or income-only transactions for the selected YYYY-MM month by category.
- * Automatically excludes 'transfer', '初始餘額', '餘額校正', and day-trade portions.
+ * Automatically excludes 'transfer', '初始餘額', '餘額校正', '當沖損益', and day-trade portions.
  */
 export function computeCategoryBreakdown(
   transactions: Transaction[],
@@ -1008,7 +1158,8 @@ export function computeCategoryBreakdown(
   kind: CategoryKind,
   currencyFilter?: string,
   accountCurrencyMap?: Map<string, string>,
-  dayTradeExclusions?: ReadonlyMap<string, number>
+  dayTradeExclusions?: ReadonlyMap<string, number>,
+  remainderTxIds?: ReadonlySet<string>
 ): {
   slices: CategoryChartSlice[];
   totalAmount: number;
@@ -1031,7 +1182,11 @@ export function computeCategoryBreakdown(
       }
     }
 
-    const effectiveAmount = getEffectiveTransactionAmount(tx, dayTradeExclusions);
+    const effectiveAmount = getEffectiveTransactionAmount(
+      tx,
+      dayTradeExclusions,
+      remainderTxIds
+    );
     if (!Number.isFinite(effectiveAmount) || effectiveAmount <= 0) continue;
 
     const category = (tx.category || '').trim() || fallbackCategory;
@@ -1060,14 +1215,15 @@ export function computeCategoryBreakdown(
 
 /**
  * Aggregates expense-only transactions for the selected YYYY-MM month by category.
- * Automatically excludes 'income', 'transfer', '初始餘額', '餘額校正', and day-trade portions.
+ * Automatically excludes 'income', 'transfer', '初始餘額', '餘額校正', '當沖損益', and day-trade portions.
  */
 export function computeExpenseBreakdown(
   transactions: Transaction[],
   monthPrefix: string,
   currencyFilter?: string,
   accountCurrencyMap?: Map<string, string>,
-  dayTradeExclusions?: ReadonlyMap<string, number>
+  dayTradeExclusions?: ReadonlyMap<string, number>,
+  remainderTxIds?: ReadonlySet<string>
 ): {
   slices: ExpenseCategorySlice[];
   totalExpense: number;
@@ -1078,21 +1234,23 @@ export function computeExpenseBreakdown(
     'expense',
     currencyFilter,
     accountCurrencyMap,
-    dayTradeExclusions
+    dayTradeExclusions,
+    remainderTxIds
   );
   return { slices, totalExpense: totalAmount };
 }
 
 /**
  * Aggregates income-only transactions for the selected YYYY-MM month by category.
- * Automatically excludes 'expense', 'transfer', '初始餘額', '餘額校正', and day-trade portions.
+ * Automatically excludes 'expense', 'transfer', '初始餘額', '餘額校正', '當沖損益', and day-trade portions.
  */
 export function computeIncomeBreakdown(
   transactions: Transaction[],
   monthPrefix: string,
   currencyFilter?: string,
   accountCurrencyMap?: Map<string, string>,
-  dayTradeExclusions?: ReadonlyMap<string, number>
+  dayTradeExclusions?: ReadonlyMap<string, number>,
+  remainderTxIds?: ReadonlySet<string>
 ): {
   slices: CategoryChartSlice[];
   totalIncome: number;
@@ -1103,7 +1261,8 @@ export function computeIncomeBreakdown(
     'income',
     currencyFilter,
     accountCurrencyMap,
-    dayTradeExclusions
+    dayTradeExclusions,
+    remainderTxIds
   );
   return { slices, totalIncome: totalAmount };
 }
@@ -1551,6 +1710,9 @@ export function deleteStockTradeWithLinkedLocal(
 }
 
 export interface DayTradePairPreview {
+  buyShares: number;
+  sellShares: number;
+  matchedShares: number;
   buyGross: number;
   buyCost: number;
   buyTotal: number;
@@ -1558,14 +1720,24 @@ export interface DayTradePairPreview {
   sellCost: number;
   sellTotal: number;
   grossPnL: number;
+  dayTradeFee: number;
   netPnL: number;
+  excessBuyShares: number;
+  excessBuyCost: number;
+  excessSellShares: number;
+}
+
+function roundShares6(value: number): number {
+  const rounded = Math.round(value * 1_000_000) / 1_000_000;
+  return Math.abs(rounded) <= 1e-9 ? 0 : rounded;
 }
 
 /**
- * Pure preview calculation for a single day-trade pair (shared shares, buy + sell).
+ * Pure preview calculation for a day-trade pair with independent buy & sell shares.
  */
 export function computeDayTradePairPreview(params: {
-  shares: number;
+  buyShares: number;
+  sellShares: number;
   buyPrice: number;
   buyFee: number;
   buyTax: number;
@@ -1573,7 +1745,10 @@ export function computeDayTradePairPreview(params: {
   sellFee: number;
   sellTax: number;
 }): DayTradePairPreview {
-  const shares = params.shares > 0 && Number.isFinite(params.shares) ? params.shares : 0;
+  const buyShares =
+    params.buyShares > 0 && Number.isFinite(params.buyShares) ? params.buyShares : 0;
+  const sellShares =
+    params.sellShares > 0 && Number.isFinite(params.sellShares) ? params.sellShares : 0;
   const buyPrice = params.buyPrice > 0 && Number.isFinite(params.buyPrice) ? params.buyPrice : 0;
   const sellPrice = params.sellPrice > 0 && Number.isFinite(params.sellPrice) ? params.sellPrice : 0;
   const buyFee = params.buyFee >= 0 && Number.isFinite(params.buyFee) ? params.buyFee : 0;
@@ -1581,16 +1756,31 @@ export function computeDayTradePairPreview(params: {
   const sellFee = params.sellFee >= 0 && Number.isFinite(params.sellFee) ? params.sellFee : 0;
   const sellTax = params.sellTax >= 0 && Number.isFinite(params.sellTax) ? params.sellTax : 0;
 
-  const buyGross = roundMoney2(shares * buyPrice);
+  const buyGross = roundMoney2(buyShares * buyPrice);
   const buyCost = roundMoney2(buyFee + buyTax);
   const buyTotal = roundMoney2(buyGross + buyCost);
-  const sellGross = roundMoney2(shares * sellPrice);
+  const sellGross = roundMoney2(sellShares * sellPrice);
   const sellCost = roundMoney2(sellFee + sellTax);
   const sellTotal = roundMoney2(Math.max(0, sellGross - sellCost));
-  const grossPnL = roundMoney2(sellGross - buyGross);
-  const netPnL = roundMoney2(grossPnL - buyCost - sellCost);
+
+  const matchedShares = Math.min(buyShares, sellShares);
+  const grossPnL = roundMoney2(matchedShares * (sellPrice - buyPrice));
+  const buyFeeRatio = buyShares > 0 ? matchedShares / buyShares : 0;
+  const sellFeeRatio = sellShares > 0 ? matchedShares / sellShares : 0;
+  const dayTradeFee = roundMoney2(buyCost * buyFeeRatio + sellCost * sellFeeRatio);
+  const netPnL = roundMoney2(grossPnL - dayTradeFee);
+
+  const excessBuyShares = roundShares6(Math.max(0, buyShares - sellShares));
+  const excessSellShares = roundShares6(Math.max(0, sellShares - buyShares));
+  const excessBuyCost =
+    excessBuyShares > 0 && buyShares > 0
+      ? roundMoney2((buyGross + buyCost) * (excessBuyShares / buyShares))
+      : 0;
 
   return {
+    buyShares,
+    sellShares,
+    matchedShares,
     buyGross,
     buyCost,
     buyTotal,
@@ -1598,8 +1788,133 @@ export function computeDayTradePairPreview(params: {
     sellCost,
     sellTotal,
     grossPnL,
+    dayTradeFee,
     netPnL,
+    excessBuyShares,
+    excessBuyCost,
+    excessSellShares,
   };
+}
+
+export interface DayTradePairInventoryValidation {
+  valid: boolean;
+  availableShares: number;
+  message?: string;
+}
+
+/**
+ * Validates that a day-trade pair does not oversell on its trade date (counting its own
+ * buy leg before its sell leg and excluding future trades), and when editing/existing
+ * pairs are involved, ensures subsequent trades do not dip below zero inventory.
+ */
+export function validateDayTradePairInventory(
+  existingTrades: StockTrade[],
+  input: {
+    symbol: string;
+    currency?: string;
+    date: string;
+    buyShares: number;
+    sellShares: number;
+    excludePairId?: string | null;
+  }
+): DayTradePairInventoryValidation {
+  const sym = input.symbol.trim().toUpperCase();
+  const cur = normalizeCurrencyCode(input.currency);
+  const withoutPair = input.excludePairId
+    ? existingTrades.filter((t) => t.pairId !== input.excludePairId)
+    : existingTrades;
+
+  const priorTrades = withoutPair.filter(
+    (t) =>
+      t.symbol.trim().toUpperCase() === sym &&
+      normalizeCurrencyCode(t.currency) === cur &&
+      t.date <= input.date
+  );
+
+  const priorPortfolio = computeStockPortfolio(priorTrades, {});
+  const heldBeforePair =
+    priorPortfolio.holdings.find((h) => h.symbol === sym && h.currency === cur)?.shares ?? 0;
+  const availableShares = roundShares6(heldBeforePair + input.buyShares);
+
+  if (input.sellShares > input.buyShares + 1e-9 && input.sellShares > availableShares + 1e-9) {
+    return {
+      valid: false,
+      availableShares,
+      message: `賣出股數超過可賣庫存:目前可賣 ${availableShares.toLocaleString('zh-TW')} 股`,
+    };
+  }
+
+  // Also ensure subsequent dates won't drop below zero (e.g., when editing a pair's excess buy downward).
+  if (input.excludePairId) {
+    const simulatedPairTrades: StockTrade[] = [
+      {
+        id: '__dt_pair_buy__',
+        symbol: sym,
+        name: sym,
+        date: input.date,
+        side: 'buy',
+        shares: input.buyShares,
+        price: 0,
+        fee: 0,
+        tax: 0,
+        currency: cur,
+        session: 'regular',
+        tradeTime: '00:00:00',
+        createdAt: '0000-01-01T00:00:00.000Z',
+      },
+      {
+        id: '__dt_pair_sell__',
+        symbol: sym,
+        name: sym,
+        date: input.date,
+        side: 'sell',
+        shares: input.sellShares,
+        price: 0,
+        fee: 0,
+        tax: 0,
+        currency: cur,
+        session: 'regular',
+        tradeTime: '00:00:01',
+        createdAt: '0000-01-01T00:00:01.000Z',
+      },
+    ];
+    const targetSymbols = Array.from(
+      new Set([
+        sym,
+        ...existingTrades
+          .filter((t) => t.pairId === input.excludePairId)
+          .map((t) => t.symbol.trim().toUpperCase()),
+      ])
+    );
+    const chrono = validateStockTradesChronology(
+      [...withoutPair, ...simulatedPairTrades],
+      targetSymbols
+    );
+    if (!chrono.valid) {
+      return {
+        valid: false,
+        availableShares,
+        message: chrono.message,
+      };
+    }
+  }
+
+  return { valid: true, availableShares };
+}
+
+/**
+ * Validates that deleting all legs of a day-trade pair will not cause negative
+ * inventory for any affected symbol.
+ */
+export function validateDeleteDayTradePair(
+  trades: StockTrade[],
+  pairId: string
+): StockChronologyValidation {
+  const pairMembers = trades.filter((t) => t.pairId === pairId);
+  if (pairMembers.length === 0) return { valid: true };
+  const targetSymbols = Array.from(new Set(pairMembers.map((t) => t.symbol)));
+  const remaining = trades.filter((t) => t.pairId !== pairId);
+  return validateStockTradesChronology(remaining, targetSymbols);
 }
 
 export interface DayTradePairFormInput {
@@ -1611,7 +1926,8 @@ export interface DayTradePairFormInput {
   currency: string;
   session: StockSession;
   settleDays: 1 | 2;
-  shares: string | number;
+  buyShares: string | number;
+  sellShares: string | number;
   buyPrice: string | number;
   buyFee: string;
   buyTradeTime?: string;
@@ -1644,9 +1960,9 @@ export function buildDayTradePairPayloads(
     return { valid: false, message: '請輸入有效的三碼英文幣別代碼（例如 USD、JPY）' };
   }
 
-  const sharesCheck = validateStockShares(input.shares, input.market);
-  if (sharesCheck.valid === false) {
-    return { valid: false, message: sharesCheck.message };
+  const buySharesCheck = validateStockShares(input.buyShares, input.market);
+  if (buySharesCheck.valid === false) {
+    return { valid: false, message: `買進${buySharesCheck.message}` };
   }
 
   const buyPriceCheck = validateStockUnitPrice(input.buyPrice, 'buy');
@@ -1657,6 +1973,11 @@ export function buildDayTradePairPayloads(
   const buyFeeCheck = parseStockFeeAndTax(input.buyFee, 'buy');
   if (buyFeeCheck.valid === false) {
     return { valid: false, message: `買進${buyFeeCheck.message}` };
+  }
+
+  const sellSharesCheck = validateStockShares(input.sellShares, input.market);
+  if (sellSharesCheck.valid === false) {
+    return { valid: false, message: `賣出${sellSharesCheck.message}` };
   }
 
   const sellPriceCheck = validateStockUnitPrice(input.sellPrice, 'sell');
@@ -1702,7 +2023,6 @@ export function buildDayTradePairPayloads(
     symbol: sym,
     name: trimmedName,
     date: input.date,
-    shares: sharesCheck.shares,
     settleDays,
     market,
     currency,
@@ -1718,6 +2038,7 @@ export function buildDayTradePairPayloads(
     buy: {
       ...shared,
       side: 'buy',
+      shares: buySharesCheck.shares,
       price: buyPriceCheck.price,
       fee: buyFeeCheck.fee,
       tax: buyFeeCheck.tax,
@@ -1726,6 +2047,7 @@ export function buildDayTradePairPayloads(
     sell: {
       ...shared,
       side: 'sell',
+      shares: sellSharesCheck.shares,
       price: sellPriceCheck.price,
       fee: sellFeeCheck.fee,
       tax: sellFeeCheck.tax,
@@ -1795,16 +2117,155 @@ export function groupPairedTradesForDisplay(sortedTrades: StockTrade[]): Array<{
   return result;
 }
 
+export interface DayTradeLinkedTxPayloads {
+  netTx: Omit<Transaction, 'id' | 'createdAt'> | null;
+  excessTx: Omit<Transaction, 'id' | 'createdAt'> | null;
+  excessLeg: 'buy' | 'sell' | null;
+}
+
+/**
+ * Builds linked cashflow transactions for a day-trade pair:
+ * - Matched M = min(buyShares, sellShares) writes ONE '當沖損益' transaction pointing to
+ *   the buy leg (income if net >= 0, expense if net < 0, omitted if net === 0).
+ * - Remainder shares (if buyShares !== sellShares) write ONE normal '投資交易' buy/sell
+ *   transaction with prorated fee & tax (pointing to the excess side's trade id).
+ * Returns null if cross-currency link is missing a valid positive fxRate.
+ */
+export function createDayTradePairLinkedTransactionPayloads(
+  buyTrade: Pick<
+    StockTrade,
+    'symbol' | 'name' | 'date' | 'shares' | 'price' | 'fee' | 'tax'
+  > & {
+    id?: string;
+    settleDays?: 1 | 2;
+    currency?: string;
+    fxRate?: number;
+  },
+  sellTrade: Pick<
+    StockTrade,
+    'symbol' | 'name' | 'date' | 'shares' | 'price' | 'fee' | 'tax'
+  > & {
+    id?: string;
+    settleDays?: 1 | 2;
+    currency?: string;
+    fxRate?: number;
+  },
+  accountId: string,
+  accountCurrency?: string
+): DayTradeLinkedTxPayloads | null {
+  if (!accountId) {
+    return { netTx: null, excessTx: null, excessLeg: null };
+  }
+
+  const tradeCur = normalizeCurrencyCode(buyTrade.currency);
+  const accCur = accountCurrency ? normalizeCurrencyCode(accountCurrency) : tradeCur;
+  const isCrossCurrency = tradeCur !== accCur;
+  const rawFxRate = buyTrade.fxRate;
+  const effectiveFxRate = isCrossCurrency
+    ? rawFxRate != null && Number.isFinite(rawFxRate) && rawFxRate > 0
+      ? rawFxRate
+      : null
+    : 1;
+
+  if (effectiveFxRate === null) return null;
+
+  const preview = computeDayTradePairPreview({
+    buyShares: buyTrade.shares,
+    sellShares: sellTrade.shares,
+    buyPrice: buyTrade.price,
+    buyFee: buyTrade.fee ?? 0,
+    buyTax: buyTrade.tax ?? 0,
+    sellPrice: sellTrade.price,
+    sellFee: sellTrade.fee ?? 0,
+    sellTax: sellTrade.tax ?? 0,
+  });
+
+  const sym = buyTrade.symbol.trim().toUpperCase();
+  const label =
+    buyTrade.name?.trim() && buyTrade.name.trim() !== sym
+      ? `${sym} ${buyTrade.name.trim()}`
+      : sym;
+  const settlementDate = computeSettlementDate(buyTrade.date, buyTrade.settleDays ?? 2);
+  const fxNoteSuffix = isCrossCurrency
+    ? `，${tradeCur} 匯率 ${effectiveFxRate} 兌 ${accCur}`
+    : '';
+
+  let netTx: Omit<Transaction, 'id' | 'createdAt'> | null = null;
+  if (preview.matchedShares > 0) {
+    const netAmount = roundMoney2(Math.abs(preview.netPnL) * effectiveFxRate);
+    if (netAmount > 0) {
+      netTx = {
+        date: settlementDate,
+        type: preview.netPnL >= 0 ? 'income' : 'expense',
+        amount: netAmount,
+        fee: 0,
+        accountId,
+        ...(buyTrade.id ? { stockTradeId: buyTrade.id } : {}),
+        category: DAY_TRADE_PNL_CATEGORY,
+        note: `${label} 當沖淨損益 ${preview.matchedShares} 股 · 買 ${buyTrade.shares} 賣 ${sellTrade.shares}${fxNoteSuffix}`,
+      };
+    }
+  }
+
+  let excessTx: Omit<Transaction, 'id' | 'createdAt'> | null = null;
+  let excessLeg: 'buy' | 'sell' | null = null;
+
+  if (preview.excessBuyShares > 0 && buyTrade.shares > 0) {
+    const ratio = preview.excessBuyShares / buyTrade.shares;
+    const remFee = roundMoney2((buyTrade.fee ?? 0) * ratio);
+    const remTax = roundMoney2((buyTrade.tax ?? 0) * ratio);
+    const remGross = preview.excessBuyShares * buyTrade.price;
+    const remTotalCost = ((buyTrade.fee ?? 0) + (buyTrade.tax ?? 0)) * ratio;
+    const remAmount = roundMoney2((remGross + remTotalCost) * effectiveFxRate);
+    if (remAmount > 0) {
+      const costNote = remTax > 0 ? `含手續費 ${remFee}、稅 ${remTax}` : `含手續費 ${remFee}`;
+      excessLeg = 'buy';
+      excessTx = {
+        date: settlementDate,
+        type: 'expense',
+        amount: remAmount,
+        fee: 0,
+        accountId,
+        ...(buyTrade.id ? { stockTradeId: buyTrade.id } : {}),
+        category: STOCK_TRADE_CATEGORY,
+        note: `${label} 買入 ${preview.excessBuyShares} 股 @ ${buyTrade.price}（${costNote}${fxNoteSuffix}，當沖剩餘持股）`,
+      };
+    }
+  } else if (preview.excessSellShares > 0 && sellTrade.shares > 0) {
+    const ratio = preview.excessSellShares / sellTrade.shares;
+    const remFee = roundMoney2((sellTrade.fee ?? 0) * ratio);
+    const remTax = roundMoney2((sellTrade.tax ?? 0) * ratio);
+    const remGross = preview.excessSellShares * sellTrade.price;
+    const remTotalCost = ((sellTrade.fee ?? 0) + (sellTrade.tax ?? 0)) * ratio;
+    const remAmount = roundMoney2((remGross - remTotalCost) * effectiveFxRate);
+    if (remAmount > 0) {
+      excessLeg = 'sell';
+      excessTx = {
+        date: settlementDate,
+        type: 'income',
+        amount: remAmount,
+        fee: 0,
+        accountId,
+        ...(sellTrade.id ? { stockTradeId: sellTrade.id } : {}),
+        category: STOCK_TRADE_CATEGORY,
+        note: `${label} 賣出 ${preview.excessSellShares} 股 @ ${sellTrade.price}（扣手續費 ${remFee}、稅 ${remTax}${fxNoteSuffix}，當沖剩餘賣出）`,
+      };
+    }
+  }
+
+  return { netTx, excessTx, excessLeg };
+}
+
 /**
  * Local atomic helper: validates and adds both legs of a day-trade pair plus optional
- * linked buy/sell transactions together. Throws on invariant violations so state never partially mutates.
+ * linked transactions (e.g. net PnL and/or excess remainder) together.
  */
 export function addDayTradePairWithLinkedLocal(
   state: StockLinkedLocalState,
   buyTrade: StockTrade,
   sellTrade: StockTrade,
-  buyLinkedTx: Transaction | null,
-  sellLinkedTx: Transaction | null
+  netLinkedTx: Transaction | null,
+  excessLinkedTx: Transaction | null = null
 ): StockLinkedLocalState {
   if (!buyTrade.pairId || buyTrade.pairId !== sellTrade.pairId) {
     throw new Error('當沖兩筆交易必須使用相同的 pairId');
@@ -1812,16 +2273,33 @@ export function addDayTradePairWithLinkedLocal(
   if (buyTrade.side !== 'buy' || sellTrade.side !== 'sell') {
     throw new Error('當沖組合必須包含一筆買進與一筆賣出');
   }
-  if (buyTrade.shares <= 0 || buyTrade.shares !== sellTrade.shares) {
-    throw new Error('當沖買賣股數必須大於 0 且相同');
+  if (buyTrade.shares <= 0 || sellTrade.shares <= 0) {
+    throw new Error('當沖買進與賣出股數都必須大於 0');
   }
-  if (Boolean(buyLinkedTx) !== Boolean(sellLinkedTx)) {
-    throw new Error('當沖連動資金交易必須同時產生買進與賣出兩筆');
+  const invCheck = validateDayTradePairInventory(state.stockTrades, {
+    symbol: buyTrade.symbol,
+    currency: buyTrade.currency,
+    date: buyTrade.date,
+    buyShares: buyTrade.shares,
+    sellShares: sellTrade.shares,
+  });
+  if (!invCheck.valid) {
+    throw new Error(invCheck.message ?? '賣出股數超過可賣庫存');
   }
 
-  const linkedTxs = [buyLinkedTx, sellLinkedTx].filter(
+  const linkedTxs = [netLinkedTx, excessLinkedTx].filter(
     (tx): tx is Transaction => Boolean(tx)
   );
+  if (netLinkedTx && netLinkedTx.stockTradeId !== buyTrade.id) {
+    throw new Error('當沖淨損益交易必須連動該組的買進交易');
+  }
+  if (
+    excessLinkedTx &&
+    excessLinkedTx.stockTradeId !== buyTrade.id &&
+    excessLinkedTx.stockTradeId !== sellTrade.id
+  ) {
+    throw new Error('當沖剩餘交易必須連動該組的買進或賣出交易');
+  }
   return {
     accounts:
       linkedTxs.length > 0
@@ -1831,21 +2309,21 @@ export function addDayTradePairWithLinkedLocal(
       linkedTxs.length > 0
         ? [...linkedTxs, ...state.transactions]
         : state.transactions,
-    stockTrades: [sellTrade, buyTrade, ...state.stockTrades],
+    stockTrades: [buyTrade, sellTrade, ...state.stockTrades],
   };
 }
 
 /**
- * Local atomic helper: updates both legs of a day-trade pair and synchronizes both
- * linked transactions in one pure transition.
+ * Local atomic helper: updates both legs of a day-trade pair and replaces ALL linked
+ * transactions for that pair in one pure transition (preventing orphaned single-leg txs).
  */
 export function updateDayTradePairWithLinkedLocal(
   state: StockLinkedLocalState,
   updatedBuy: StockTrade,
   updatedSell: StockTrade,
   linkedAccountId?: string,
-  newBuyLinkedTx?: Transaction | null,
-  newSellLinkedTx?: Transaction | null
+  newNetLinkedTx?: Transaction | null,
+  newExcessLinkedTx?: Transaction | null
 ): StockLinkedLocalState {
   const pairId = updatedBuy.pairId;
   if (!pairId || pairId !== updatedSell.pairId) {
@@ -1858,30 +2336,82 @@ export function updateDayTradePairWithLinkedLocal(
   if (updatedBuy.side !== 'buy' || updatedSell.side !== 'sell') {
     throw new Error('當沖組合必須包含一筆買進與一筆賣出');
   }
-  if (updatedBuy.shares <= 0 || updatedBuy.shares !== updatedSell.shares) {
-    throw new Error('當沖買賣股數必須大於 0 且相同');
+  if (updatedBuy.shares <= 0 || updatedSell.shares <= 0) {
+    throw new Error('當沖買進與賣出股數都必須大於 0');
+  }
+  const invCheck = validateDayTradePairInventory(state.stockTrades, {
+    symbol: updatedBuy.symbol,
+    currency: updatedBuy.currency,
+    date: updatedBuy.date,
+    buyShares: updatedBuy.shares,
+    sellShares: updatedSell.shares,
+    excludePairId: pairId,
+  });
+  if (!invCheck.valid) {
+    throw new Error(invCheck.message ?? '賣出股數超過可賣庫存');
   }
 
-  let nextState: StockLinkedLocalState = {
-    accounts: state.accounts,
-    transactions: state.transactions,
-    stockTrades: state.stockTrades,
+  const pairTradeIds = new Set([existingPair.buy.id, existingPair.sell.id]);
+  const oldLinkedTxs = state.transactions.filter(
+    (t) => t.stockTradeId && pairTradeIds.has(t.stockTradeId)
+  );
+  const remainingTxs = state.transactions.filter(
+    (t) => !t.stockTradeId || !pairTradeIds.has(t.stockTradeId)
+  );
+  let nextAccounts =
+    oldLinkedTxs.length > 0
+      ? applyTransactionsBatchToAccounts(state.accounts, oldLinkedTxs, -1)
+      : state.accounts;
+
+  const replacementTxs: Transaction[] = [];
+  if (linkedAccountId) {
+    const newList = [newNetLinkedTx, newExcessLinkedTx].filter(
+      (tx): tx is Transaction => Boolean(tx)
+    );
+    if (newList.length > 0) {
+      replacementTxs.push(...newList);
+    } else if (newNetLinkedTx === undefined && newExcessLinkedTx === undefined) {
+      const destAccount = nextAccounts.find((a) => a.id === linkedAccountId);
+      const built = createDayTradePairLinkedTransactionPayloads(
+        updatedBuy,
+        updatedSell,
+        linkedAccountId,
+        destAccount?.currency
+      );
+      const nowIso = new Date().toISOString();
+      if (built?.netTx) {
+        replacementTxs.push({
+          ...built.netTx,
+          id: `${updatedBuy.id}_dt_net`,
+          stockTradeId: updatedBuy.id,
+          createdAt: nowIso,
+        });
+      }
+      if (built?.excessTx) {
+        const targetId = built.excessLeg === 'sell' ? updatedSell.id : updatedBuy.id;
+        replacementTxs.push({
+          ...built.excessTx,
+          id: `${targetId}_dt_excess`,
+          stockTradeId: targetId,
+          createdAt: nowIso,
+        });
+      }
+    }
+  }
+
+  if (replacementTxs.length > 0) {
+    nextAccounts = applyTransactionsBatchToAccounts(nextAccounts, replacementTxs, 1);
+  }
+
+  return {
+    accounts: nextAccounts,
+    transactions: [...replacementTxs, ...remainingTxs],
+    stockTrades: state.stockTrades.map((t) => {
+      if (t.id === updatedBuy.id) return updatedBuy;
+      if (t.id === updatedSell.id) return updatedSell;
+      return t;
+    }),
   };
-
-  nextState = updateStockTradeWithLinkedLocal(
-    nextState,
-    updatedBuy,
-    linkedAccountId,
-    newBuyLinkedTx
-  );
-  nextState = updateStockTradeWithLinkedLocal(
-    nextState,
-    updatedSell,
-    linkedAccountId,
-    newSellLinkedTx
-  );
-
-  return nextState;
 }
 
 /**

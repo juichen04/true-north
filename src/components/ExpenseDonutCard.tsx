@@ -34,6 +34,7 @@ interface ExpenseDonutCardProps {
   accountNameMap: Map<string, string>;
   accountCurrencyMap?: Map<string, string>;
   dayTradeExclusions?: ReadonlyMap<string, number>;
+  dayTradeRemainderTxIds?: ReadonlySet<string>;
   expenseCategories?: string[];
   categories?: string[];
   selectedCategory?: string | null;
@@ -128,6 +129,7 @@ export function ExpenseDonutCard({
   accountNameMap,
   accountCurrencyMap,
   dayTradeExclusions,
+  dayTradeRemainderTxIds,
   expenseCategories,
   categories,
   selectedCategory,
@@ -202,10 +204,16 @@ export function ExpenseDonutCard({
   const detailEffectiveTotal = useMemo(
     () =>
       detailTransactions.reduce(
-        (sum, tx) => sum + getEffectiveTransactionAmount(tx, dayTradeExclusions),
+        (sum, tx) =>
+          sum +
+          getEffectiveTransactionAmount(
+            tx,
+            dayTradeExclusions,
+            dayTradeRemainderTxIds
+          ),
         0
       ),
-    [detailTransactions, dayTradeExclusions]
+    [detailTransactions, dayTradeExclusions, dayTradeRemainderTxIds]
   );
 
   const detailExcludedTotal = Math.max(0, detailTotal - detailEffectiveTotal);
@@ -635,7 +643,8 @@ export function ExpenseDonutCard({
                       const isChecked = selectedIds.includes(tx.id);
                       const excludedAmount = getDayTradeExcludedAmount(
                         tx,
-                        dayTradeExclusions
+                        dayTradeExclusions,
+                        dayTradeRemainderTxIds
                       );
                       return (
                         <tr

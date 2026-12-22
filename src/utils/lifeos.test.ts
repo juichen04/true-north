@@ -39,8 +39,10 @@ import {
   BALANCE_ADJUSTMENT_CATEGORY,
   buildCategoryDropdownOptions,
   buildDayTradePairPayloads,
+  buildDayTradeRemainderTxIds,
   buildStockPriceKey,
   compareStockTradesChronologically,
+  computeAccountMonthlyStats,
   computeDayTradeExclusions,
   computeDayTradePairPreview,
   computeFinanceSummary,
@@ -50,7 +52,9 @@ import {
   computeStockPortfolio,
   computeStockPortfolioByCurrency,
   createBalanceAdjustmentPayload,
+  createDayTradePairLinkedTransactionPayloads,
   createDefaultCategories,
+  DAY_TRADE_PNL_CATEGORY,
   DEFAULT_EXPENSE_CATEGORY_NAMES,
   DEFAULT_INCOME_CATEGORY_NAMES,
   createInitialBalancePayload,
@@ -71,6 +75,7 @@ import {
   getSortedCategoriesByKind,
   groupPairedTradesForDisplay,
   INITIAL_BALANCE_CATEGORY,
+  isBalanceSystemCategory,
   isDeletedAccountTransaction,
   isJpNonLotWarning,
   isValidCurrencyCode,
@@ -85,6 +90,8 @@ import {
   updateStockTradeWithLinkedLocal,
   validateCategoryName,
   validateCategoryNameForList,
+  validateDayTradePairInventory,
+  validateDeleteDayTradePair,
   validateStockShares,
   validateStockTradesChronology,
   validateStockUnitPrice,
@@ -4596,7 +4603,8 @@ test('day-trade pair payloads, a+b fee parsing, preview PnL, zero-share rejectio
     currency: 'TWD',
     session: 'regular',
     settleDays: 2,
-    shares: '1000',
+    buyShares: '1000',
+    sellShares: '1000',
     buyPrice: '1000',
     buyFee: '142+0',
     buyTradeTime: '09:05',
@@ -4622,7 +4630,8 @@ test('day-trade pair payloads, a+b fee parsing, preview PnL, zero-share rejectio
 
   // Preview gross & net PnL (profit case)
   const profitPreview = computeDayTradePairPreview({
-    shares: 1000,
+    buyShares: 1000,
+    sellShares: 1000,
     buyPrice: 1000,
     buyFee: 142,
     buyTax: 0,
@@ -4630,6 +4639,7 @@ test('day-trade pair payloads, a+b fee parsing, preview PnL, zero-share rejectio
     sellFee: 144,
     sellTax: 1515,
   });
+  assert.equal(profitPreview.matchedShares, 1000);
   assert.equal(profitPreview.buyGross, 1000000);
   assert.equal(profitPreview.buyCost, 142);
   assert.equal(profitPreview.buyTotal, 1000142);
@@ -4637,11 +4647,15 @@ test('day-trade pair payloads, a+b fee parsing, preview PnL, zero-share rejectio
   assert.equal(profitPreview.sellCost, 1659);
   assert.equal(profitPreview.sellTotal, 1008341);
   assert.equal(profitPreview.grossPnL, 10000);
+  assert.equal(profitPreview.dayTradeFee, 1801);
   assert.equal(profitPreview.netPnL, 8199);
+  assert.equal(profitPreview.excessBuyShares, 0);
+  assert.equal(profitPreview.excessSellShares, 0);
 
   // Preview loss case
   const lossPreview = computeDayTradePairPreview({
-    shares: 1000,
+    buyShares: 1000,
+    sellShares: 1000,
     buyPrice: 1005,
     buyFee: 143,
     buyTax: 0,
@@ -4661,13 +4675,31 @@ test('day-trade pair payloads, a+b fee parsing, preview PnL, zero-share rejectio
     currency: 'TWD',
     session: 'regular',
     settleDays: 2,
-    shares: '0',
+    buyShares: '0',
+    sellShares: '1000',
     buyPrice: '1000',
     buyFee: '20',
     sellPrice: '1010',
     sellFee: '20+5',
   });
   assert.equal(zeroShares.valid, false);
+
+  const zeroSellShares = buildDayTradePairPayloads({
+    symbol: '2330',
+    name: '台積電',
+    date: '2026-12-22',
+    market: 'TW',
+    currency: 'TWD',
+    session: 'regular',
+    settleDays: 2,
+    buyShares: '1000',
+    sellShares: '0',
+    buyPrice: '1000',
+    buyFee: '20',
+    sellPrice: '1010',
+    sellFee: '20+5',
+  });
+  assert.equal(zeroSellShares.valid, false);
 
   const fracTwShares = buildDayTradePairPayloads({
     symbol: '2330',
@@ -4677,7 +4709,8 @@ test('day-trade pair payloads, a+b fee parsing, preview PnL, zero-share rejectio
     currency: 'TWD',
     session: 'regular',
     settleDays: 2,
-    shares: '100.5',
+    buyShares: '100.5',
+    sellShares: '100',
     buyPrice: '1000',
     buyFee: '20',
     sellPrice: '1010',
@@ -4693,7 +4726,8 @@ test('day-trade pair payloads, a+b fee parsing, preview PnL, zero-share rejectio
     currency: 'TWD',
     session: 'regular',
     settleDays: 2,
-    shares: '1000',
+    buyShares: '1000',
+    sellShares: '1000',
     buyPrice: '1000',
     buyFee: '20+5+1',
     sellPrice: '1010',
@@ -4713,7 +4747,8 @@ test('day-trade pair payloads, a+b fee parsing, preview PnL, zero-share rejectio
     currency: 'USD',
     session: 'regular',
     settleDays: 1,
-    shares: '10',
+    buyShares: '10',
+    sellShares: '10',
     buyPrice: '200',
     buyFee: '1',
     sellPrice: '205',
@@ -4796,34 +4831,43 @@ test('day-trade pair atomic create/update/delete/rollback with linked transactio
     tradeTime: '10:15',
   };
 
-  const buyTxPayload = createLinkedStockTransactionPayload(buyPayload, 'acc-sec', 'TWD');
-  const sellTxPayload = createLinkedStockTransactionPayload(sellPayload, 'acc-sec', 'TWD');
-  assert.ok(buyTxPayload && buyTxPayload.type === 'expense');
-  assert.ok(sellTxPayload && sellTxPayload.type === 'income');
+  const linkedPayloads = createDayTradePairLinkedTransactionPayloads(
+    buyPayload,
+    sellPayload,
+    'acc-sec',
+    'TWD'
+  );
+  assert.ok(linkedPayloads && linkedPayloads.netTx);
+  assert.equal(linkedPayloads.netTx.category, DAY_TRADE_PNL_CATEGORY);
+  assert.equal(linkedPayloads.netTx.type, 'income');
+  assert.equal(linkedPayloads.netTx.amount, 8199);
+  assert.equal(linkedPayloads.excessTx, null);
 
   const createdPair = await storageService.createDayTradePair(
     buyPayload,
     sellPayload,
-    buyTxPayload,
-    sellTxPayload,
+    linkedPayloads.netTx,
+    linkedPayloads.excessTx,
+    linkedPayloads.excessLeg,
     null
   );
   assert.ok(createdPair.pairId);
   assert.equal(createdPair.buy.pairId, createdPair.pairId);
   assert.equal(createdPair.sell.pairId, createdPair.pairId);
-  assert.equal(createdPair.buyTx?.stockTradeId, createdPair.buy.id);
-  assert.equal(createdPair.sellTx?.stockTradeId, createdPair.sell.id);
+  assert.equal(createdPair.netTx?.stockTradeId, createdPair.buy.id);
+  assert.equal(createdPair.netTx?.category, DAY_TRADE_PNL_CATEGORY);
+  assert.equal(createdPair.excessTx, null);
 
   state = addDayTradePairWithLinkedLocal(
     state,
     createdPair.buy,
     createdPair.sell,
-    createdPair.buyTx,
-    createdPair.sellTx
+    createdPair.netTx,
+    createdPair.excessTx
   );
   assert.equal(state.stockTrades.length, 3); // 1 legacy + 2 paired
-  assert.equal(state.transactions.length, 2);
-  // Balance = 2000000 - 1000142 + 1008341 = 2008199 (+8199 net profit)
+  assert.equal(state.transactions.length, 1); // only 1 當沖損益 net tx
+  // Balance = 2000000 + 8199 = 2008199
   assert.equal(state.accounts[0].balance, 2008199);
 
   // Day-trade PnL & legacy holdings remain completely accurate (0050 untouched, 2330 net 0 shares)
@@ -4834,7 +4878,7 @@ test('day-trade pair atomic create/update/delete/rollback with linked transactio
   assert.equal(portfolio.holdings[0].symbol, '0050');
   assert.equal(portfolio.holdings[0].shares, 1000);
 
-  // 2. Atomic rollback: mismatched pairId / missing one linked tx throws and leaves state completely unchanged
+  // 2. Atomic rollback: mismatched pairId / missing stockTradeId throws and leaves state completely unchanged
   const snapshotBeforeFail = structuredClone(state);
   assert.throws(() =>
     addDayTradePairWithLinkedLocal(
@@ -4850,13 +4894,13 @@ test('day-trade pair atomic create/update/delete/rollback with linked transactio
       state,
       { ...createdPair.buy, id: 'bad-b2', pairId: 'pair-same' },
       { ...createdPair.sell, id: 'bad-s2', pairId: 'pair-same' },
-      createdPair.buyTx,
+      { ...createdPair.netTx!, stockTradeId: 'wrong-id' },
       null
     )
   );
   assert.deepEqual(state, snapshotBeforeFail);
 
-  // 3. Edit pair simultaneously updates BOTH legs and BOTH linked transactions + account balance
+  // 3. Edit pair simultaneously updates BOTH legs, replaces linked net tx, and updates account balance
   const updatedBuy: StockTrade = {
     ...createdPair.buy,
     price: 1000,
@@ -4882,7 +4926,9 @@ test('day-trade pair atomic create/update/delete/rollback with linked transactio
   assert.equal(foundAfterUpdate.sell.tax, 1522);
   // New net PnL = (1015000 - 1000000) - 100 - (100 + 1522) = 15000 - 1722 = 13278
   assert.equal(state.accounts[0].balance, 2000000 + 13278);
-  assert.equal(state.transactions.length, 2);
+  assert.equal(state.transactions.length, 1);
+  assert.equal(state.transactions[0].amount, 13278);
+  assert.equal(state.transactions[0].category, DAY_TRADE_PNL_CATEGORY);
 
   // 4. Backup JSON & CSV round-trip preserves pairId and keeps legacy trade pairId undefined
   const backupData: LifeOSData = {
@@ -4905,13 +4951,571 @@ test('day-trade pair atomic create/update/delete/rollback with linked transactio
   assert.ok(csv.includes('當沖配對ID'));
   assert.ok(csv.includes(createdPair.pairId));
 
-  // 5. Delete pair removes BOTH stock legs, BOTH linked transactions, and restores balance while leaving legacy trade untouched
+  // 5. Delete pair removes BOTH stock legs, ALL linked transactions, and restores balance while leaving legacy trade untouched
   state = deleteDayTradePairWithLinkedLocal(state, createdPair.pairId);
   assert.equal(state.stockTrades.length, 1);
   assert.equal(state.stockTrades[0].id, 'legacy-buy-1');
   assert.equal(state.transactions.length, 0);
   assert.equal(state.accounts[0].balance, 2000000);
 });
+
+test('asymmetric day-trade pairs support independent buy/sell shares, fee proration, inventory checks, and deletion guards', async () => {
+  // 1. Buy 4000 @ 100 (fee 400), Sell 3000 @ 105 (fee 450 + tax 450 = 900)
+  //    Matched M = 3000, gross = 3000 * (105 - 100) = 15000
+  //    dayTradeFee = 400 * (3000/4000) + 900 * (3000/3000) = 300 + 900 = 1200
+  //    netPnL = 15000 - 1200 = 13800
+  //    excessBuy = 1000, excessBuyCost = (400000 + 400) * (1000/4000) = 100100
+  const buyMorePreview = computeDayTradePairPreview({
+    buyShares: 4000,
+    sellShares: 3000,
+    buyPrice: 100,
+    buyFee: 400,
+    buyTax: 0,
+    sellPrice: 105,
+    sellFee: 450,
+    sellTax: 450,
+  });
+  assert.equal(buyMorePreview.matchedShares, 3000);
+  assert.equal(buyMorePreview.grossPnL, 15000);
+  assert.equal(buyMorePreview.dayTradeFee, 1200);
+  assert.equal(buyMorePreview.netPnL, 13800);
+  assert.equal(buyMorePreview.excessBuyShares, 1000);
+  assert.equal(buyMorePreview.excessBuyCost, 100100);
+  assert.equal(buyMorePreview.excessSellShares, 0);
+
+  // Build payloads preserve distinct buy/sell shares
+  const builtBuyMore = buildDayTradePairPayloads({
+    symbol: '2317',
+    name: '鴻海',
+    date: '2026-12-22',
+    market: 'TW',
+    currency: 'TWD',
+    session: 'regular',
+    settleDays: 2,
+    buyShares: '4000',
+    sellShares: '3000',
+    buyPrice: '100',
+    buyFee: '400',
+    sellPrice: '105',
+    sellFee: '450+450',
+  });
+  assert.equal(builtBuyMore.valid, true);
+  if (!builtBuyMore.valid) return;
+  assert.equal(builtBuyMore.buy.shares, 4000);
+  assert.equal(builtBuyMore.sell.shares, 3000);
+
+  // Persist via storageService & local helper => two legs keep distinct shares, remaining 1000 shares become holding
+  const createdBuyMore = await storageService.createDayTradePair(
+    builtBuyMore.buy,
+    builtBuyMore.sell,
+    null,
+    null,
+    null,
+    null
+  );
+  assert.equal(createdBuyMore.buy.shares, 4000);
+  assert.equal(createdBuyMore.sell.shares, 3000);
+  assert.equal(createdBuyMore.buy.pairId, createdBuyMore.sell.pairId);
+
+  let state = addDayTradePairWithLinkedLocal(
+    { accounts: [], transactions: [], stockTrades: [] },
+    createdBuyMore.buy,
+    createdBuyMore.sell,
+    null,
+    null
+  );
+  const holdingsAfterBuyMore = computeStockPortfolio(state.stockTrades, { '2317': 105 });
+  assert.equal(holdingsAfterBuyMore.holdings.length, 1);
+  assert.equal(holdingsAfterBuyMore.holdings[0].shares, 1000);
+  assert.equal(roundMoney2(holdingsAfterBuyMore.holdings[0].totalInvested), 100100);
+
+  const dayTradeAfterBuyMore = computeDayTradePnL(state.stockTrades, '2026-12');
+  assert.equal(dayTradeAfterBuyMore.summary.netPnL, 13800);
+
+  // 2. Buy 1000, Sell 3000 with NO prior inventory (and a FUTURE buy of 5000 on 2026-12-25) => MUST REJECT
+  const futureOnlyTrades: StockTrade[] = [
+    {
+      id: 'future-buy',
+      symbol: '2603',
+      name: '長榮',
+      date: '2026-12-25',
+      side: 'buy',
+      shares: 5000,
+      price: 200,
+      fee: 100,
+      tax: 0,
+      currency: 'TWD',
+      createdAt: '2026-12-25T01:00:00Z',
+    },
+  ];
+  const insufficientCheck = validateDayTradePairInventory(futureOnlyTrades, {
+    symbol: '2603',
+    currency: 'TWD',
+    date: '2026-12-22',
+    buyShares: 1000,
+    sellShares: 3000,
+  });
+  assert.equal(insufficientCheck.valid, false);
+  assert.equal(insufficientCheck.availableShares, 1000);
+  assert.equal(insufficientCheck.message, '賣出股數超過可賣庫存:目前可賣 1,000 股');
+
+  // Preview for sell > buy shows excessSellShares = 2000 and fee proration accurately
+  // Buy 1000 @ 200 (cost 200), Sell 3000 @ 210 (cost 1500) => M = 1000, gross = 10000
+  // dayTradeFee = 200 * (1000/1000) + 1500 * (1000/3000) = 200 + 500 = 700, net = 9300
+  const sellMorePreview = computeDayTradePairPreview({
+    buyShares: 1000,
+    sellShares: 3000,
+    buyPrice: 200,
+    buyFee: 200,
+    buyTax: 0,
+    sellPrice: 210,
+    sellFee: 600,
+    sellTax: 900,
+  });
+  assert.equal(sellMorePreview.matchedShares, 1000);
+  assert.equal(sellMorePreview.grossPnL, 10000);
+  assert.equal(sellMorePreview.dayTradeFee, 700);
+  assert.equal(sellMorePreview.netPnL, 9300);
+  assert.equal(sellMorePreview.excessBuyShares, 0);
+  assert.equal(sellMorePreview.excessSellShares, 2000);
+
+  // addDayTradePairWithLinkedLocal also throws and leaves state unchanged when overselling
+  const snapshot = structuredClone(state);
+  assert.throws(
+    () =>
+      addDayTradePairWithLinkedLocal(
+        { ...state, stockTrades: futureOnlyTrades },
+        {
+          id: 'bad-b',
+          pairId: 'bad-pair',
+          symbol: '2603',
+          name: '長榮',
+          date: '2026-12-22',
+          side: 'buy',
+          shares: 1000,
+          price: 200,
+          fee: 200,
+          tax: 0,
+          currency: 'TWD',
+          createdAt: '2026-12-22T01:00:00Z',
+        },
+        {
+          id: 'bad-s',
+          pairId: 'bad-pair',
+          symbol: '2603',
+          name: '長榮',
+          date: '2026-12-22',
+          side: 'sell',
+          shares: 3000,
+          price: 210,
+          fee: 600,
+          tax: 900,
+          currency: 'TWD',
+          createdAt: '2026-12-22T01:00:00Z',
+        },
+        null,
+        null
+      ),
+    /賣出股數超過可賣庫存:目前可賣 1,000 股/
+  );
+  assert.deepEqual(state, snapshot);
+
+  // 3. Buy 1000, Sell 3000 WITH existing inventory 2000 prior to trade date => ALLOWED (own buy counted before sell)
+  const priorInventoryTrades: StockTrade[] = [
+    {
+      id: 'prior-buy',
+      symbol: '2603',
+      name: '長榮',
+      date: '2026-12-20',
+      side: 'buy',
+      shares: 2000,
+      price: 195,
+      fee: 200,
+      tax: 0,
+      currency: 'TWD',
+      createdAt: '2026-12-20T01:00:00Z',
+    },
+  ];
+  const allowedCheck = validateDayTradePairInventory(priorInventoryTrades, {
+    symbol: '2603',
+    currency: 'TWD',
+    date: '2026-12-22',
+    buyShares: 1000,
+    sellShares: 3000,
+  });
+  assert.equal(allowedCheck.valid, true);
+  assert.equal(allowedCheck.availableShares, 3000);
+
+  const afterSellMore = addDayTradePairWithLinkedLocal(
+    { accounts: [], transactions: [], stockTrades: priorInventoryTrades },
+    {
+      id: 'ok-b',
+      pairId: 'ok-pair',
+      symbol: '2603',
+      name: '長榮',
+      date: '2026-12-22',
+      side: 'buy',
+      shares: 1000,
+      price: 200,
+      fee: 200,
+      tax: 0,
+      currency: 'TWD',
+      createdAt: '2026-12-22T01:00:00Z',
+    },
+    {
+      id: 'ok-s',
+      pairId: 'ok-pair',
+      symbol: '2603',
+      name: '長榮',
+      date: '2026-12-22',
+      side: 'sell',
+      shares: 3000,
+      price: 210,
+      fee: 600,
+      tax: 900,
+      currency: 'TWD',
+      createdAt: '2026-12-22T01:00:00Z',
+    },
+    null,
+    null
+  );
+  const holdingsAfterSellMore = computeStockPortfolio(afterSellMore.stockTrades, {});
+  assert.equal(holdingsAfterSellMore.holdings.length, 0);
+  assert.equal(holdingsAfterSellMore.warnings.length, 0);
+
+  // 4. Editing pair downward to violate later sell is rejected; deleting pair when later sell depends on excess buy is rejected
+  const laterSellTrade: StockTrade = {
+    id: 'later-sell-2317',
+    symbol: '2317',
+    name: '鴻海',
+    date: '2026-12-25',
+    side: 'sell',
+    shares: 1000,
+    price: 110,
+    fee: 100,
+    tax: 300,
+    currency: 'TWD',
+    createdAt: '2026-12-25T01:00:00Z',
+  };
+  state = {
+    ...state,
+    stockTrades: [...state.stockTrades, laterSellTrade],
+  };
+  const editShrinkCheck = validateDayTradePairInventory(state.stockTrades, {
+    symbol: '2317',
+    currency: 'TWD',
+    date: '2026-12-22',
+    buyShares: 3000,
+    sellShares: 3000,
+    excludePairId: createdBuyMore.pairId,
+  });
+  assert.equal(editShrinkCheck.valid, false);
+  assert.ok(editShrinkCheck.message?.includes('庫存為負'));
+
+  const deleteCheck = validateDeleteDayTradePair(state.stockTrades, createdBuyMore.pairId);
+  assert.equal(deleteCheck.valid, false);
+  assert.ok(deleteCheck.message?.includes('2317'));
+  assert.ok(deleteCheck.message?.includes('庫存為負'));
+});
+
+test('day-trade net PnL linked tx rules, exclusion from stats, remainder tx preservation, and account detail stats', async () => {
+  assert.equal(isBalanceSystemCategory(DAY_TRADE_PNL_CATEGORY), true);
+
+  const accMain: Account = {
+    id: 'acc-main',
+    name: '交割帳戶',
+    type: '銀行活存',
+    balance: 500000,
+    currency: 'TWD',
+  };
+  const accOther: Account = {
+    id: 'acc-other',
+    name: '生活帳戶',
+    type: '銀行活存',
+    balance: 20000,
+    currency: 'TWD',
+  };
+
+  // 1. Same-day buy 1000 / sell 1000 LOSS => expense 當沖損益 tx
+  const lossBuy: Omit<StockTrade, 'id' | 'createdAt'> = {
+    symbol: '2330',
+    name: '台積電',
+    date: '2026-12-10',
+    side: 'buy',
+    shares: 1000,
+    price: 1000,
+    fee: 142,
+    tax: 0,
+    settleDays: 2,
+    currency: 'TWD',
+  };
+  const lossSell: Omit<StockTrade, 'id' | 'createdAt'> = {
+    ...lossBuy,
+    side: 'sell',
+    price: 990,
+    fee: 141,
+    tax: 1485,
+  };
+  const lossPayloads = createDayTradePairLinkedTransactionPayloads(lossBuy, lossSell, 'acc-main', 'TWD');
+  assert.ok(lossPayloads?.netTx);
+  assert.equal(lossPayloads.netTx.category, DAY_TRADE_PNL_CATEGORY);
+  assert.equal(lossPayloads.netTx.type, 'expense');
+  // gross = -10000, fees = 142 + 141 + 1485 = 1768 => net = -11768
+  assert.equal(lossPayloads.netTx.amount, 11768);
+  assert.equal(lossPayloads.netTx.note, '2330 台積電 當沖淨損益 1000 股 · 買 1000 賣 1000');
+  assert.equal(lossPayloads.excessTx, null);
+
+  // 2. Same-day buy 1000 / sell 1000 with net PnL === 0 => NO 當沖損益 tx written
+  const breakEvenBuy: Omit<StockTrade, 'id' | 'createdAt'> = {
+    symbol: '2454',
+    name: '聯發科',
+    date: '2026-12-11',
+    side: 'buy',
+    shares: 1000,
+    price: 1000,
+    fee: 100,
+    tax: 0,
+    settleDays: 2,
+    currency: 'TWD',
+  };
+  const breakEvenSell: Omit<StockTrade, 'id' | 'createdAt'> = {
+    ...breakEvenBuy,
+    side: 'sell',
+    price: 1001,
+    fee: 100,
+    tax: 800,
+  };
+  const breakEvenPayloads = createDayTradePairLinkedTransactionPayloads(breakEvenBuy, breakEvenSell, 'acc-main', 'TWD');
+  assert.ok(breakEvenPayloads);
+  assert.equal(breakEvenPayloads.netTx, null);
+  assert.equal(breakEvenPayloads.excessTx, null);
+
+  // 3. Asymmetric buy 4000 / sell 3000 => M=3000 當沖損益 tx + 1000-share normal buy tx
+  const asymBuy: Omit<StockTrade, 'id' | 'createdAt'> = {
+    symbol: '2317',
+    name: '鴻海',
+    date: '2026-12-15',
+    side: 'buy',
+    shares: 4000,
+    price: 100,
+    fee: 400,
+    tax: 0,
+    settleDays: 2,
+    currency: 'TWD',
+  };
+  const asymSell: Omit<StockTrade, 'id' | 'createdAt'> = {
+    ...asymBuy,
+    side: 'sell',
+    shares: 3000,
+    price: 105,
+    fee: 450,
+    tax: 450,
+  };
+  const asymPayloads = createDayTradePairLinkedTransactionPayloads(asymBuy, asymSell, 'acc-main', 'TWD');
+  assert.ok(asymPayloads?.netTx && asymPayloads?.excessTx);
+  assert.equal(asymPayloads.netTx.category, DAY_TRADE_PNL_CATEGORY);
+  assert.equal(asymPayloads.netTx.type, 'income');
+  assert.equal(asymPayloads.netTx.amount, 13800);
+  assert.equal(asymPayloads.netTx.note, '2317 鴻海 當沖淨損益 3000 股 · 買 4000 賣 3000');
+  assert.equal(asymPayloads.excessLeg, 'buy');
+  assert.equal(asymPayloads.excessTx.category, STOCK_TRADE_CATEGORY);
+  assert.equal(asymPayloads.excessTx.type, 'expense');
+  assert.equal(asymPayloads.excessTx.amount, 100100);
+
+  const createdAsym = await storageService.createDayTradePair(
+    asymBuy,
+    asymSell,
+    asymPayloads.netTx,
+    asymPayloads.excessTx,
+    asymPayloads.excessLeg,
+    null
+  );
+  let state = addDayTradePairWithLinkedLocal(
+    { accounts: [accMain, accOther], transactions: [], stockTrades: [] },
+    createdAsym.buy,
+    createdAsym.sell,
+    createdAsym.netTx,
+    createdAsym.excessTx
+  );
+  assert.equal(state.transactions.length, 2);
+  // Balance = 500000 + 13800 - 100100 = 413700
+  assert.equal(state.accounts[0].balance, 413700);
+
+  // Add normal income, expense, transfer, and previous-month tx for stats & account detail verification
+  const normalTxs: Transaction[] = [
+    {
+      id: 'tx-salary',
+      date: '2026-12-05',
+      type: 'income',
+      amount: 50000,
+      fee: 0,
+      accountId: 'acc-main',
+      category: '薪資',
+      note: '12月薪資',
+      createdAt: '2026-12-05T01:00:00Z',
+    },
+    {
+      id: 'tx-transfer',
+      date: '2026-12-06',
+      type: 'transfer',
+      amount: 10000,
+      fee: 15,
+      accountId: 'acc-main',
+      toAccountId: 'acc-other',
+      category: '帳戶互轉',
+      note: '生活費',
+      createdAt: '2026-12-06T01:00:00Z',
+    },
+    {
+      id: 'tx-food-other',
+      date: '2026-12-07',
+      type: 'expense',
+      amount: 300,
+      fee: 0,
+      accountId: 'acc-other',
+      category: '餐飲',
+      note: '午餐',
+      createdAt: '2026-12-07T01:00:00Z',
+    },
+    {
+      id: 'tx-nov-income',
+      date: '2026-11-20',
+      type: 'income',
+      amount: 45000,
+      fee: 0,
+      accountId: 'acc-main',
+      category: '薪資',
+      note: '11月薪資',
+      createdAt: '2026-11-20T01:00:00Z',
+    },
+  ];
+  state = {
+    ...state,
+    transactions: [...state.transactions, ...normalTxs],
+  };
+
+  // remainderTxIds protects the 100100 remainder buy tx from being double-excluded
+  const exclusions = computeDayTradeExclusions(state.stockTrades);
+  const remainderTxIds = buildDayTradeRemainderTxIds(state.transactions, state.stockTrades);
+  assert.equal(remainderTxIds.has(createdAsym.excessTx!.id), true);
+
+  // Overall finance summary: income = 50000 (當沖損益 13800 excluded!), expense = 100100 + 15 + 300 = 100415
+  const summary = computeFinanceSummary(
+    state.accounts,
+    state.transactions,
+    '2026-12',
+    exclusions,
+    remainderTxIds
+  );
+  assert.equal(summary.monthlyIncome, 50000);
+  assert.equal(summary.monthlyExpense, 100415);
+
+  const incomeBreakdown = computeIncomeBreakdown(
+    state.transactions,
+    '2026-12',
+    undefined,
+    undefined,
+    exclusions,
+    remainderTxIds
+  );
+  assert.equal(incomeBreakdown.totalIncome, 50000);
+  assert.equal(incomeBreakdown.slices.some((s) => s.category === DAY_TRADE_PNL_CATEGORY), false);
+
+  const expenseBreakdown = computeExpenseBreakdown(
+    state.transactions,
+    '2026-12',
+    undefined,
+    undefined,
+    exclusions,
+    remainderTxIds
+  );
+  assert.equal(expenseBreakdown.totalExpense, 100400); // transfers excluded from category chart
+  assert.equal(expenseBreakdown.slices.find((s) => s.category === STOCK_TRADE_CATEGORY)?.amount, 100100);
+
+  // AccountDetail stats for acc-main in 2026-12: income 50000, expense 100100 + 15 fee = 100115, transferOut 10000, transferIn 0
+  const mainDecStats = computeAccountMonthlyStats(
+    'acc-main',
+    state.transactions,
+    '2026-12',
+    exclusions,
+    remainderTxIds
+  );
+  assert.equal(mainDecStats.monthlyIncome, 50000);
+  assert.equal(mainDecStats.monthlyExpense, 100115);
+  assert.equal(mainDecStats.monthlyNet, -50115);
+  assert.equal(mainDecStats.monthlyTransferOut, 10000);
+  assert.equal(mainDecStats.monthlyTransferIn, 0);
+
+  // AccountDetail stats for acc-other in 2026-12: income 0, expense 300, transferIn 10000, transferOut 0
+  const otherDecStats = computeAccountMonthlyStats(
+    'acc-other',
+    state.transactions,
+    '2026-12',
+    exclusions,
+    remainderTxIds
+  );
+  assert.equal(otherDecStats.monthlyIncome, 0);
+  assert.equal(otherDecStats.monthlyExpense, 300);
+  assert.equal(otherDecStats.monthlyTransferIn, 10000);
+  assert.equal(otherDecStats.monthlyTransferOut, 0);
+
+  // Month switching to 2026-11
+  const mainNovStats = computeAccountMonthlyStats(
+    'acc-main',
+    state.transactions,
+    '2026-11',
+    exclusions,
+    remainderTxIds
+  );
+  assert.equal(mainNovStats.monthlyIncome, 45000);
+  assert.equal(mainNovStats.monthlyExpense, 0);
+
+  // Asymmetric pair with netPnL === 0 STILL protects remainder buy tx via amount fallback
+  const zeroNetBuy: StockTrade = {
+    id: 'zn-b',
+    pairId: 'zn-pair',
+    symbol: '2881',
+    name: '富邦金',
+    date: '2026-12-18',
+    side: 'buy',
+    shares: 2000,
+    price: 100,
+    fee: 100,
+    tax: 0,
+    settleDays: 2,
+    currency: 'TWD',
+    createdAt: '2026-12-18T01:00:00Z',
+  };
+  const zeroNetSell: StockTrade = {
+    ...zeroNetBuy,
+    id: 'zn-s',
+    side: 'sell',
+    shares: 1000,
+    price: 101,
+    fee: 100,
+    tax: 850,
+  };
+  const znPayloads = createDayTradePairLinkedTransactionPayloads(zeroNetBuy, zeroNetSell, 'acc-main', 'TWD');
+  assert.equal(znPayloads?.netTx, null);
+  assert.ok(znPayloads?.excessTx);
+  const znExcessTx: Transaction = {
+    ...znPayloads.excessTx,
+    id: 'zn-rem-tx',
+    createdAt: '2026-12-18T01:00:00Z',
+  };
+  const znRemainderSet = buildDayTradeRemainderTxIds([znExcessTx], [zeroNetBuy, zeroNetSell]);
+  assert.equal(znRemainderSet.has('zn-rem-tx'), true);
+
+  // Delete asymmetric pair cleans up BOTH 當沖損益 AND 投資交易 remainder txs and restores balance
+  state = deleteDayTradePairWithLinkedLocal(state, createdAsym.pairId);
+  assert.equal(state.stockTrades.length, 0);
+  assert.equal(
+    state.transactions.some((t) => t.id === createdAsym.netTx!.id || t.id === createdAsym.excessTx!.id),
+    false
+  );
+  assert.equal(state.accounts[0].balance, 500000);
+});
+
 
 
 

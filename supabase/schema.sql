@@ -847,11 +847,13 @@ GRANT EXECUTE ON FUNCTION public.delete_account_with_mode(UUID, TEXT) TO authent
 -- 9. 當沖成對交易原子 RPC：新增 / 編輯 / 刪除 (SECURITY INVOKER)
 --    任一筆股票或連動資金交易失敗時，PostgreSQL 會自動整筆交易回滾
 -- ============================================================================
+DROP FUNCTION IF EXISTS public.create_day_trade_pair(JSONB, JSONB, JSONB, JSONB);
 CREATE OR REPLACE FUNCTION public.create_day_trade_pair(
   p_buy JSONB,
   p_sell JSONB,
-  p_buy_tx JSONB DEFAULT NULL,
-  p_sell_tx JSONB DEFAULT NULL
+  p_net_tx JSONB DEFAULT NULL,
+  p_excess_tx JSONB DEFAULT NULL,
+  p_excess_leg TEXT DEFAULT NULL
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -865,10 +867,13 @@ DECLARE
   v_sell_id UUID;
   v_buy_row public.stocks;
   v_sell_row public.stocks;
-  v_buy_tx_row public.transactions;
-  v_sell_tx_row public.transactions;
-  v_buy_tx_acc_id UUID;
-  v_sell_tx_acc_id UUID;
+  v_net_tx_row public.transactions;
+  v_excess_tx_row public.transactions;
+  v_net_tx_acc_id UUID;
+  v_excess_tx_acc_id UUID;
+  v_net_tx_type TEXT;
+  v_excess_tx_type TEXT;
+  v_excess_target_id UUID;
 BEGIN
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'Authentication required';
@@ -904,10 +909,6 @@ BEGIN
 
   IF (p_buy->>'shares')::numeric <= 0 OR (p_sell->>'shares')::numeric <= 0 THEN
     RAISE EXCEPTION 'Shares must be greater than 0';
-  END IF;
-
-  IF (p_buy->>'shares')::numeric <> (p_sell->>'shares')::numeric THEN
-    RAISE EXCEPTION 'Day trade legs must share the same shares';
   END IF;
 
   INSERT INTO public.stocks (
@@ -962,12 +963,20 @@ BEGIN
   )
   RETURNING * INTO v_sell_row;
 
-  IF p_buy_tx IS NOT NULL AND jsonb_typeof(p_buy_tx) = 'object' THEN
-    v_buy_tx_acc_id := NULLIF(p_buy_tx->>'account_id', '')::uuid;
-    IF v_buy_tx_acc_id IS NULL OR NOT EXISTS (
-      SELECT 1 FROM public.accounts WHERE id = v_buy_tx_acc_id AND user_id = v_uid
+  -- 當沖淨損益交易（stock_trade_id 固定指向該組的買進筆）
+  IF p_net_tx IS NOT NULL AND jsonb_typeof(p_net_tx) = 'object' THEN
+    v_net_tx_acc_id := NULLIF(p_net_tx->>'account_id', '')::uuid;
+    IF v_net_tx_acc_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM public.accounts WHERE id = v_net_tx_acc_id AND user_id = v_uid
     ) THEN
-      RAISE EXCEPTION 'Linked buy account not found or access denied';
+      RAISE EXCEPTION 'Linked day-trade net PnL account not found or access denied';
+    END IF;
+    v_net_tx_type := lower(COALESCE(p_net_tx->>'type', ''));
+    IF v_net_tx_type NOT IN ('income', 'expense') THEN
+      RAISE EXCEPTION 'Invalid net PnL transaction type';
+    END IF;
+    IF (p_net_tx->>'amount')::numeric <= 0 THEN
+      RAISE EXCEPTION 'Net PnL transaction amount must be greater than 0';
     END IF;
 
     INSERT INTO public.transactions (
@@ -975,68 +984,79 @@ BEGIN
       stock_trade_id, category, date, note
     )
     VALUES (
-      COALESCE(NULLIF(p_buy_tx->>'id', '')::uuid, gen_random_uuid()),
+      COALESCE(NULLIF(p_net_tx->>'id', '')::uuid, gen_random_uuid()),
       v_uid,
-      'expense',
-      (p_buy_tx->>'amount')::numeric,
+      v_net_tx_type,
+      (p_net_tx->>'amount')::numeric,
       0,
-      v_buy_tx_acc_id,
-      NULLIF(p_buy_tx->>'account_name', ''),
+      v_net_tx_acc_id,
+      NULLIF(p_net_tx->>'account_name', ''),
       v_buy_id,
-      COALESCE(NULLIF(p_buy_tx->>'category', ''), '投資交易'),
-      (p_buy_tx->>'date')::date,
-      COALESCE(p_buy_tx->>'note', '')
+      '當沖損益',
+      (p_net_tx->>'date')::date,
+      COALESCE(p_net_tx->>'note', '')
     )
-    RETURNING * INTO v_buy_tx_row;
+    RETURNING * INTO v_net_tx_row;
   END IF;
 
-  IF p_sell_tx IS NOT NULL AND jsonb_typeof(p_sell_tx) = 'object' THEN
-    v_sell_tx_acc_id := NULLIF(p_sell_tx->>'account_id', '')::uuid;
-    IF v_sell_tx_acc_id IS NULL OR NOT EXISTS (
-      SELECT 1 FROM public.accounts WHERE id = v_sell_tx_acc_id AND user_id = v_uid
+  -- 超出當沖配對量的剩餘股數一般買賣交易（選填）
+  IF p_excess_tx IS NOT NULL AND jsonb_typeof(p_excess_tx) = 'object' THEN
+    v_excess_tx_acc_id := NULLIF(p_excess_tx->>'account_id', '')::uuid;
+    IF v_excess_tx_acc_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM public.accounts WHERE id = v_excess_tx_acc_id AND user_id = v_uid
     ) THEN
-      RAISE EXCEPTION 'Linked sell account not found or access denied';
+      RAISE EXCEPTION 'Linked excess stock trade account not found or access denied';
     END IF;
+    v_excess_tx_type := lower(COALESCE(p_excess_tx->>'type', ''));
+    IF v_excess_tx_type NOT IN ('income', 'expense') THEN
+      RAISE EXCEPTION 'Invalid excess transaction type';
+    END IF;
+    IF (p_excess_tx->>'amount')::numeric <= 0 THEN
+      RAISE EXCEPTION 'Excess transaction amount must be greater than 0';
+    END IF;
+    v_excess_target_id := CASE WHEN lower(COALESCE(p_excess_leg, 'buy')) = 'sell' THEN v_sell_id ELSE v_buy_id END;
 
     INSERT INTO public.transactions (
       id, user_id, type, amount, fee, account_id, account_name,
       stock_trade_id, category, date, note
     )
     VALUES (
-      COALESCE(NULLIF(p_sell_tx->>'id', '')::uuid, gen_random_uuid()),
+      COALESCE(NULLIF(p_excess_tx->>'id', '')::uuid, gen_random_uuid()),
       v_uid,
-      'income',
-      (p_sell_tx->>'amount')::numeric,
+      v_excess_tx_type,
+      (p_excess_tx->>'amount')::numeric,
       0,
-      v_sell_tx_acc_id,
-      NULLIF(p_sell_tx->>'account_name', ''),
-      v_sell_id,
-      COALESCE(NULLIF(p_sell_tx->>'category', ''), '投資交易'),
-      (p_sell_tx->>'date')::date,
-      COALESCE(p_sell_tx->>'note', '')
+      v_excess_tx_acc_id,
+      NULLIF(p_excess_tx->>'account_name', ''),
+      v_excess_target_id,
+      COALESCE(NULLIF(p_excess_tx->>'category', ''), '投資交易'),
+      (p_excess_tx->>'date')::date,
+      COALESCE(p_excess_tx->>'note', '')
     )
-    RETURNING * INTO v_sell_tx_row;
+    RETURNING * INTO v_excess_tx_row;
   END IF;
 
   RETURN jsonb_build_object(
     'pair_id', v_pair_id,
     'buy', to_jsonb(v_buy_row),
     'sell', to_jsonb(v_sell_row),
-    'buy_tx', CASE WHEN v_buy_tx_row.id IS NOT NULL THEN to_jsonb(v_buy_tx_row) ELSE NULL END,
-    'sell_tx', CASE WHEN v_sell_tx_row.id IS NOT NULL THEN to_jsonb(v_sell_tx_row) ELSE NULL END
+    'net_tx', CASE WHEN v_net_tx_row.id IS NOT NULL THEN to_jsonb(v_net_tx_row) ELSE NULL END,
+    'excess_tx', CASE WHEN v_excess_tx_row.id IS NOT NULL THEN to_jsonb(v_excess_tx_row) ELSE NULL END
   );
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.create_day_trade_pair(JSONB, JSONB, JSONB, JSONB) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.create_day_trade_pair(JSONB, JSONB, JSONB, JSONB) TO authenticated;
+REVOKE ALL ON FUNCTION public.create_day_trade_pair(JSONB, JSONB, JSONB, JSONB, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.create_day_trade_pair(JSONB, JSONB, JSONB, JSONB, TEXT) TO authenticated;
 
+DROP FUNCTION IF EXISTS public.update_day_trade_pair(UUID, JSONB, JSONB, JSONB, JSONB);
 CREATE OR REPLACE FUNCTION public.update_day_trade_pair(
   p_pair_id UUID,
   p_buy JSONB,
   p_sell JSONB,
-  p_buy_tx JSONB DEFAULT NULL,
-  p_sell_tx JSONB DEFAULT NULL
+  p_net_tx JSONB DEFAULT NULL,
+  p_excess_tx JSONB DEFAULT NULL,
+  p_excess_leg TEXT DEFAULT NULL
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -1049,12 +1069,13 @@ DECLARE
   v_sell_id UUID;
   v_buy_row public.stocks;
   v_sell_row public.stocks;
-  v_existing_buy_tx_id UUID;
-  v_existing_sell_tx_id UUID;
-  v_buy_tx_row public.transactions;
-  v_sell_tx_row public.transactions;
-  v_buy_tx_acc_id UUID;
-  v_sell_tx_acc_id UUID;
+  v_net_tx_row public.transactions;
+  v_excess_tx_row public.transactions;
+  v_net_tx_acc_id UUID;
+  v_excess_tx_acc_id UUID;
+  v_net_tx_type TEXT;
+  v_excess_tx_type TEXT;
+  v_excess_target_id UUID;
 BEGIN
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'Authentication required';
@@ -1092,10 +1113,6 @@ BEGIN
 
   IF (p_buy->>'shares')::numeric <= 0 OR (p_sell->>'shares')::numeric <= 0 THEN
     RAISE EXCEPTION 'Shares must be greater than 0';
-  END IF;
-
-  IF (p_buy->>'shares')::numeric <> (p_sell->>'shares')::numeric THEN
-    RAISE EXCEPTION 'Day trade legs must share the same shares';
   END IF;
 
   UPDATE public.stocks
@@ -1136,124 +1153,93 @@ BEGIN
   WHERE id = v_sell_id AND user_id = v_uid
   RETURNING * INTO v_sell_row;
 
-  -- Sync buy linked transaction
-  SELECT id INTO v_existing_buy_tx_id
-  FROM public.transactions
-  WHERE user_id = v_uid AND stock_trade_id = v_buy_id
-  LIMIT 1;
+  -- 先清除該組所有既有連動資金交易（含舊版單邊買/賣或前次淨損益/剩餘交易），避免殘留孤兒紀錄
+  DELETE FROM public.transactions
+  WHERE user_id = v_uid AND stock_trade_id IN (v_buy_id, v_sell_id);
 
-  IF p_buy_tx IS NULL OR jsonb_typeof(p_buy_tx) <> 'object' THEN
-    IF v_existing_buy_tx_id IS NOT NULL THEN
-      DELETE FROM public.transactions WHERE id = v_existing_buy_tx_id AND user_id = v_uid;
-    END IF;
-  ELSE
-    v_buy_tx_acc_id := NULLIF(p_buy_tx->>'account_id', '')::uuid;
-    IF v_buy_tx_acc_id IS NULL OR NOT EXISTS (
-      SELECT 1 FROM public.accounts WHERE id = v_buy_tx_acc_id AND user_id = v_uid
+  IF p_net_tx IS NOT NULL AND jsonb_typeof(p_net_tx) = 'object' THEN
+    v_net_tx_acc_id := NULLIF(p_net_tx->>'account_id', '')::uuid;
+    IF v_net_tx_acc_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM public.accounts WHERE id = v_net_tx_acc_id AND user_id = v_uid
     ) THEN
-      RAISE EXCEPTION 'Linked buy account not found or access denied';
+      RAISE EXCEPTION 'Linked day-trade net PnL account not found or access denied';
+    END IF;
+    v_net_tx_type := lower(COALESCE(p_net_tx->>'type', ''));
+    IF v_net_tx_type NOT IN ('income', 'expense') THEN
+      RAISE EXCEPTION 'Invalid net PnL transaction type';
+    END IF;
+    IF (p_net_tx->>'amount')::numeric <= 0 THEN
+      RAISE EXCEPTION 'Net PnL transaction amount must be greater than 0';
     END IF;
 
-    IF v_existing_buy_tx_id IS NOT NULL THEN
-      UPDATE public.transactions
-      SET
-        type = 'expense',
-        amount = (p_buy_tx->>'amount')::numeric,
-        fee = 0,
-        account_id = v_buy_tx_acc_id,
-        account_name = NULLIF(p_buy_tx->>'account_name', ''),
-        category = COALESCE(NULLIF(p_buy_tx->>'category', ''), '投資交易'),
-        date = (p_buy_tx->>'date')::date,
-        note = COALESCE(p_buy_tx->>'note', '')
-      WHERE id = v_existing_buy_tx_id AND user_id = v_uid
-      RETURNING * INTO v_buy_tx_row;
-    ELSE
-      INSERT INTO public.transactions (
-        id, user_id, type, amount, fee, account_id, account_name,
-        stock_trade_id, category, date, note
-      )
-      VALUES (
-        COALESCE(NULLIF(p_buy_tx->>'id', '')::uuid, gen_random_uuid()),
-        v_uid,
-        'expense',
-        (p_buy_tx->>'amount')::numeric,
-        0,
-        v_buy_tx_acc_id,
-        NULLIF(p_buy_tx->>'account_name', ''),
-        v_buy_id,
-        COALESCE(NULLIF(p_buy_tx->>'category', ''), '投資交易'),
-        (p_buy_tx->>'date')::date,
-        COALESCE(p_buy_tx->>'note', '')
-      )
-      RETURNING * INTO v_buy_tx_row;
-    END IF;
+    INSERT INTO public.transactions (
+      id, user_id, type, amount, fee, account_id, account_name,
+      stock_trade_id, category, date, note
+    )
+    VALUES (
+      COALESCE(NULLIF(p_net_tx->>'id', '')::uuid, gen_random_uuid()),
+      v_uid,
+      v_net_tx_type,
+      (p_net_tx->>'amount')::numeric,
+      0,
+      v_net_tx_acc_id,
+      NULLIF(p_net_tx->>'account_name', ''),
+      v_buy_id,
+      '當沖損益',
+      (p_net_tx->>'date')::date,
+      COALESCE(p_net_tx->>'note', '')
+    )
+    RETURNING * INTO v_net_tx_row;
   END IF;
 
-  -- Sync sell linked transaction
-  SELECT id INTO v_existing_sell_tx_id
-  FROM public.transactions
-  WHERE user_id = v_uid AND stock_trade_id = v_sell_id
-  LIMIT 1;
-
-  IF p_sell_tx IS NULL OR jsonb_typeof(p_sell_tx) <> 'object' THEN
-    IF v_existing_sell_tx_id IS NOT NULL THEN
-      DELETE FROM public.transactions WHERE id = v_existing_sell_tx_id AND user_id = v_uid;
-    END IF;
-  ELSE
-    v_sell_tx_acc_id := NULLIF(p_sell_tx->>'account_id', '')::uuid;
-    IF v_sell_tx_acc_id IS NULL OR NOT EXISTS (
-      SELECT 1 FROM public.accounts WHERE id = v_sell_tx_acc_id AND user_id = v_uid
+  IF p_excess_tx IS NOT NULL AND jsonb_typeof(p_excess_tx) = 'object' THEN
+    v_excess_tx_acc_id := NULLIF(p_excess_tx->>'account_id', '')::uuid;
+    IF v_excess_tx_acc_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM public.accounts WHERE id = v_excess_tx_acc_id AND user_id = v_uid
     ) THEN
-      RAISE EXCEPTION 'Linked sell account not found or access denied';
+      RAISE EXCEPTION 'Linked excess stock trade account not found or access denied';
     END IF;
+    v_excess_tx_type := lower(COALESCE(p_excess_tx->>'type', ''));
+    IF v_excess_tx_type NOT IN ('income', 'expense') THEN
+      RAISE EXCEPTION 'Invalid excess transaction type';
+    END IF;
+    IF (p_excess_tx->>'amount')::numeric <= 0 THEN
+      RAISE EXCEPTION 'Excess transaction amount must be greater than 0';
+    END IF;
+    v_excess_target_id := CASE WHEN lower(COALESCE(p_excess_leg, 'buy')) = 'sell' THEN v_sell_id ELSE v_buy_id END;
 
-    IF v_existing_sell_tx_id IS NOT NULL THEN
-      UPDATE public.transactions
-      SET
-        type = 'income',
-        amount = (p_sell_tx->>'amount')::numeric,
-        fee = 0,
-        account_id = v_sell_tx_acc_id,
-        account_name = NULLIF(p_sell_tx->>'account_name', ''),
-        category = COALESCE(NULLIF(p_sell_tx->>'category', ''), '投資交易'),
-        date = (p_sell_tx->>'date')::date,
-        note = COALESCE(p_sell_tx->>'note', '')
-      WHERE id = v_existing_sell_tx_id AND user_id = v_uid
-      RETURNING * INTO v_sell_tx_row;
-    ELSE
-      INSERT INTO public.transactions (
-        id, user_id, type, amount, fee, account_id, account_name,
-        stock_trade_id, category, date, note
-      )
-      VALUES (
-        COALESCE(NULLIF(p_sell_tx->>'id', '')::uuid, gen_random_uuid()),
-        v_uid,
-        'income',
-        (p_sell_tx->>'amount')::numeric,
-        0,
-        v_sell_tx_acc_id,
-        NULLIF(p_sell_tx->>'account_name', ''),
-        v_sell_id,
-        COALESCE(NULLIF(p_sell_tx->>'category', ''), '投資交易'),
-        (p_sell_tx->>'date')::date,
-        COALESCE(p_sell_tx->>'note', '')
-      )
-      RETURNING * INTO v_sell_tx_row;
-    END IF;
+    INSERT INTO public.transactions (
+      id, user_id, type, amount, fee, account_id, account_name,
+      stock_trade_id, category, date, note
+    )
+    VALUES (
+      COALESCE(NULLIF(p_excess_tx->>'id', '')::uuid, gen_random_uuid()),
+      v_uid,
+      v_excess_tx_type,
+      (p_excess_tx->>'amount')::numeric,
+      0,
+      v_excess_tx_acc_id,
+      NULLIF(p_excess_tx->>'account_name', ''),
+      v_excess_target_id,
+      COALESCE(NULLIF(p_excess_tx->>'category', ''), '投資交易'),
+      (p_excess_tx->>'date')::date,
+      COALESCE(p_excess_tx->>'note', '')
+    )
+    RETURNING * INTO v_excess_tx_row;
   END IF;
 
   RETURN jsonb_build_object(
     'pair_id', p_pair_id,
     'buy', to_jsonb(v_buy_row),
     'sell', to_jsonb(v_sell_row),
-    'buy_tx', CASE WHEN v_buy_tx_row.id IS NOT NULL THEN to_jsonb(v_buy_tx_row) ELSE NULL END,
-    'sell_tx', CASE WHEN v_sell_tx_row.id IS NOT NULL THEN to_jsonb(v_sell_tx_row) ELSE NULL END
+    'net_tx', CASE WHEN v_net_tx_row.id IS NOT NULL THEN to_jsonb(v_net_tx_row) ELSE NULL END,
+    'excess_tx', CASE WHEN v_excess_tx_row.id IS NOT NULL THEN to_jsonb(v_excess_tx_row) ELSE NULL END
   );
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.update_day_trade_pair(UUID, JSONB, JSONB, JSONB, JSONB) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.update_day_trade_pair(UUID, JSONB, JSONB, JSONB, JSONB) TO authenticated;
+REVOKE ALL ON FUNCTION public.update_day_trade_pair(UUID, JSONB, JSONB, JSONB, JSONB, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.update_day_trade_pair(UUID, JSONB, JSONB, JSONB, JSONB, TEXT) TO authenticated;
 
 CREATE OR REPLACE FUNCTION public.delete_day_trade_pair(
   p_pair_id UUID

@@ -1,0 +1,576 @@
+import {
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
+  Pencil,
+  Trash2,
+} from 'lucide-react';
+import { useMemo } from 'react';
+import type { Account, Transaction } from '../types/lifeos';
+import {
+  BALANCE_ADJUSTMENT_CATEGORY,
+  computeAccountMonthlyStats,
+  computeExpenseBreakdown,
+  computeIncomeBreakdown,
+  DAY_TRADE_PNL_CATEGORY,
+  formatMoney,
+  formatMonthLabel,
+  getDayTradeExcludedAmount,
+  MIN_FINANCE_MONTH,
+  normalizeCurrencyCode,
+  resolveTransactionCurrency,
+  clampFinanceMonth,
+} from '../utils/financeMath';
+import { ExpenseDonutCard } from './ExpenseDonutCard';
+import { MonthPickerField } from './ui/MonthPickerField';
+
+interface AccountDetailViewProps {
+  account: Account;
+  allAccounts: Account[];
+  transactions: Transaction[];
+  expenseCategories: string[];
+  incomeCategories: string[];
+  dayTradeExclusions: ReadonlyMap<string, number>;
+  dayTradeRemainderTxIds: ReadonlySet<string>;
+  monthFilter: string;
+  availableMonths: string[];
+  maxMonth: string;
+  currentMonth: string;
+  onBack: () => void;
+  onChangeMonth: (nextMonth: string) => void;
+  onEditTransaction: (tx: Transaction) => void;
+  onDeleteTransaction: (id: string) => void;
+  onBatchUpdateCategory: (ids: string[], newCategory: string) => void;
+  onBatchDeleteTransactions: (ids: string[]) => void;
+}
+
+export function AccountDetailView({
+  account,
+  allAccounts,
+  transactions,
+  expenseCategories,
+  incomeCategories,
+  dayTradeExclusions,
+  dayTradeRemainderTxIds,
+  monthFilter,
+  availableMonths,
+  maxMonth,
+  currentMonth,
+  onBack,
+  onChangeMonth,
+  onEditTransaction,
+  onDeleteTransaction,
+  onBatchUpdateCategory,
+  onBatchDeleteTransactions,
+}: AccountDetailViewProps) {
+  const accountCurrency = normalizeCurrencyCode(account.currency);
+
+  const accountNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const acc of allAccounts) map.set(acc.id, acc.name);
+    return map;
+  }, [allAccounts]);
+
+  const accountCurrencyMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const acc of allAccounts) {
+      map.set(acc.id, normalizeCurrencyCode(acc.currency));
+    }
+    return map;
+  }, [allAccounts]);
+
+  const stats = useMemo(
+    () =>
+      computeAccountMonthlyStats(
+        account.id,
+        transactions,
+        monthFilter,
+        dayTradeExclusions,
+        dayTradeRemainderTxIds
+      ),
+    [
+      account.id,
+      transactions,
+      monthFilter,
+      dayTradeExclusions,
+      dayTradeRemainderTxIds,
+    ]
+  );
+
+  // Scoped strictly to this account for the donut charts (transfers & system categories are excluded inside breakdown functions)
+  const accountOnlyTransactions = useMemo(
+    () => transactions.filter((tx) => tx.accountId === account.id),
+    [transactions, account.id]
+  );
+
+  const expenseBreakdown = useMemo(
+    () =>
+      computeExpenseBreakdown(
+        accountOnlyTransactions,
+        monthFilter,
+        accountCurrency,
+        accountCurrencyMap,
+        dayTradeExclusions,
+        dayTradeRemainderTxIds
+      ),
+    [
+      accountOnlyTransactions,
+      monthFilter,
+      accountCurrency,
+      accountCurrencyMap,
+      dayTradeExclusions,
+      dayTradeRemainderTxIds,
+    ]
+  );
+
+  const incomeBreakdown = useMemo(
+    () =>
+      computeIncomeBreakdown(
+        accountOnlyTransactions,
+        monthFilter,
+        accountCurrency,
+        accountCurrencyMap,
+        dayTradeExclusions,
+        dayTradeRemainderTxIds
+      ),
+    [
+      accountOnlyTransactions,
+      monthFilter,
+      accountCurrency,
+      accountCurrencyMap,
+      dayTradeExclusions,
+      dayTradeRemainderTxIds,
+    ]
+  );
+
+  const monthTransactions = useMemo(() => {
+    return transactions
+      .filter((tx) => {
+        if (!tx.date.startsWith(monthFilter)) return false;
+        return tx.accountId === account.id || tx.toAccountId === account.id;
+      })
+      .sort((a, b) => {
+        if (a.date !== b.date) return b.date.localeCompare(a.date);
+        return (b.createdAt || '').localeCompare(a.createdAt || '');
+      });
+  }, [transactions, monthFilter, account.id]);
+
+  const currentMonthIdx = availableMonths.indexOf(monthFilter);
+  const canGoPrevMonth =
+    currentMonthIdx >= 0 && currentMonthIdx < availableMonths.length - 1;
+  const canGoNextMonth = currentMonthIdx > 0;
+
+  const handleStepMonth = (delta: -1 | 1) => {
+    if (currentMonthIdx < 0) return;
+    const nextIdx = delta === -1 ? currentMonthIdx + 1 : currentMonthIdx - 1;
+    if (nextIdx >= 0 && nextIdx < availableMonths.length) {
+      onChangeMonth(availableMonths[nextIdx]);
+    }
+  };
+
+  const isCreditCard = account.type === '信用卡';
+  const hasCreditLimit =
+    isCreditCard &&
+    account.creditLimit != null &&
+    Number.isFinite(account.creditLimit);
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* Header */}
+      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 bg-white px-6 py-3.5">
+        <div className="flex flex-wrap items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={onBack}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            返回多帳戶記帳
+          </button>
+
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-lg font-bold tracking-tight text-slate-900 truncate">
+                {account.name}
+              </h1>
+              <span className="text-xs font-medium text-slate-500 whitespace-nowrap">
+                {account.type} · {accountCurrency}
+              </span>
+            </div>
+            {isCreditCard ? (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-xs text-slate-600 mt-0.5">
+                <span>
+                  已刷未繳金額：
+                  <span
+                    className={`font-mono tabular-nums font-semibold ${
+                      account.balance < 0 ? 'text-rose-600' : 'text-slate-900'
+                    }`}
+                  >
+                    {formatMoney(
+                      account.balance === 0 ? 0 : -account.balance,
+                      accountCurrency
+                    )}
+                  </span>
+                </span>
+                {hasCreditLimit && (
+                  <span>
+                    可用額度：
+                    <span className="font-mono tabular-nums font-semibold text-slate-900">
+                      {formatMoney(
+                        account.creditLimit! + account.balance,
+                        accountCurrency
+                      )}
+                    </span>
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div className="text-xs text-slate-600 mt-0.5">
+                目前餘額：
+                <span
+                  className={`font-mono tabular-nums font-semibold ${
+                    account.balance >= 0 ? 'text-slate-900' : 'text-rose-600'
+                  }`}
+                >
+                  {formatMoney(account.balance, accountCurrency)}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Month Picker (reuses FinanceView style) */}
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <label
+            htmlFor="account-detail-month-filter"
+            className="text-xs font-medium text-slate-500 whitespace-nowrap mr-1"
+          >
+            歷史統計月份
+          </label>
+          <button
+            type="button"
+            onClick={() => handleStepMonth(-1)}
+            disabled={!canGoPrevMonth}
+            aria-label="上一個月"
+            className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-35"
+          >
+            <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+          </button>
+          <MonthPickerField
+            id="account-detail-month-filter"
+            ariaLabel="歷史統計月份"
+            value={monthFilter}
+            min={MIN_FINANCE_MONTH}
+            max={maxMonth}
+            onChange={(nextMonth) => {
+              onChangeMonth(
+                clampFinanceMonth(nextMonth, maxMonth, MIN_FINANCE_MONTH)
+              );
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => handleStepMonth(1)}
+            disabled={!canGoNextMonth}
+            aria-label="下一個月"
+            className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-35"
+          >
+            <ChevronRight className="h-4 w-4" aria-hidden="true" />
+          </button>
+
+          {monthFilter !== currentMonth && (
+            <button
+              type="button"
+              onClick={() => onChangeMonth(currentMonth)}
+              className="ml-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-blue-600 hover:bg-blue-50 whitespace-nowrap"
+            >
+              回到本月
+            </button>
+          )}
+        </div>
+      </header>
+
+      <div className="flex-1 overflow-y-auto p-6 space-y-6 pb-24 lg:pb-8">
+        {/* 4 Summary Cards */}
+        <section
+          aria-label="帳戶本月統計"
+          className="grid grid-cols-2 lg:grid-cols-4 gap-3"
+        >
+          <div className="rounded-xl border border-slate-200 bg-white px-4 py-3.5">
+            <div className="text-xs text-slate-500">本月收入（不含當沖）</div>
+            <div className="mt-1 text-xl font-semibold font-mono tabular-nums text-emerald-600">
+              {formatMoney(stats.monthlyIncome, accountCurrency, true)}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white px-4 py-3.5">
+            <div className="text-xs text-slate-500">
+              本月支出（含手續費，不含當沖）
+            </div>
+            <div className="mt-1 text-xl font-semibold font-mono tabular-nums text-rose-600">
+              -{formatMoney(stats.monthlyExpense, accountCurrency)}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white px-4 py-3.5">
+            <div className="text-xs text-slate-500">本月淨收支</div>
+            <div
+              className={`mt-1 text-xl font-semibold font-mono tabular-nums ${
+                stats.monthlyNet >= 0 ? 'text-emerald-600' : 'text-rose-600'
+              }`}
+            >
+              {formatMoney(stats.monthlyNet, accountCurrency, true)}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white px-4 py-3.5">
+            <div className="text-xs text-slate-500">
+              本月轉入與轉出（不計入收支）
+            </div>
+            <div className="mt-1 space-y-0.5 text-sm font-semibold font-mono tabular-nums">
+              <div className="text-emerald-600">
+                轉入 {formatMoney(stats.monthlyTransferIn, accountCurrency, true)}
+              </div>
+              <div className="text-slate-700">
+                轉出 -{formatMoney(stats.monthlyTransferOut, accountCurrency)}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Expense & Income Donut Charts stacked below summary cards */}
+        <ExpenseDonutCard
+          kind="expense"
+          currency={accountCurrency}
+          monthFilter={monthFilter}
+          slices={expenseBreakdown.slices}
+          totalAmount={expenseBreakdown.totalExpense}
+          transactions={accountOnlyTransactions}
+          accountNameMap={accountNameMap}
+          accountCurrencyMap={accountCurrencyMap}
+          dayTradeExclusions={dayTradeExclusions}
+          dayTradeRemainderTxIds={dayTradeRemainderTxIds}
+          categories={expenseCategories}
+          onBatchUpdateCategory={onBatchUpdateCategory}
+          onBatchDeleteTransactions={onBatchDeleteTransactions}
+          onEditTransaction={onEditTransaction}
+          onDeleteTransaction={onDeleteTransaction}
+        />
+
+        <ExpenseDonutCard
+          kind="income"
+          currency={accountCurrency}
+          monthFilter={monthFilter}
+          slices={incomeBreakdown.slices}
+          totalAmount={incomeBreakdown.totalIncome}
+          transactions={accountOnlyTransactions}
+          accountNameMap={accountNameMap}
+          accountCurrencyMap={accountCurrencyMap}
+          dayTradeExclusions={dayTradeExclusions}
+          dayTradeRemainderTxIds={dayTradeRemainderTxIds}
+          categories={incomeCategories}
+          onBatchUpdateCategory={onBatchUpdateCategory}
+          onBatchDeleteTransactions={onBatchDeleteTransactions}
+          onEditTransaction={onEditTransaction}
+          onDeleteTransaction={onDeleteTransaction}
+        />
+
+        {/* Account Transaction Detail Table */}
+        <section aria-label="帳戶交易明細" className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-slate-900">
+              {formatMonthLabel(monthFilter)} 帳戶明細（{monthTransactions.length} 筆）
+            </h2>
+          </div>
+
+          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+            {monthTransactions.length === 0 ? (
+              <div className="p-8 text-center text-sm text-slate-500">
+                {formatMonthLabel(monthFilter)} 此帳戶尚無交易紀錄。
+              </div>
+            ) : (
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-600">
+                    <th className="px-4 py-2.5 whitespace-nowrap">日期</th>
+                    <th className="px-4 py-2.5 whitespace-nowrap">類型</th>
+                    <th className="px-4 py-2.5 whitespace-nowrap">分類與備註</th>
+                    <th className="px-4 py-2.5 whitespace-nowrap">對象 / 流向</th>
+                    <th className="px-4 py-2.5 text-right whitespace-nowrap">金額</th>
+                    <th className="px-4 py-2.5 text-right whitespace-nowrap">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-sm">
+                  {monthTransactions.map((tx) => {
+                    const isTransfer = tx.type === 'transfer';
+                    const isOutgoingTransfer =
+                      isTransfer && tx.accountId === account.id;
+                    const isIncomingTransfer =
+                      isTransfer && tx.toAccountId === account.id;
+
+                    const activeSourceName = tx.accountId
+                      ? accountNameMap.get(tx.accountId)
+                      : undefined;
+                    const sourceLabel = activeSourceName
+                      ? activeSourceName
+                      : tx.accountName
+                      ? `${tx.accountName}(已刪除)`
+                      : '已刪除帳戶';
+
+                    const activeDestName = tx.toAccountId
+                      ? accountNameMap.get(tx.toAccountId)
+                      : undefined;
+                    const destLabel = activeDestName
+                      ? activeDestName
+                      : tx.toAccountName
+                      ? `${tx.toAccountName}(已刪除)`
+                      : '已刪除帳戶';
+
+                    const fromCurrency = resolveTransactionCurrency(
+                      tx,
+                      accountCurrencyMap
+                    );
+                    const toCurrency = tx.toAccountId
+                      ? normalizeCurrencyCode(accountCurrencyMap.get(tx.toAccountId))
+                      : fromCurrency;
+                    const incomingAmount =
+                      tx.toAmount != null && Number.isFinite(tx.toAmount)
+                        ? tx.toAmount
+                        : tx.amount;
+
+                    const isAdjustment =
+                      tx.category === BALANCE_ADJUSTMENT_CATEGORY;
+                    const isDayTradePnL =
+                      tx.category === DAY_TRADE_PNL_CATEGORY;
+                    const dayTradeExcludedAmount = getDayTradeExcludedAmount(
+                      tx,
+                      dayTradeExclusions,
+                      dayTradeRemainderTxIds
+                    );
+
+                    return (
+                      <tr key={tx.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap">
+                          {tx.date}
+                        </td>
+                        <td className="px-4 py-3 text-xs font-semibold whitespace-nowrap">
+                          {tx.type === 'income' && (
+                            <span className="text-emerald-600">
+                              {isDayTradePnL
+                                ? '當沖損益 · 收入'
+                                : isAdjustment
+                                ? '校正 · 收入'
+                                : '收入'}
+                            </span>
+                          )}
+                          {tx.type === 'expense' && (
+                            <span className="text-rose-600">
+                              {isDayTradePnL
+                                ? '當沖損益 · 支出'
+                                : isAdjustment
+                                ? '校正 · 支出'
+                                : '支出'}
+                            </span>
+                          )}
+                          {isTransfer && (
+                            <span className="text-blue-600">
+                              {isOutgoingTransfer ? '轉出' : '轉入'}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="font-medium text-slate-900">
+                              {tx.category}
+                            </span>
+                            {dayTradeExcludedAmount > 0 && (
+                              <span className="text-[11px] font-normal text-slate-500">
+                                含當沖{' '}
+                                {formatMoney(dayTradeExcludedAmount, fromCurrency)}
+                                ，未計入統計
+                              </span>
+                            )}
+                          </div>
+                          {tx.note && (
+                            <div className="text-xs text-slate-500">{tx.note}</div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
+                          {isOutgoingTransfer ? (
+                            <span>
+                              轉至 {destLabel}
+                              {tx.fee && tx.fee > 0 ? (
+                                <span className="ml-1.5 font-mono text-slate-400">
+                                  （手續費 {formatMoney(tx.fee, fromCurrency)}）
+                                </span>
+                              ) : null}
+                            </span>
+                          ) : isIncomingTransfer ? (
+                            <span>來自 {sourceLabel}</span>
+                          ) : (
+                            <span>{account.name}</span>
+                          )}
+                        </td>
+                        <td
+                          className={`px-4 py-3 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
+                            isOutgoingTransfer
+                              ? 'text-slate-900'
+                              : isIncomingTransfer
+                              ? 'text-emerald-600'
+                              : tx.type === 'income'
+                              ? 'text-emerald-600'
+                              : 'text-rose-600'
+                          }`}
+                        >
+                          {isOutgoingTransfer ? (
+                            <div className="space-y-0.5">
+                              <div>-{formatMoney(tx.amount, fromCurrency)}</div>
+                              {tx.toAmount != null &&
+                                Number.isFinite(tx.toAmount) &&
+                                (fromCurrency !== toCurrency ||
+                                  tx.toAmount !== tx.amount) && (
+                                  <div className="text-[11px] font-normal text-slate-500">
+                                    對方入帳 {formatMoney(tx.toAmount, toCurrency)}
+                                  </div>
+                                )}
+                            </div>
+                          ) : isIncomingTransfer ? (
+                            formatMoney(incomingAmount, toCurrency, true)
+                          ) : tx.type === 'income' ? (
+                            formatMoney(tx.amount, fromCurrency, true)
+                          ) : (
+                            `-${formatMoney(tx.amount, fromCurrency)}`
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => onEditTransaction(tx)}
+                              aria-label={`編輯 ${tx.date} ${tx.category} 交易`}
+                              className="p-1.5 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                            >
+                              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteTransaction(tx.id)}
+                              aria-label={`刪除 ${tx.date} ${tx.category} 交易`}
+                              className="p-1.5 rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

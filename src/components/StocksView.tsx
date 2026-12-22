@@ -41,6 +41,8 @@ import {
   PRESET_CURRENCIES,
   roundMoney2,
   STOCK_MARKET_OPTIONS,
+  validateDayTradePairInventory,
+  validateDeleteDayTradePair,
   validateStockShares,
   validateStockTradesChronology,
   validateStockUnitPrice,
@@ -140,9 +142,11 @@ export function StocksView({
   const [price, setPrice] = useState('');
   const [fee, setFee] = useState('');
   // Day-trade leg-specific fields
+  const [dtBuyShares, setDtBuyShares] = useState('');
   const [dtBuyTime, setDtBuyTime] = useState('');
   const [dtBuyPrice, setDtBuyPrice] = useState('');
   const [dtBuyFee, setDtBuyFee] = useState('');
+  const [dtSellShares, setDtSellShares] = useState('');
   const [dtSellTime, setDtSellTime] = useState('');
   const [dtSellPrice, setDtSellPrice] = useState('');
   const [dtSellFee, setDtSellFee] = useState('');
@@ -254,9 +258,11 @@ export function StocksView({
     setShares('');
     setPrice('');
     setFee('');
+    setDtBuyShares('');
     setDtBuyTime('');
     setDtBuyPrice('');
     setDtBuyFee('');
+    setDtSellShares('');
     setDtSellTime('');
     setDtSellPrice('');
     setDtSellFee('');
@@ -290,10 +296,12 @@ export function StocksView({
     setName(buy.name);
     setDate(buy.date);
     setSettleDays(normalizeStockSettleDays(buy.settleDays));
-    setShares(String(buy.shares));
+    setShares('');
+    setDtBuyShares(String(buy.shares));
     setDtBuyTime(normalizeTradeTime(buy.tradeTime) ?? '');
     setDtBuyPrice(String(buy.price));
     setDtBuyFee(formatStockFeeTaxInput(buy.fee, buy.tax, 'buy'));
+    setDtSellShares(String(sell.shares));
     setDtSellTime(normalizeTradeTime(sell.tradeTime) ?? '');
     setDtSellPrice(String(sell.price));
     setDtSellFee(formatStockFeeTaxInput(sell.fee, sell.tax, 'sell'));
@@ -414,9 +422,7 @@ export function StocksView({
     if (!deletingPairId) return;
     setDeleteError(null);
     const pairMembers = trades.filter((t) => t.pairId === deletingPairId);
-    const targetSymbols = Array.from(new Set(pairMembers.map((t) => t.symbol)));
-    const remaining = trades.filter((t) => t.pairId !== deletingPairId);
-    const check = validateStockTradesChronology(remaining, targetSymbols);
+    const check = validateDeleteDayTradePair(trades, deletingPairId);
     if (!check.valid) {
       setDeletingPairId(null);
       setDeleteError(
@@ -447,7 +453,8 @@ export function StocksView({
         currency: resolvedFormCurrency,
         session,
         settleDays,
-        shares,
+        buyShares: dtBuyShares,
+        sellShares: dtSellShares,
         buyPrice: dtBuyPrice,
         buyFee: dtBuyFee,
         buyTradeTime: dtBuyTime,
@@ -463,6 +470,19 @@ export function StocksView({
 
       if (built.valid === false) {
         setFormError(built.message);
+        return;
+      }
+
+      const inventoryCheck = validateDayTradePairInventory(trades, {
+        symbol: built.buy.symbol,
+        currency: built.buy.currency,
+        date: built.buy.date,
+        buyShares: built.buy.shares,
+        sellShares: built.sell.shares,
+        excludePairId: editingPairId,
+      });
+      if (!inventoryCheck.valid) {
+        setFormError(inventoryCheck.message ?? '賣出股數超過可賣庫存');
         return;
       }
 
@@ -606,7 +626,8 @@ export function StocksView({
   const parsedDtBuyFee = parseStockFeeAndTax(dtBuyFee, 'buy');
   const parsedDtSellFee = parseStockFeeAndTax(dtSellFee, 'sell');
   const dtPreview = computeDayTradePairPreview({
-    shares: Number(shares),
+    buyShares: Number(dtBuyShares),
+    sellShares: Number(dtSellShares),
     buyPrice: Number(dtBuyPrice),
     buyFee: parsedDtBuyFee.valid ? parsedDtBuyFee.fee : 0,
     buyTax: parsedDtBuyFee.valid ? parsedDtBuyFee.tax : 0,
@@ -614,18 +635,30 @@ export function StocksView({
     sellFee: parsedDtSellFee.valid ? parsedDtSellFee.fee : 0,
     sellTax: parsedDtSellFee.valid ? parsedDtSellFee.tax : 0,
   });
-  const dtPreviewLinkedBuyAmount = isCrossCurrencyLink
+  const dtEffectiveFx = isCrossCurrencyLink
     ? Number.isFinite(parsedFxPreview) && parsedFxPreview > 0
-      ? roundMoney2(dtPreview.buyTotal * parsedFxPreview)
+      ? parsedFxPreview
       : null
-    : roundMoney2(dtPreview.buyTotal);
-  const dtPreviewLinkedSellAmount = isCrossCurrencyLink
-    ? Number.isFinite(parsedFxPreview) && parsedFxPreview > 0
-      ? roundMoney2(dtPreview.sellTotal * parsedFxPreview)
-      : null
-    : roundMoney2(dtPreview.sellTotal);
+    : 1;
+  const dtPreviewLinkedNetAmount =
+    dtEffectiveFx != null ? roundMoney2(Math.abs(dtPreview.netPnL) * dtEffectiveFx) : null;
+  const dtPreviewLinkedExcessBuyAmount =
+    dtEffectiveFx != null && dtPreview.excessBuyShares > 0 && Number(dtBuyShares) > 0
+      ? roundMoney2(dtPreview.excessBuyCost * dtEffectiveFx)
+      : null;
+  const dtPreviewExcessSellProceeds =
+    dtEffectiveFx != null && dtPreview.excessSellShares > 0 && Number(dtSellShares) > 0
+      ? roundMoney2(
+          (dtPreview.excessSellShares * Number(dtSellPrice) -
+            ((parsedDtSellFee.valid ? parsedDtSellFee.fee + parsedDtSellFee.tax : 0) *
+              (dtPreview.excessSellShares / Number(dtSellShares)))) *
+            dtEffectiveFx
+        )
+      : null;
 
   const showJpLotHint = isJpNonLotWarning(market, Number(shares));
+  const showDtBuyJpLotHint = isJpNonLotWarning(market, Number(dtBuyShares));
+  const showDtSellJpLotHint = isJpNonLotWarning(market, Number(dtSellShares));
 
   return (
     <div className="flex flex-col h-full">
@@ -1397,49 +1430,27 @@ export function StocksView({
 
               {isDayTradeMode ? (
                 <>
-                  {/* Shared Shares */}
-                  <div>
-                    <label
-                      htmlFor="st-shares"
-                      className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
-                    >
-                      股數（買進與賣出共用）
-                    </label>
-                    <input
-                      id="st-shares"
-                      type="number"
-                      min={market === 'TW' ? '1' : '0'}
-                      step={market === 'TW' ? '1' : 'any'}
-                      value={shares}
-                      onChange={(e) => setShares(e.target.value)}
-                      placeholder={market === 'US' ? '例如 10' : '1000'}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-                    />
-                    {showJpLotHint && (
-                      <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">
-                        提醒：日股一般以 100 股為一單位（單元株），目前股數非 100 的倍數，仍可正常儲存。
-                      </p>
-                    )}
-                  </div>
-
                   {/* Buy Leg Block */}
                   <div className="rounded-lg border border-rose-200/80 bg-rose-50/40 p-3 space-y-2.5 dark:border-rose-900/50 dark:bg-rose-950/20">
                     <div className="text-xs font-semibold text-rose-700 dark:text-rose-300">
                       買進
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                       <div>
                         <label
-                          htmlFor="dt-buy-time"
+                          htmlFor="dt-buy-shares"
                           className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
                         >
-                          成交時間（選填）
+                          買進股數
                         </label>
                         <input
-                          id="dt-buy-time"
-                          type="time"
-                          value={dtBuyTime}
-                          onChange={(e) => setDtBuyTime(e.target.value)}
+                          id="dt-buy-shares"
+                          type="number"
+                          min={market === 'TW' ? '1' : '0'}
+                          step={market === 'TW' ? '1' : 'any'}
+                          value={dtBuyShares}
+                          onChange={(e) => setDtBuyShares(e.target.value)}
+                          placeholder={market === 'US' ? '例如 10' : '1000'}
                           className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                         />
                       </div>
@@ -1460,7 +1471,27 @@ export function StocksView({
                           className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                         />
                       </div>
+                      <div>
+                        <label
+                          htmlFor="dt-buy-time"
+                          className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                        >
+                          成交時間（選填）
+                        </label>
+                        <input
+                          id="dt-buy-time"
+                          type="time"
+                          value={dtBuyTime}
+                          onChange={(e) => setDtBuyTime(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                        />
+                      </div>
                     </div>
+                    {showDtBuyJpLotHint && (
+                      <p className="text-xs text-amber-700 dark:text-amber-300">
+                        提醒：日股一般以 100 股為一單位（單元株），買進股數非 100 的倍數，仍可正常儲存。
+                      </p>
+                    )}
                     <div>
                       <label
                         htmlFor="dt-buy-fee"
@@ -1487,19 +1518,22 @@ export function StocksView({
                     <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
                       賣出
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                       <div>
                         <label
-                          htmlFor="dt-sell-time"
+                          htmlFor="dt-sell-shares"
                           className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
                         >
-                          成交時間（選填）
+                          賣出股數
                         </label>
                         <input
-                          id="dt-sell-time"
-                          type="time"
-                          value={dtSellTime}
-                          onChange={(e) => setDtSellTime(e.target.value)}
+                          id="dt-sell-shares"
+                          type="number"
+                          min={market === 'TW' ? '1' : '0'}
+                          step={market === 'TW' ? '1' : 'any'}
+                          value={dtSellShares}
+                          onChange={(e) => setDtSellShares(e.target.value)}
+                          placeholder={market === 'US' ? '例如 10' : '1000'}
                           className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                         />
                       </div>
@@ -1520,7 +1554,27 @@ export function StocksView({
                           className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
                         />
                       </div>
+                      <div>
+                        <label
+                          htmlFor="dt-sell-time"
+                          className="block text-xs font-medium text-slate-700 dark:text-zinc-300 mb-1"
+                        >
+                          成交時間（選填）
+                        </label>
+                        <input
+                          id="dt-sell-time"
+                          type="time"
+                          value={dtSellTime}
+                          onChange={(e) => setDtSellTime(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                        />
+                      </div>
                     </div>
+                    {showDtSellJpLotHint && (
+                      <p className="text-xs text-amber-700 dark:text-amber-300">
+                        提醒：日股一般以 100 股為一單位（單元株），賣出股數非 100 的倍數，仍可正常儲存。
+                      </p>
+                    )}
                     <div>
                       <label
                         htmlFor="dt-sell-fee"
@@ -1545,53 +1599,59 @@ export function StocksView({
                   {/* Day-Trade PnL Preview */}
                   <div className="rounded-lg border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 text-xs space-y-1.5 dark:border-zinc-800 dark:bg-zinc-950/60">
                     <div className="flex items-center justify-between text-slate-500 dark:text-zinc-400">
-                      <span>買進金額</span>
+                      <span>當沖配對股數</span>
                       <span className="font-mono tabular-nums text-slate-700 dark:text-zinc-200">
-                        {formatMoney(dtPreview.buyGross, previewCurrency)}
+                        {dtPreview.matchedShares.toLocaleString('zh-TW')} 股
                       </span>
                     </div>
-                    <div className="flex items-center justify-between text-slate-500 dark:text-zinc-400">
-                      <span>買方手續費與稅</span>
-                      <span className="font-mono tabular-nums text-slate-700 dark:text-zinc-200">
-                        {formatMoney(dtPreview.buyCost, previewCurrency)}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between text-slate-500 dark:text-zinc-400">
-                      <span>賣出金額</span>
-                      <span className="font-mono tabular-nums text-slate-700 dark:text-zinc-200">
-                        {formatMoney(dtPreview.sellGross, previewCurrency)}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between text-slate-500 dark:text-zinc-400">
-                      <span>賣方手續費與稅</span>
-                      <span className="font-mono tabular-nums text-slate-700 dark:text-zinc-200">
-                        {formatMoney(dtPreview.sellCost, previewCurrency)}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between border-t border-slate-200 pt-1.5 font-medium dark:border-zinc-800">
+                    <div className="flex items-center justify-between font-medium">
                       <span className="text-slate-700 dark:text-zinc-200">當沖毛利</span>
                       <span
                         className={`font-mono tabular-nums ${
-                          dtPreview.grossPnL >= 0
+                          dtPreview.grossPnL > 0
                             ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-emerald-600 dark:text-emerald-400'
+                            : dtPreview.grossPnL < 0
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-slate-700 dark:text-zinc-200'
                         }`}
                       >
                         {formatMoney(dtPreview.grossPnL, previewCurrency, true)}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between font-semibold">
+                    <div className="flex items-center justify-between text-slate-500 dark:text-zinc-400">
+                      <span>當沖費用</span>
+                      <span className="font-mono tabular-nums text-slate-700 dark:text-zinc-200">
+                        {formatMoney(dtPreview.dayTradeFee, previewCurrency)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between border-t border-slate-200 pt-1.5 font-semibold dark:border-zinc-800">
                       <span className="text-slate-900 dark:text-zinc-100">當沖淨損益</span>
                       <span
                         className={`font-mono tabular-nums ${
-                          dtPreview.netPnL >= 0
+                          dtPreview.netPnL > 0
                             ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-emerald-600 dark:text-emerald-400'
+                            : dtPreview.netPnL < 0
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-slate-900 dark:text-zinc-100'
                         }`}
                       >
                         {formatMoney(dtPreview.netPnL, previewCurrency, true)}
                       </span>
                     </div>
+                    {dtPreview.excessBuyShares > 0 && (
+                      <div className="rounded-md border border-rose-200/80 bg-rose-50/70 px-2.5 py-1.5 text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-300">
+                        買進超出 {dtPreview.excessBuyShares.toLocaleString('zh-TW')} 股，將成為一般持股，成本{' '}
+                        {previewCurrency === 'TWD'
+                          ? `${dtPreview.excessBuyCost.toLocaleString('zh-TW')} 元`
+                          : formatMoney(dtPreview.excessBuyCost, previewCurrency)}
+                        （含費用比例）
+                      </div>
+                    )}
+                    {dtPreview.excessSellShares > 0 && (
+                      <div className="rounded-md border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-300">
+                        賣出超出 {dtPreview.excessSellShares.toLocaleString('zh-TW')} 股，需由既有庫存扣除
+                      </div>
+                    )}
                     <div className="pt-0.5 font-mono tabular-nums text-slate-500 dark:text-zinc-400">
                       成交 {date} · 交割 {previewSettlementDate}
                     </div>
@@ -1748,10 +1808,10 @@ export function StocksView({
                   <span>
                     {(editingTrade || editingPairId) && editingLinkedTx
                       ? isDayTradeMode
-                        ? '連動資金帳戶（已連動，儲存時將同步更新或取消兩筆交易）'
+                        ? '連動資金帳戶（已連動，儲存時將同步重算整組當沖損益與剩餘交易）'
                         : '連動資金帳戶（已連動，儲存時將同步更新或取消該筆交易）'
                       : isDayTradeMode
-                        ? '連動資金帳戶（將產生買方支出與賣方收入兩筆交易）'
+                        ? '連動資金帳戶（配對部分僅寫入「當沖損益」淨額）'
                         : '連動資金帳戶扣款／入帳（預設關閉）'}
                   </span>
                 </label>
@@ -1799,9 +1859,34 @@ export function StocksView({
                         )}
                         <p className="text-xs text-slate-500 dark:text-zinc-400">
                           {isDayTradeMode
-                            ? dtPreviewLinkedBuyAmount == null || dtPreviewLinkedSellAmount == null
-                              ? `請先填寫匯率以計算 ${linkedAccountCurrency} 扣款與入帳金額`
-                              : `將產生兩筆交易：買方支出 -${formatMoney(dtPreviewLinkedBuyAmount, linkedAccountCurrency)}、賣方收入 +${formatMoney(dtPreviewLinkedSellAmount, linkedAccountCurrency)}（交割日 ${previewSettlementDate}）`
+                            ? dtPreviewLinkedNetAmount == null
+                              ? `請先填寫匯率以計算 ${linkedAccountCurrency} 當沖淨損益與剩餘交易金額`
+                              : (() => {
+                                  const parts: string[] = [];
+                                  if (dtPreviewLinkedNetAmount > 0) {
+                                    parts.push(
+                                      `當沖損益 ${dtPreview.netPnL >= 0 ? '收入 +' : '支出 -'}${formatMoney(dtPreviewLinkedNetAmount, linkedAccountCurrency)}`
+                                    );
+                                  } else {
+                                    parts.push('當沖淨損益為 0，不寫入當沖損益交易');
+                                  }
+                                  if (
+                                    dtPreviewLinkedExcessBuyAmount != null &&
+                                    dtPreviewLinkedExcessBuyAmount > 0
+                                  ) {
+                                    parts.push(
+                                      `剩餘買進 ${dtPreview.excessBuyShares.toLocaleString('zh-TW')} 股支出 -${formatMoney(dtPreviewLinkedExcessBuyAmount, linkedAccountCurrency)}`
+                                    );
+                                  } else if (
+                                    dtPreviewExcessSellProceeds != null &&
+                                    dtPreviewExcessSellProceeds > 0
+                                  ) {
+                                    parts.push(
+                                      `剩餘賣出 ${dtPreview.excessSellShares.toLocaleString('zh-TW')} 股收入 +${formatMoney(dtPreviewExcessSellProceeds, linkedAccountCurrency)}`
+                                    );
+                                  }
+                                  return `將寫入：${parts.join('、')}（交割日 ${previewSettlementDate}）`;
+                                })()
                             : previewLinkedAccountAmount == null
                               ? `請先填寫匯率以計算 ${linkedAccountCurrency} 扣款／入帳金額`
                               : side === 'buy'

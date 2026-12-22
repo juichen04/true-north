@@ -408,7 +408,7 @@ export function DayTradeView({
       </div>
 
       {/* Summary Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             {activeCurrency} 今日當沖損益（{today}）
@@ -432,22 +432,6 @@ export function DayTradeView({
             )}`}
           >
             {formatDayTradeIntCurrency(monthResult.summary.netPnL, activeCurrency)}
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="text-xs text-slate-500 dark:text-zinc-400">
-            本月勝率（{activeCurrency}）
-          </div>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-zinc-50">
-              {monthResult.summary.tradingDays > 0
-                ? `${monthResult.summary.winRate.toFixed(1)}%`
-                : '0%'}
-            </span>
-            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-zinc-400">
-              {monthResult.summary.winDays} 勝 {monthResult.summary.lossDays} 敗
-            </span>
           </div>
         </div>
 

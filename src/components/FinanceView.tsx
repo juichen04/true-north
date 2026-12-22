@@ -27,12 +27,14 @@ import {
   BALANCE_ADJUSTMENT_CATEGORY,
   buildAvailableMonths,
   buildCategoryDropdownOptions,
+  buildDayTradeRemainderTxIds,
   clampFinanceMonth,
   computeDayTradeExclusions,
   computeExpenseBreakdown,
   computeFinanceSummaryByCurrency,
   computeIncomeBreakdown,
   createBalanceAdjustmentPayload,
+  DAY_TRADE_PNL_CATEGORY,
   DEFAULT_CURRENCY,
   ensureDefaultCategories,
   formatMoney,
@@ -41,6 +43,7 @@ import {
   getDayTradeExcludedAmount,
   getFallbackCategoryName,
   getSortedCategoriesByKind,
+  isBalanceSystemCategory,
   isDeletedAccountTransaction,
   isProtectedFallbackCategory,
   isValidCurrencyCode,
@@ -51,6 +54,7 @@ import {
   roundMoney2,
 } from '../utils/financeMath';
 import { getTaipeiToday } from '../services/storageService';
+import { AccountDetailView } from './AccountDetailView';
 import { ExpenseDonutCard } from './ExpenseDonutCard';
 import { StatementImportModal } from './StatementImportModal';
 import { DatePickerField } from './ui/DatePickerField';
@@ -135,6 +139,7 @@ export function FinanceView({
   );
   const [typeFilter, setTypeFilter] = useState<'all' | TransactionType>('all');
   const [categoryFilter, setCategoryFilter] = useState<string | null>(null);
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
 
   // Account Modal
   const [accountModalOpen, setAccountModalOpen] = useState(false);
@@ -234,15 +239,29 @@ export function FinanceView({
     [stockTrades]
   );
 
+  const dayTradeRemainderTxIds = useMemo(
+    () => buildDayTradeRemainderTxIds(transactions, stockTrades),
+    [transactions, stockTrades]
+  );
+
+  const selectedAccount = useMemo(
+    () =>
+      selectedAccountId
+        ? accounts.find((a) => a.id === selectedAccountId) ?? null
+        : null,
+    [accounts, selectedAccountId]
+  );
+
   const summariesByCurrency = useMemo(
     () =>
       computeFinanceSummaryByCurrency(
         accounts,
         transactions,
         monthFilter,
-        dayTradeExclusions
+        dayTradeExclusions,
+        dayTradeRemainderTxIds
       ),
-    [accounts, transactions, monthFilter, dayTradeExclusions]
+    [accounts, transactions, monthFilter, dayTradeExclusions, dayTradeRemainderTxIds]
   );
 
   const chartCurrencies = useMemo(() => {
@@ -272,7 +291,8 @@ export function FinanceView({
         monthFilter,
         activeChartCurrency,
         accountCurrencyMap,
-        dayTradeExclusions
+        dayTradeExclusions,
+        dayTradeRemainderTxIds
       ),
     [
       transactions,
@@ -280,6 +300,7 @@ export function FinanceView({
       activeChartCurrency,
       accountCurrencyMap,
       dayTradeExclusions,
+      dayTradeRemainderTxIds,
     ]
   );
 
@@ -290,7 +311,8 @@ export function FinanceView({
         monthFilter,
         activeChartCurrency,
         accountCurrencyMap,
-        dayTradeExclusions
+        dayTradeExclusions,
+        dayTradeRemainderTxIds
       ),
     [
       transactions,
@@ -298,6 +320,7 @@ export function FinanceView({
       activeChartCurrency,
       accountCurrencyMap,
       dayTradeExclusions,
+      dayTradeRemainderTxIds,
     ]
   );
 
@@ -731,7 +754,12 @@ export function FinanceView({
             ...(editingTx.stockTradeId
               ? { stockTradeId: editingTx.stockTradeId }
               : {}),
-            category: editingTx.type === 'transfer' ? '帳戶互轉' : txCategory,
+            category:
+              editingTx.type === 'transfer'
+                ? '帳戶互轉'
+                : isBalanceSystemCategory(editingTx.category)
+                ? editingTx.category
+                : txCategory,
             note: txNote.trim(),
           }
         : {
@@ -752,7 +780,12 @@ export function FinanceView({
             ...(editingTx?.stockTradeId
               ? { stockTradeId: editingTx.stockTradeId }
               : {}),
-            category: txType === 'transfer' ? '帳戶互轉' : txCategory,
+            category:
+              txType === 'transfer'
+                ? '帳戶互轉'
+                : editingTx && isBalanceSystemCategory(editingTx.category)
+                ? editingTx.category
+                : txCategory,
             note: txNote.trim(),
           };
 
@@ -785,11 +818,36 @@ export function FinanceView({
 
   return (
     <div className="flex flex-col h-full">
-      {/* Top Bar */}
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 bg-white px-6 py-3.5">
-        <h1 className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
-          多帳戶記帳與資產管理
-        </h1>
+      {selectedAccount ? (
+        <AccountDetailView
+          account={selectedAccount}
+          allAccounts={accounts}
+          transactions={transactions}
+          expenseCategories={expenseCategories}
+          incomeCategories={incomeCategories}
+          dayTradeExclusions={dayTradeExclusions}
+          dayTradeRemainderTxIds={dayTradeRemainderTxIds}
+          monthFilter={monthFilter}
+          availableMonths={availableMonths}
+          maxMonth={maxMonth}
+          currentMonth={currentMonth}
+          onBack={() => setSelectedAccountId(null)}
+          onChangeMonth={(nextMonth) => {
+            setMonthFilter(nextMonth);
+            setCategoryFilter(null);
+          }}
+          onEditTransaction={openEditTxModal}
+          onDeleteTransaction={onDeleteTransaction}
+          onBatchUpdateCategory={onBatchUpdateCategory}
+          onBatchDeleteTransactions={onBatchDeleteTransactions}
+        />
+      ) : (
+        <>
+          {/* Top Bar */}
+          <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 bg-white px-6 py-3.5">
+            <h1 className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+              多帳戶記帳與資產管理
+            </h1>
 
         {/* Historical Year-Month Picker (2025-06 ~ latest) */}
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -971,6 +1029,7 @@ export function FinanceView({
           accountNameMap={accountNameMap}
           accountCurrencyMap={accountCurrencyMap}
           dayTradeExclusions={dayTradeExclusions}
+          dayTradeRemainderTxIds={dayTradeRemainderTxIds}
           categories={expenseCategories}
           selectedCategory={typeFilter === 'income' ? null : categoryFilter}
           onSelectCategory={(cat) => {
@@ -994,6 +1053,7 @@ export function FinanceView({
           accountNameMap={accountNameMap}
           accountCurrencyMap={accountCurrencyMap}
           dayTradeExclusions={dayTradeExclusions}
+          dayTradeRemainderTxIds={dayTradeRemainderTxIds}
           categories={incomeCategories}
           selectedCategory={typeFilter === 'expense' ? null : categoryFilter}
           onSelectCategory={(cat) => {
@@ -1056,7 +1116,17 @@ export function FinanceView({
               {accounts.map((acc) => (
                 <div
                   key={acc.id}
-                  className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-4"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setSelectedAccountId(acc.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelectedAccountId(acc.id);
+                    }
+                  }}
+                  aria-label={`查看帳戶明細：${acc.name}`}
+                  className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 cursor-pointer transition-colors hover:border-slate-300 hover:bg-slate-50/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -1071,7 +1141,10 @@ export function FinanceView({
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onClick={() => openEditAccountModal(acc)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openEditAccountModal(acc);
+                        }}
                         aria-label={`編輯帳戶：${acc.name}`}
                         className="p-1.5 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700"
                       >
@@ -1079,7 +1152,10 @@ export function FinanceView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => openDeleteAccountModal(acc)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openDeleteAccountModal(acc);
+                        }}
                         aria-label={`刪除帳戶：${acc.name}`}
                         className="p-1.5 rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                       >
@@ -1182,6 +1258,8 @@ export function FinanceView({
 
                     const isAdjustment =
                       tx.category === BALANCE_ADJUSTMENT_CATEGORY;
+                    const isDayTradePnL =
+                      tx.category === DAY_TRADE_PNL_CATEGORY;
                     const fromCurrency = resolveTransactionCurrency(tx, accountCurrencyMap);
                     const toCurrency = tx.toAccountId
                       ? normalizeCurrencyCode(accountCurrencyMap.get(tx.toAccountId))
@@ -1193,7 +1271,8 @@ export function FinanceView({
                       (fromCurrency !== toCurrency || tx.toAmount !== tx.amount);
                     const dayTradeExcludedAmount = getDayTradeExcludedAmount(
                       tx,
-                      dayTradeExclusions
+                      dayTradeExclusions,
+                      dayTradeRemainderTxIds
                     );
 
                     return (
@@ -1204,12 +1283,20 @@ export function FinanceView({
                         <td className="px-4 py-3 text-xs font-semibold whitespace-nowrap">
                           {tx.type === 'income' && (
                             <span className="text-emerald-600">
-                              {isAdjustment ? '校正 · 收入' : '收入'}
+                              {isDayTradePnL
+                                ? '當沖損益 · 收入'
+                                : isAdjustment
+                                ? '校正 · 收入'
+                                : '收入'}
                             </span>
                           )}
                           {tx.type === 'expense' && (
                             <span className="text-rose-600">
-                              {isAdjustment ? '校正 · 支出' : '支出'}
+                              {isDayTradePnL
+                                ? '當沖損益 · 支出'
+                                : isAdjustment
+                                ? '校正 · 支出'
+                                : '支出'}
                             </span>
                           )}
                           {tx.type === 'transfer' && (
@@ -1325,6 +1412,8 @@ export function FinanceView({
           </div>
         </section>
       </div>
+        </>
+      )}
 
       {/* Account Add/Edit Modal */}
       {accountModalOpen && (
@@ -2402,7 +2491,7 @@ export function FinanceView({
 
             <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-6 py-3">
               <span className="text-[11px] text-slate-500">
-                系統保留分類（初始餘額、餘額校正、投資交易）不列入此清單。
+                系統保留分類（初始餘額、餘額校正、投資交易、當沖損益）不列入此清單。
               </span>
               <button
                 type="button"
