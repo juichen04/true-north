@@ -28,7 +28,6 @@ import type {
   DailyReflection,
   DayTradeReflection,
   FinanceCategory,
-  InboxTask,
   LifeOSData,
   ModuleTab,
   StockTrade,
@@ -50,10 +49,12 @@ import {
   deleteCategoryWithModeLocal,
   deleteDayTradePairWithLinkedLocal,
   deleteStockTradeWithLinkedLocal,
-  ensureDefaultCategories,
+  deleteTimeBlockCategoryLocal,
+  ensureDefaultTimeBlockCategories,
   findDayTradePair,
   getSortedCategoriesByKind,
   isDeletedAccountTransaction,
+  renameCategoryWithTimeBlocksLocal,
   renameCategoryWithTransactionsLocal,
   reorderCategoryLocal,
   updateDayTradePairWithLinkedLocal,
@@ -61,6 +62,7 @@ import {
   validateCategoryName,
 } from './utils/financeMath';
 import type { ParsedJsonBackup } from './utils/exportBackup';
+import { getErrorMessage } from './utils/errorMessage';
 
 export default function App() {
   const isCloudEnabled = isSupabaseConfigured();
@@ -119,7 +121,7 @@ export default function App() {
       } catch (err) {
         if (!mounted) return;
         setSyncState('error');
-        setSyncError(err instanceof Error ? err.message : '雲端同步失敗');
+        setSyncError(getErrorMessage(err, '雲端同步失敗'));
       } finally {
         if (mounted) {
           setAuthChecked(true);
@@ -147,7 +149,7 @@ export default function App() {
           } catch (err) {
             if (!mounted) return;
             setSyncState('error');
-            setSyncError(err instanceof Error ? err.message : '讀取雲端資料失敗');
+            setSyncError(getErrorMessage(err, '讀取雲端資料失敗'));
           } finally {
             if (mounted) setLoadingCloudData(false);
           }
@@ -183,7 +185,7 @@ export default function App() {
       setSyncState(useCloud ? 'synced' : 'local');
     } catch (err) {
       setSyncState('error');
-      setSyncError(err instanceof Error ? err.message : '雲端同步發生錯誤');
+      setSyncError(getErrorMessage(err, '雲端同步發生錯誤'));
     }
   };
 
@@ -212,7 +214,7 @@ export default function App() {
       setSyncState('synced');
     } catch (err) {
       setSyncState('error');
-      setSyncError(err instanceof Error ? err.message : '匯入範例資料失敗');
+      setSyncError(getErrorMessage(err, '匯入範例資料失敗'));
     }
   };
 
@@ -233,60 +235,13 @@ export default function App() {
       setSyncState(useCloud ? 'synced' : 'local');
     } catch (err) {
       setSyncState('error');
-      const msg = err instanceof Error ? err.message : '匯入備份失敗';
+      const msg = getErrorMessage(err, '匯入備份失敗');
       setSyncError(msg);
       throw err;
     }
   };
 
   // --- Timeboxing Handlers ---
-  const handleAddInboxTask = (
-    task: Omit<InboxTask, 'id' | 'createdAt' | 'completed'>
-  ) => {
-    runCloudWrite(async () => {
-      const saved = await storageService.createInboxTask(
-        task,
-        sessionUser?.id ?? null
-      );
-      setData((prev) => ({
-        ...prev,
-        inboxTasks: [saved, ...prev.inboxTasks],
-      }));
-    });
-  };
-
-  const handleToggleInboxTask = (id: string) => {
-    const target = data.inboxTasks.find((t) => t.id === id);
-    if (!target) return;
-    const nextCompleted = !target.completed;
-
-    setData((prev) => ({
-      ...prev,
-      inboxTasks: prev.inboxTasks.map((t) =>
-        t.id === id ? { ...t, completed: nextCompleted } : t
-      ),
-    }));
-
-    runCloudWrite(async () => {
-      await storageService.updateInboxTask(
-        id,
-        { completed: nextCompleted },
-        sessionUser?.id ?? null
-      );
-    });
-  };
-
-  const handleDeleteInboxTask = (id: string) => {
-    setData((prev) => ({
-      ...prev,
-      inboxTasks: prev.inboxTasks.filter((t) => t.id !== id),
-    }));
-
-    runCloudWrite(async () => {
-      await storageService.deleteInboxTask(id, sessionUser?.id ?? null);
-    });
-  };
-
   const handleSaveTimeBlock = (payload: {
     id?: string;
     date: string;
@@ -296,7 +251,6 @@ export default function App() {
     category: TimeBlockCategory;
     startSlot: number;
     endSlot: number;
-    sourceInboxId?: string;
   }) => {
     return runCloudWrite(async () => {
       const saved: TimeBlock = await storageService.upsertSchedule(
@@ -309,28 +263,11 @@ export default function App() {
           ? prev.timeBlocks.map((b) => (b.id === saved.id ? saved : b))
           : [...prev.timeBlocks, saved];
 
-        const nextInbox = payload.sourceInboxId
-          ? prev.inboxTasks.map((t) =>
-              t.id === payload.sourceInboxId
-                ? { ...t, scheduledDate: payload.date }
-                : t
-            )
-          : prev.inboxTasks;
-
         return {
           ...prev,
           timeBlocks: nextBlocks,
-          inboxTasks: nextInbox,
         };
       });
-
-      if (payload.sourceInboxId && sessionUser) {
-        await storageService.updateInboxTask(
-          payload.sourceInboxId,
-          { scheduledDate: payload.date },
-          sessionUser.id
-        );
-      }
     });
   };
 
@@ -537,7 +474,7 @@ export default function App() {
       setSyncState(useCloud ? 'synced' : 'local');
     } catch (err) {
       setSyncState('error');
-      const msg = err instanceof Error ? err.message : '批次匯入雲端同步發生錯誤';
+      const msg = getErrorMessage(err, '批次匯入雲端同步發生錯誤');
       setSyncError(msg);
       throw err;
     }
@@ -679,7 +616,7 @@ export default function App() {
     kind: CategoryKind,
     rawName: string
   ): Promise<FinanceCategory> => {
-    const currentCategories = ensureDefaultCategories(data.categories);
+    const currentCategories = ensureDefaultTimeBlockCategories(data.categories);
     const check = validateCategoryName(kind, rawName, currentCategories);
     if (check.valid === false) {
       throw new Error(check.message ?? '分類名稱格式不正確');
@@ -705,13 +642,13 @@ export default function App() {
       );
       setData((prev) => ({
         ...prev,
-        categories: [...ensureDefaultCategories(prev.categories), saved],
+        categories: [...ensureDefaultTimeBlockCategories(prev.categories), saved],
       }));
       setSyncState(useCloud ? 'synced' : 'local');
       return saved;
     } catch (err) {
       setSyncState('error');
-      const msg = err instanceof Error ? err.message : '新增分類失敗';
+      const msg = getErrorMessage(err, '新增分類失敗');
       setSyncError(msg);
       throw err;
     }
@@ -721,7 +658,55 @@ export default function App() {
     categoryId: string,
     nextRawName: string
   ): Promise<void> => {
-    const currentCategories = ensureDefaultCategories(data.categories);
+    const currentCategories = ensureDefaultTimeBlockCategories(data.categories);
+    const target = currentCategories.find((c) => c.id === categoryId);
+    if (!target) return;
+
+    const useCloud = isCloudEnabled && Boolean(sessionUser);
+
+    if (target.kind === 'timeblock') {
+      const preview = renameCategoryWithTimeBlocksLocal(
+        currentCategories,
+        data.timeBlocks,
+        categoryId,
+        nextRawName
+      );
+      if (preview.oldName === preview.newName) return;
+
+      setSyncState(useCloud ? 'syncing' : 'local');
+      setSyncError(null);
+
+      try {
+        await storageService.renameCategory(
+          categoryId,
+          'timeblock',
+          preview.oldName,
+          preview.newName,
+          sessionUser?.id ?? null
+        );
+        setData((prev) => {
+          const result = renameCategoryWithTimeBlocksLocal(
+            ensureDefaultTimeBlockCategories(prev.categories),
+            prev.timeBlocks,
+            categoryId,
+            nextRawName
+          );
+          return {
+            ...prev,
+            categories: result.categories,
+            timeBlocks: result.timeBlocks,
+          };
+        });
+        setSyncState(useCloud ? 'synced' : 'local');
+      } catch (err) {
+        setSyncState('error');
+        const msg = getErrorMessage(err, '重新命名標籤失敗');
+        setSyncError(msg);
+        throw err;
+      }
+      return;
+    }
+
     const preview = renameCategoryWithTransactionsLocal(
       currentCategories,
       data.transactions,
@@ -730,10 +715,6 @@ export default function App() {
     );
     if (preview.oldName === preview.newName) return;
 
-    const target = currentCategories.find((c) => c.id === categoryId);
-    if (!target) return;
-
-    const useCloud = isCloudEnabled && Boolean(sessionUser);
     setSyncState(useCloud ? 'syncing' : 'local');
     setSyncError(null);
 
@@ -747,7 +728,7 @@ export default function App() {
       );
       setData((prev) => {
         const result = renameCategoryWithTransactionsLocal(
-          ensureDefaultCategories(prev.categories),
+          ensureDefaultTimeBlockCategories(prev.categories),
           prev.transactions,
           categoryId,
           nextRawName
@@ -761,7 +742,7 @@ export default function App() {
       setSyncState(useCloud ? 'synced' : 'local');
     } catch (err) {
       setSyncState('error');
-      const msg = err instanceof Error ? err.message : '重新命名分類失敗';
+      const msg = getErrorMessage(err, '重新命名分類失敗');
       setSyncError(msg);
       throw err;
     }
@@ -771,7 +752,50 @@ export default function App() {
     categoryId: string,
     mode: 'keep' | 'reassign'
   ): Promise<void> => {
-    const currentCategories = ensureDefaultCategories(data.categories);
+    const currentCategories = ensureDefaultTimeBlockCategories(data.categories);
+    const target = currentCategories.find((c) => c.id === categoryId);
+    const useCloud = isCloudEnabled && Boolean(sessionUser);
+
+    if (target?.kind === 'timeblock') {
+      const preview = deleteTimeBlockCategoryLocal(
+        currentCategories,
+        data.timeBlocks,
+        categoryId
+      );
+
+      setSyncState(useCloud ? 'syncing' : 'local');
+      setSyncError(null);
+
+      try {
+        await storageService.deleteCategory(
+          categoryId,
+          'timeblock',
+          preview.deletedCategory.name,
+          'keep',
+          sessionUser?.id ?? null
+        );
+        setData((prev) => {
+          const result = deleteTimeBlockCategoryLocal(
+            ensureDefaultTimeBlockCategories(prev.categories),
+            prev.timeBlocks,
+            categoryId
+          );
+          return {
+            ...prev,
+            categories: result.categories,
+            timeBlocks: result.timeBlocks,
+          };
+        });
+        setSyncState(useCloud ? 'synced' : 'local');
+      } catch (err) {
+        setSyncState('error');
+        const msg = getErrorMessage(err, '刪除標籤失敗');
+        setSyncError(msg);
+        throw err;
+      }
+      return;
+    }
+
     const preview = deleteCategoryWithModeLocal(
       currentCategories,
       data.transactions,
@@ -779,7 +803,6 @@ export default function App() {
       mode
     );
 
-    const useCloud = isCloudEnabled && Boolean(sessionUser);
     setSyncState(useCloud ? 'syncing' : 'local');
     setSyncError(null);
 
@@ -793,7 +816,7 @@ export default function App() {
       );
       setData((prev) => {
         const result = deleteCategoryWithModeLocal(
-          ensureDefaultCategories(prev.categories),
+          ensureDefaultTimeBlockCategories(prev.categories),
           prev.transactions,
           categoryId,
           mode
@@ -807,7 +830,7 @@ export default function App() {
       setSyncState(useCloud ? 'synced' : 'local');
     } catch (err) {
       setSyncState('error');
-      const msg = err instanceof Error ? err.message : '刪除分類失敗';
+      const msg = getErrorMessage(err, '刪除分類失敗');
       setSyncError(msg);
       throw err;
     }
@@ -817,7 +840,7 @@ export default function App() {
     categoryId: string,
     direction: 'up' | 'down'
   ) => {
-    const currentCategories = ensureDefaultCategories(data.categories);
+    const currentCategories = ensureDefaultTimeBlockCategories(data.categories);
     const { categories: nextCategories, updatedSortOrders } = reorderCategoryLocal(
       currentCategories,
       categoryId,
@@ -1425,15 +1448,16 @@ export default function App() {
               <TimeboxingView
                 selectedDate={selectedDate}
                 onChangeDate={setSelectedDate}
-                inboxTasks={data.inboxTasks}
                 timeBlocks={data.timeBlocks}
+                categories={data.categories ?? []}
                 copiedBlock={copiedTimeBlock}
                 onCopyTimeBlock={setCopiedTimeBlock}
-                onAddInboxTask={handleAddInboxTask}
-                onToggleInboxTask={handleToggleInboxTask}
-                onDeleteInboxTask={handleDeleteInboxTask}
                 onSaveTimeBlock={handleSaveTimeBlock}
                 onDeleteTimeBlock={handleDeleteTimeBlock}
+                onAddCategory={handleAddCategory}
+                onRenameCategory={handleRenameCategory}
+                onDeleteCategory={handleDeleteCategory}
+                onReorderCategory={handleReorderCategory}
                 onOpenAppleCalendar={() => setAppleModalOpen(true)}
               />
             )}

@@ -177,6 +177,14 @@ export const DEFAULT_INCOME_CATEGORY_NAMES = [
   '其他收入',
 ] as const;
 
+export const DEFAULT_TIMEBLOCK_CATEGORY_NAMES = [
+  '深度工作',
+  '會議溝通',
+  '學習成長',
+  '健康運動',
+  '生活雜務',
+] as const;
+
 export const PROTECTED_FALLBACK_EXPENSE = '其他';
 export const PROTECTED_FALLBACK_INCOME = '其他收入';
 
@@ -220,6 +228,12 @@ const DEFAULT_CATEGORY_COLOR_MAP: Record<string, string> = {
   其他收入: EXPENSE_CHART_COLORS[5],
   // Investment transaction category
   投資交易: EXPENSE_CHART_COLORS[8],
+  // Default timeblock categories (distinct hues)
+  深度工作: EXPENSE_CHART_COLORS[0],
+  會議溝通: EXPENSE_CHART_COLORS[6],
+  學習成長: EXPENSE_CHART_COLORS[4],
+  健康運動: EXPENSE_CHART_COLORS[2],
+  生活雜務: EXPENSE_CHART_COLORS[15],
 };
 
 export interface ExpenseCategorySlice {
@@ -246,8 +260,17 @@ export function getCategoryChartColor(categoryName: string): string {
   return EXPENSE_CHART_COLORS[index];
 }
 
+/**
+ * Deterministic color helper for timeblock tags using the shared palette.
+ * Adding new tags never changes the color of existing tags.
+ */
+export function getTimeBlockCategoryColor(tagName: string): string {
+  return getCategoryChartColor(tagName);
+}
+
 export function getFallbackCategoryName(kind: CategoryKind): string {
-  return kind === 'income' ? PROTECTED_FALLBACK_INCOME : PROTECTED_FALLBACK_EXPENSE;
+  if (kind === 'income') return PROTECTED_FALLBACK_INCOME;
+  return PROTECTED_FALLBACK_EXPENSE;
 }
 
 export function isReservedCategory(name: string): boolean {
@@ -256,8 +279,23 @@ export function isReservedCategory(name: string): boolean {
 }
 
 export function isProtectedFallbackCategory(kind: CategoryKind, name: string): boolean {
+  if (kind === 'timeblock') return false;
   const trimmed = name.trim();
   return trimmed === getFallbackCategoryName(kind);
+}
+
+export function createDefaultTimeBlockCategories(
+  makeId: (kind: CategoryKind, index: number) => string = (kind, idx) =>
+    `cat-${kind}-${idx + 1}`,
+  nowIso = new Date().toISOString()
+): FinanceCategory[] {
+  return DEFAULT_TIMEBLOCK_CATEGORY_NAMES.map((name, idx) => ({
+    id: makeId('timeblock', idx),
+    kind: 'timeblock',
+    name,
+    sortOrder: idx,
+    createdAt: nowIso,
+  }));
 }
 
 export function createDefaultCategories(
@@ -283,7 +321,8 @@ export function createDefaultCategories(
       createdAt: nowIso,
     })
   );
-  return [...expenseItems, ...incomeItems];
+  const timeblockItems = createDefaultTimeBlockCategories(makeId, nowIso);
+  return [...expenseItems, ...incomeItems, ...timeblockItems];
 }
 
 export function ensureDefaultCategories(
@@ -295,6 +334,23 @@ export function ensureDefaultCategories(
     return categories;
   }
   return createDefaultCategories(makeId, nowIso);
+}
+
+/**
+ * Ensures the user's categories array contains at least one 'timeblock' category.
+ * Legacy datasets that only have expense/income categories automatically receive
+ * the five default timeblock tags without altering existing categories.
+ */
+export function ensureDefaultTimeBlockCategories(
+  categories: FinanceCategory[] | undefined | null,
+  makeId?: (kind: CategoryKind, index: number) => string,
+  nowIso?: string
+): FinanceCategory[] {
+  const base = ensureDefaultCategories(categories, makeId, nowIso);
+  if (base.some((c) => c.kind === 'timeblock')) {
+    return base;
+  }
+  return [...base, ...createDefaultTimeBlockCategories(makeId, nowIso)];
 }
 
 export function getSortedCategoriesByKind(
@@ -317,13 +373,20 @@ export function validateCategoryName(
   excludeId?: string
 ): { valid: boolean; name?: string; message?: string } {
   const trimmed = rawName.trim();
+  const labelPrefix =
+    kind === 'expense'
+      ? '支出分類'
+      : kind === 'income'
+        ? '收入分類'
+        : '時間箱標籤';
+  const itemLabel = kind === 'timeblock' ? '標籤' : '分類';
   if (!trimmed) {
-    return { valid: false, message: '分類名稱不可為空白' };
+    return { valid: false, message: `${itemLabel}名稱不可為空白` };
   }
   if (trimmed.length > 12) {
-    return { valid: false, message: '分類名稱不可超過 12 個字元' };
+    return { valid: false, message: `${itemLabel}名稱不可超過 12 個字元` };
   }
-  if (isReservedCategory(trimmed)) {
+  if (kind !== 'timeblock' && isReservedCategory(trimmed)) {
     return {
       valid: false,
       message: `「${trimmed}」為系統保留分類，不可新增或使用`,
@@ -335,7 +398,7 @@ export function validateCategoryName(
   if (duplicated) {
     return {
       valid: false,
-      message: `${kind === 'expense' ? '支出' : '收入'}分類中已存在「${trimmed}」`,
+      message: `${labelPrefix}中已存在「${trimmed}」`,
     };
   }
   return { valid: true, name: trimmed };
@@ -509,6 +572,80 @@ export function deleteCategoryWithModeLocal(
   return {
     categories: categories.filter((c) => c.id !== categoryId),
     transactions: nextTransactions,
+    deletedCategory: target,
+    affectedCount,
+  };
+}
+
+/**
+ * Renames a 'timeblock' category tag and synchronizes `block.category` on all matching time blocks.
+ */
+export function renameCategoryWithTimeBlocksLocal(
+  categories: FinanceCategory[],
+  timeBlocks: import('../types/lifeos').TimeBlock[],
+  categoryId: string,
+  nextRawName: string
+): {
+  categories: FinanceCategory[];
+  timeBlocks: import('../types/lifeos').TimeBlock[];
+  oldName: string;
+  newName: string;
+  affectedCount: number;
+} {
+  const target = categories.find((c) => c.id === categoryId && c.kind === 'timeblock');
+  if (!target) {
+    throw new Error('找不到指定的標籤');
+  }
+  const check = validateCategoryName('timeblock', nextRawName, categories, target.id);
+  if (check.valid === false) {
+    throw new Error(check.message ?? '標籤名稱格式不正確');
+  }
+  const oldName = target.name;
+  const newName = check.name ?? nextRawName.trim();
+  if (oldName === newName) {
+    return { categories, timeBlocks, oldName, newName, affectedCount: 0 };
+  }
+  let affectedCount = 0;
+  const nextBlocks = timeBlocks.map((block) => {
+    if (block.category === oldName) {
+      affectedCount += 1;
+      return { ...block, category: newName };
+    }
+    return block;
+  });
+  const nextCategories = categories.map((c) =>
+    c.id === categoryId ? { ...c, name: newName } : c
+  );
+  return {
+    categories: nextCategories,
+    timeBlocks: nextBlocks,
+    oldName,
+    newName,
+    affectedCount,
+  };
+}
+
+/**
+ * Deletes a 'timeblock' category tag while keeping existing time blocks' original tag names intact.
+ */
+export function deleteTimeBlockCategoryLocal(
+  categories: FinanceCategory[],
+  timeBlocks: import('../types/lifeos').TimeBlock[],
+  categoryId: string
+): {
+  categories: FinanceCategory[];
+  timeBlocks: import('../types/lifeos').TimeBlock[];
+  deletedCategory: FinanceCategory;
+  affectedCount: number;
+} {
+  const target = categories.find((c) => c.id === categoryId && c.kind === 'timeblock');
+  if (!target) {
+    throw new Error('找不到指定的標籤');
+  }
+  const affectedCount = timeBlocks.filter((b) => b.category === target.name).length;
+  return {
+    categories: categories.filter((c) => c.id !== categoryId),
+    timeBlocks,
     deletedCategory: target,
     affectedCount,
   };
@@ -2741,3 +2878,146 @@ export function formatMoney(
 export function formatCurrency(value: number, showSign = false): string {
   return formatMoney(value, 'TWD', showSign);
 }
+
+/**
+ * Sentinel value representing "全部月份" in stock trade history month filter.
+ * Empty string aligns natively with MonthPickerField's allowEmpty contract.
+ */
+export const ALL_STOCK_MONTHS = '';
+
+/**
+ * Returns unique YYYY-MM months present in stock trades plus `currentMonth`,
+ * sorted newest to oldest (descending).
+ */
+export function buildStockTradeAvailableMonths(
+  trades: StockTrade[],
+  currentMonth: string
+): string[] {
+  const monthSet = new Set<string>();
+  if (/^\d{4}-\d{2}$/.test(currentMonth)) {
+    monthSet.add(currentMonth);
+  }
+  for (const t of trades) {
+    const ym = t.date?.slice(0, 7);
+    if (ym && /^\d{4}-\d{2}$/.test(ym)) {
+      monthSet.add(ym);
+    }
+  }
+  return Array.from(monthSet).sort((a, b) => b.localeCompare(a));
+}
+
+/**
+ * Steps to the previous (-1, older) or next (1, newer) month inside descending `availableMonths`.
+ * Handles intermediate months not present in `availableMonths` gracefully.
+ */
+export function stepStockTradeMonth(
+  currentSelection: string,
+  availableMonths: string[],
+  delta: -1 | 1
+): string {
+  if (!currentSelection || availableMonths.length === 0) return currentSelection;
+  if (delta === -1) {
+    const older = availableMonths.find((m) => m < currentSelection);
+    return older ?? currentSelection;
+  }
+  for (let i = availableMonths.length - 1; i >= 0; i -= 1) {
+    if (availableMonths[i] > currentSelection) {
+      return availableMonths[i];
+    }
+  }
+  return currentSelection;
+}
+
+/**
+ * Filters stock trades first by month (`''` = all months), then by search keyword
+ * (matching symbol, name, or note case-insensitively), sorted newest-first using
+ * the existing chronological comparator.
+ */
+export function filterStockTradesByMonthAndSearch(
+  trades: StockTrade[],
+  monthFilter: string,
+  search = ''
+): StockTrade[] {
+  const activeMonth = monthFilter.trim();
+  const q = search.trim().toLowerCase();
+  return trades
+    .filter((t) => {
+      if (activeMonth && !t.date.startsWith(activeMonth)) return false;
+      if (!q) return true;
+      return (
+        t.symbol.toLowerCase().includes(q) ||
+        t.name.toLowerCase().includes(q) ||
+        (t.note ?? '').toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => compareStockTradesChronologically(b, a));
+}
+
+export interface StockTradeCurrencyPeriodStats {
+  currency: string;
+  count: number;
+  buyTotal: number;
+  sellTotal: number;
+  dividendTotal: number;
+}
+
+export interface StockTradePeriodStats {
+  count: number;
+  byCurrency: StockTradeCurrencyPeriodStats[];
+}
+
+/**
+ * Computes trade count and settlement/dividend totals grouped strictly by currency
+ * for the provided list of stock trades.
+ */
+export function computeStockTradePeriodStats(
+  trades: StockTrade[]
+): StockTradePeriodStats {
+  const map = new Map<string, StockTradeCurrencyPeriodStats>();
+
+  for (const t of trades) {
+    const cur = normalizeCurrencyCode(t.currency);
+    let bucket = map.get(cur);
+    if (!bucket) {
+      bucket = {
+        currency: cur,
+        count: 0,
+        buyTotal: 0,
+        sellTotal: 0,
+        dividendTotal: 0,
+      };
+      map.set(cur, bucket);
+    }
+
+    const gross = t.shares * t.price;
+    const fee = t.fee ?? 0;
+    const tax = t.tax ?? 0;
+    bucket.count += 1;
+
+    if (t.side === 'buy') {
+      bucket.buyTotal += gross + fee + tax;
+    } else if (t.side === 'sell') {
+      bucket.sellTotal += gross - fee - tax;
+    } else {
+      bucket.dividendTotal += gross - fee - tax;
+    }
+  }
+
+  const orderedCurrencies = getCurrencyLabelOrder(Array.from(map.keys()));
+  const byCurrency = orderedCurrencies.map((cur) => {
+    const b = map.get(cur)!;
+    return {
+      currency: cur,
+      count: b.count,
+      buyTotal: roundMoney2(b.buyTotal),
+      sellTotal: roundMoney2(b.sellTotal),
+      dividendTotal: roundMoney2(b.dividendTotal),
+    };
+  });
+
+  return {
+    count: trades.length,
+    byCurrency,
+  };
+}
+

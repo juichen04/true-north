@@ -1,8 +1,10 @@
 import { createClient } from '@supabase/supabase-js';
 import {
   createDefaultCategories,
+  createDefaultTimeBlockCategories,
   createInitialBalancePayload,
   ensureDefaultCategories,
+  ensureDefaultTimeBlockCategories,
   getFallbackCategoryName,
 } from '../utils/financeMath';
 import { slotToTime } from '../utils/timeSlots';
@@ -58,44 +60,6 @@ export function createSeedData() {
 
   return {
     theme: loadTheme(),
-    inboxTasks: [
-      {
-        id: 'inbox-1',
-        title: '撰寫 Q4 產品路線圖簡報',
-        category: '深度工作',
-        estimatedSlots: 3,
-        priority: '高',
-        completed: false,
-        createdAt: new Date().toISOString(),
-      },
-      {
-        id: 'inbox-2',
-        title: '整理本月信用卡對帳單',
-        category: '生活雜務',
-        estimatedSlots: 1,
-        priority: '中',
-        completed: false,
-        createdAt: new Date().toISOString(),
-      },
-      {
-        id: 'inbox-3',
-        title: '閱讀《深度工作力》第 4 章',
-        category: '學習成長',
-        estimatedSlots: 2,
-        priority: '中',
-        completed: false,
-        createdAt: new Date().toISOString(),
-      },
-      {
-        id: 'inbox-4',
-        title: '重訓與核心伸展 60 分鐘',
-        category: '健康運動',
-        estimatedSlots: 2,
-        priority: '高',
-        completed: false,
-        createdAt: new Date().toISOString(),
-      },
-    ],
     timeBlocks: [
       {
         id: 'tb-plan-1',
@@ -390,15 +354,20 @@ export function loadLocalData() {
           }))
       : [];
     const migratedDayTradeReflections = migrateDayTradeReflectionsMap(parsed.dayTradeReflections);
+    const { inboxTasks: _ignoredInbox, ...cleanParsed } = parsed;
+    const cleanTimeBlocks = Array.isArray(cleanParsed.timeBlocks)
+      ? cleanParsed.timeBlocks.map(({ sourceInboxId: _ignoredSource, ...blk }) => blk)
+      : seed.timeBlocks;
     return {
       ...seed,
-      ...parsed,
+      ...cleanParsed,
+      timeBlocks: cleanTimeBlocks,
       accounts: migratedAccounts,
-      categories: ensureDefaultCategories(parsed.categories, makeUuid),
+      categories: ensureDefaultTimeBlockCategories(cleanParsed.categories, makeUuid),
       theme: loadTheme(),
-      reflections: parsed.reflections ?? seed.reflections,
+      reflections: cleanParsed.reflections ?? seed.reflections,
       dayTradeReflections: migratedDayTradeReflections,
-      stockPrices: parsed.stockPrices ?? seed.stockPrices,
+      stockPrices: cleanParsed.stockPrices ?? seed.stockPrices,
       stockSettings: migratedStockSettings,
     };
   } catch {
@@ -628,7 +597,6 @@ export const storageService = {
       txRes,
       categoriesRes,
       schedulesRes,
-      inboxRes,
       stocksRes,
       pricesRes,
       settingsRes,
@@ -644,7 +612,6 @@ export const storageService = {
         .order('sort_order', { ascending: true })
         .order('created_at', { ascending: true }),
       supabase.from('schedules').select('*').order('date', { ascending: true }).order('start_slot', { ascending: true }),
-      supabase.from('inbox_tasks').select('*').order('created_at', { ascending: false }),
       supabase.from('stocks').select('*').order('date', { ascending: false }),
       supabase.from('stock_prices').select('*'),
       supabase.from('stock_settings').select('*'),
@@ -657,7 +624,6 @@ export const storageService = {
       txRes.error ||
       categoriesRes.error ||
       schedulesRes.error ||
-      inboxRes.error ||
       stocksRes.error ||
       pricesRes.error ||
       settingsRes.error ||
@@ -665,10 +631,18 @@ export const storageService = {
       dayTradeReflectionsRes.error;
     if (firstError) throw firstError;
 
-    const categories =
+    let categories =
       (categoriesRes.data ?? []).length > 0
         ? (categoriesRes.data ?? []).map(mapCategoryRow)
         : await this.ensureCloudDefaultCategories(userId);
+    if (!categories.some((c) => c.kind === 'timeblock')) {
+      const tbDefaults = await this.ensureCloudDefaultTimeBlockCategories(userId);
+      const existingKeys = new Set(categories.map((c) => `${c.kind}:${c.name}`));
+      categories = [
+        ...categories,
+        ...tbDefaults.filter((c) => !existingKeys.has(`${c.kind}:${c.name}`)),
+      ];
+    }
 
     const stockPrices = {};
     for (const row of pricesRes.data ?? []) {
@@ -732,17 +706,6 @@ export const storageService = {
         category: row.category || '深度工作',
         startSlot: Number(row.start_slot),
         endSlot: Number(row.end_slot),
-        sourceInboxId: row.source_inbox_id ?? undefined,
-        createdAt: row.created_at,
-      })),
-      inboxTasks: (inboxRes.data ?? []).map((row) => ({
-        id: row.id,
-        title: row.title,
-        category: row.category || '深度工作',
-        estimatedSlots: Number(row.estimated_slots),
-        priority: row.priority || '中',
-        scheduledDate: row.scheduled_date ?? undefined,
-        completed: Boolean(row.completed),
         createdAt: row.created_at,
       })),
       stockTrades: (stocksRes.data ?? []).map(mapStockRow),
@@ -788,7 +751,40 @@ export const storageService = {
   },
 
   /**
-   * @param {'expense' | 'income'} kind
+   * @param {string} userId
+   * @returns {Promise<import('../types/lifeos').FinanceCategory[]>}
+   */
+  async ensureCloudDefaultTimeBlockCategories(userId) {
+    if (!supabase || !userId) return createDefaultTimeBlockCategories(makeUuid);
+    const defaults = createDefaultTimeBlockCategories(makeUuid);
+    const rows = defaults.map((c) => ({
+      id: c.id,
+      user_id: userId,
+      kind: c.kind,
+      name: c.name,
+      sort_order: c.sortOrder,
+    }));
+    const { data, error } = await supabase
+      .from('categories')
+      .upsert(rows, { onConflict: 'user_id,kind,name', ignoreDuplicates: true })
+      .select();
+    if (error) throw error;
+    if (Array.isArray(data) && data.length > 0) {
+      return data.map(mapCategoryRow);
+    }
+    const { data: fetched, error: fetchErr } = await supabase
+      .from('categories')
+      .select('*')
+      .eq('user_id', userId)
+      .eq('kind', 'timeblock')
+      .order('sort_order', { ascending: true })
+      .order('created_at', { ascending: true });
+    if (fetchErr) throw fetchErr;
+    return (fetched ?? []).map(mapCategoryRow);
+  },
+
+  /**
+   * @param {'expense' | 'income' | 'timeblock'} kind
    * @param {string} name
    * @param {number} sortOrder
    * @param {string | null} [userId]
@@ -817,7 +813,7 @@ export const storageService = {
 
   /**
    * @param {string} id
-   * @param {'expense' | 'income'} kind
+   * @param {'expense' | 'income' | 'timeblock'} kind
    * @param {string} oldName
    * @param {string} newName
    * @param {string | null} [userId]
@@ -832,26 +828,35 @@ export const storageService = {
     if (catErr) throw catErr;
 
     if (oldName !== newName) {
-      const { error: txErr } = await supabase
-        .from('transactions')
-        .update({ category: newName })
-        .eq('user_id', userId)
-        .eq('type', kind)
-        .eq('category', oldName);
-      if (txErr) throw txErr;
+      if (kind === 'timeblock') {
+        const { error: schedErr } = await supabase
+          .from('schedules')
+          .update({ category: newName })
+          .eq('user_id', userId)
+          .eq('category', oldName);
+        if (schedErr) throw schedErr;
+      } else {
+        const { error: txErr } = await supabase
+          .from('transactions')
+          .update({ category: newName })
+          .eq('user_id', userId)
+          .eq('type', kind)
+          .eq('category', oldName);
+        if (txErr) throw txErr;
+      }
     }
   },
 
   /**
    * @param {string} id
-   * @param {'expense' | 'income'} kind
+   * @param {'expense' | 'income' | 'timeblock'} kind
    * @param {string} oldName
    * @param {'keep' | 'reassign'} mode
    * @param {string | null} [userId]
    */
   async deleteCategory(id, kind, oldName, mode = 'keep', userId = null) {
     if (!supabase || !userId) return;
-    if (mode === 'reassign') {
+    if (kind !== 'timeblock' && mode === 'reassign') {
       const fallbackName = getFallbackCategoryName(kind);
       const { error: txErr } = await supabase
         .from('transactions')
@@ -911,7 +916,6 @@ export const storageService = {
       start_time: slotToTime(block.startSlot),
       end_time: slotToTime(block.endSlot),
       status: block.kind,
-      source_inbox_id: block.sourceInboxId || null,
     };
     const { data, error } = await supabase
       .from('schedules')
@@ -928,7 +932,6 @@ export const storageService = {
       category: data.category,
       startSlot: Number(data.start_slot),
       endSlot: Number(data.end_slot),
-      sourceInboxId: data.source_inbox_id ?? undefined,
       createdAt: data.created_at,
     };
   },
@@ -940,71 +943,6 @@ export const storageService = {
   async deleteSchedule(id, userId = null) {
     if (!supabase || !userId) return;
     const { error } = await supabase.from('schedules').delete().eq('id', id);
-    if (error) throw error;
-  },
-
-  // --- Inbox Tasks ---
-  /**
-   * @param {any} task
-   * @param {string | null} [userId]
-   * @returns {Promise<import('../types/lifeos').InboxTask>}
-   */
-  async createInboxTask(task, userId = null) {
-    const id = makeUuid();
-    if (!supabase || !userId) {
-      return {
-        ...task,
-        id,
-        completed: false,
-        createdAt: new Date().toISOString(),
-      };
-    }
-    const { data, error } = await supabase
-      .from('inbox_tasks')
-      .insert({
-        id,
-        user_id: userId,
-        title: task.title,
-        category: task.category,
-        estimated_slots: task.estimatedSlots,
-        priority: task.priority,
-        completed: false,
-      })
-      .select()
-      .single();
-    if (error) throw error;
-    return {
-      id: data.id,
-      title: data.title,
-      category: data.category,
-      estimatedSlots: Number(data.estimated_slots),
-      priority: data.priority,
-      completed: Boolean(data.completed),
-      createdAt: data.created_at,
-    };
-  },
-
-  /**
-   * @param {string} id
-   * @param {any} patch
-   * @param {string | null} [userId]
-   */
-  async updateInboxTask(id, patch, userId = null) {
-    if (!supabase || !userId) return;
-    const updateObj = {};
-    if (patch.completed !== undefined) updateObj.completed = patch.completed;
-    if (patch.scheduledDate !== undefined) updateObj.scheduled_date = patch.scheduledDate;
-    const { error } = await supabase.from('inbox_tasks').update(updateObj).eq('id', id);
-    if (error) throw error;
-  },
-
-  /**
-   * @param {string} id
-   * @param {string | null} [userId]
-   */
-  async deleteInboxTask(id, userId = null) {
-    if (!supabase || !userId) return;
-    const { error } = await supabase.from('inbox_tasks').delete().eq('id', id);
     if (error) throw error;
   },
 
@@ -1996,10 +1934,6 @@ export const storageService = {
       );
     }
 
-    for (const task of seed.inboxTasks) {
-      await this.createInboxTask(task, userId);
-    }
-
     for (const blk of seed.timeBlocks) {
       await this.upsertSchedule({ ...blk, id: undefined }, userId);
     }
@@ -2021,7 +1955,7 @@ export const storageService = {
 
   /**
    * 依外鍵順序清除目前使用者的所有雲端資料（保留 calendar_feeds 私人訂閱金鑰）：
-   * transactions（先刪，由 trigger 自動還原帳戶餘額）-> schedules -> inbox_tasks -> stocks -> stock_prices -> reflections -> accounts
+   * transactions（先刪，由 trigger 自動還原帳戶餘額）-> schedules -> stocks -> stock_prices -> reflections -> accounts
    * @param {string} userId
    */
   async clearAllUserData(userId) {
@@ -2030,7 +1964,6 @@ export const storageService = {
       'transactions',
       'categories',
       'schedules',
-      'inbox_tasks',
       'stocks',
       'stock_prices',
       'stock_settings',
@@ -2046,7 +1979,7 @@ export const storageService = {
 
   /**
    * 匯入 JSON 備份：可選擇先依外鍵順序清除現有資料，再逐表寫入
-   * （accounts -> stocks -> transactions -> categories -> inbox_tasks -> schedules -> stock_prices -> stock_settings -> reflections）
+   * （accounts -> stocks -> transactions -> categories -> schedules -> stock_prices -> stock_settings -> reflections）
    * 並重新從雲端載入資料以取得 trigger 計算後的最新餘額。
    * @param {string | null} userId
    * @param {import('../utils/exportBackup').ParsedJsonBackup} backup
@@ -2064,9 +1997,8 @@ export const storageService = {
         theme: loadTheme(),
         accounts: backup.accounts ?? [],
         transactions: backup.transactions ?? [],
-        categories: ensureDefaultCategories(backup.categories, makeUuid),
+        categories: ensureDefaultTimeBlockCategories(backup.categories, makeUuid),
         timeBlocks: backup.timeBlocks ?? [],
-        inboxTasks: backup.inboxTasks ?? [],
         stockTrades: backup.stockTrades ?? [],
         stockPrices: backup.stockPrices ?? {},
         stockSettings: backup.stockSettings ?? [],
@@ -2246,27 +2178,7 @@ export const storageService = {
       await insertInChunks('transactions', txRows);
     }
 
-    // 4. inbox_tasks
-    const inboxIdMap = new Map();
-    const inboxRows = (backup.inboxTasks ?? []).map((task) => {
-      const newId = makeUuid();
-      inboxIdMap.set(task.id, newId);
-      return {
-        id: newId,
-        user_id: userId,
-        title: task.title,
-        category: task.category || '深度工作',
-        estimated_slots: task.estimatedSlots ?? 2,
-        priority: task.priority || '中',
-        scheduled_date: task.scheduledDate || null,
-        completed: Boolean(task.completed),
-      };
-    });
-    if (inboxRows.length > 0) {
-      await insertInChunks('inbox_tasks', inboxRows);
-    }
-
-    // 5. schedules
+    // 4. schedules
     const scheduleRows = (backup.timeBlocks ?? []).map((blk) => ({
       id: makeUuid(),
       user_id: userId,
@@ -2279,13 +2191,12 @@ export const storageService = {
       start_time: slotToTime(blk.startSlot),
       end_time: slotToTime(blk.endSlot),
       status: blk.kind,
-      source_inbox_id: blk.sourceInboxId ? inboxIdMap.get(blk.sourceInboxId) || null : null,
     }));
     if (scheduleRows.length > 0) {
       await insertInChunks('schedules', scheduleRows);
     }
 
-    // 6. stock_prices
+    // 5. stock_prices
     const nowIso = new Date().toISOString();
     const stockPriceRows = Object.entries(backup.stockPrices ?? {}).map(([symbol, currentPrice]) => ({
       user_id: userId,

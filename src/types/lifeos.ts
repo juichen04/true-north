@@ -4,7 +4,7 @@ export type ModuleTab = 'timeboxing' | 'finance' | 'stocks' | 'reflection';
 
 export type TimeBlockKind = 'plan' | 'log';
 
-export type TimeBlockCategory = '深度工作' | '會議溝通' | '學習成長' | '健康運動' | '生活雜務';
+export type TimeBlockCategory = string;
 
 export interface TimeBlock {
   id: string;
@@ -15,7 +15,6 @@ export interface TimeBlock {
   category: TimeBlockCategory;
   startSlot: number; // 0..47 (0 = 00:00, 1 = 00:30, ..., 47 = 23:30)
   endSlot: number; // 1..48 (exclusive, e.g. startSlot=18, endSlot=21 => 09:00-10:30)
-  sourceInboxId?: string;
   createdAt: string;
 }
 
@@ -26,17 +25,6 @@ export interface CopiedTimeBlock {
   kind: TimeBlockKind;
   durationSlots: number;
   originalStartSlot: number;
-}
-
-export interface InboxTask {
-  id: string;
-  title: string;
-  category: TimeBlockCategory;
-  estimatedSlots: number; // 1 = 30 min, 2 = 60 min, etc.
-  priority: '高' | '中' | '低';
-  scheduledDate?: string;
-  completed: boolean;
-  createdAt: string;
 }
 
 export type AccountType = '現金' | '銀行活存' | '信用卡' | '投資證券' | '電子票證';
@@ -53,7 +41,7 @@ export interface Account {
 
 export type TransactionType = 'expense' | 'income' | 'transfer';
 
-export type CategoryKind = 'expense' | 'income';
+export type CategoryKind = 'expense' | 'income' | 'timeblock';
 
 export interface FinanceCategory {
   id: string;
@@ -154,7 +142,6 @@ export interface DayTradeReflection {
 
 export interface LifeOSData {
   theme: ThemeMode;
-  inboxTasks: InboxTask[];
   timeBlocks: TimeBlock[];
   accounts: Account[];
   transactions: Transaction[];

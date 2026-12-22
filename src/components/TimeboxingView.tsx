@@ -1,11 +1,13 @@
 import {
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   CalendarPlus,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
-  Circle,
+  Pencil,
   Plus,
+  Tags,
   Trash2,
   X,
 } from 'lucide-react';
@@ -19,19 +21,25 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import type {
+  CategoryKind,
   CopiedTimeBlock,
-  InboxTask,
+  FinanceCategory,
   TimeBlock,
   TimeBlockCategory,
   TimeBlockKind,
 } from '../types/lifeos';
+import {
+  ensureDefaultTimeBlockCategories,
+  getSortedCategoriesByKind,
+  getTimeBlockCategoryColor,
+  validateCategoryName,
+} from '../utils/financeMath';
 import {
   TIME_BLOCK_KIND_STYLES as KIND_STYLES,
   TOTAL_SLOTS,
   computeDailyTimeStats,
   computeDraggedSlotRange,
   computePasteRange,
-  findNextAvailableSlot,
   formatSlotDuration,
   formatSlotRange,
   hasSlotOverlap,
@@ -42,24 +50,14 @@ import { TimeBlockModal } from './TimeBlockModal';
 import { DatePickerField } from './ui/DatePickerField';
 
 const SLOT_HEIGHT = 56; // px per 30-min block
-const CATEGORIES: TimeBlockCategory[] = [
-  '深度工作',
-  '會議溝通',
-  '學習成長',
-  '健康運動',
-  '生活雜務',
-];
 
 interface TimeboxingViewProps {
   selectedDate: string;
   onChangeDate: (date: string) => void;
-  inboxTasks: InboxTask[];
   timeBlocks: TimeBlock[];
+  categories?: FinanceCategory[];
   copiedBlock: CopiedTimeBlock | null;
   onCopyTimeBlock: (block: CopiedTimeBlock | null) => void;
-  onAddInboxTask: (task: Omit<InboxTask, 'id' | 'createdAt' | 'completed'>) => void;
-  onToggleInboxTask: (id: string) => void;
-  onDeleteInboxTask: (id: string) => void;
   onSaveTimeBlock: (payload: {
     id?: string;
     date: string;
@@ -69,9 +67,12 @@ interface TimeboxingViewProps {
     category: TimeBlockCategory;
     startSlot: number;
     endSlot: number;
-    sourceInboxId?: string;
   }) => Promise<void> | void;
   onDeleteTimeBlock: (id: string) => void;
+  onAddCategory?: (kind: CategoryKind, name: string) => Promise<FinanceCategory>;
+  onRenameCategory?: (id: string, newName: string) => Promise<void>;
+  onDeleteCategory?: (id: string, mode: 'keep' | 'reassign') => Promise<void>;
+  onReorderCategory?: (id: string, direction: 'up' | 'down') => void;
   onOpenAppleCalendar: () => void;
 }
 
@@ -84,15 +85,16 @@ function shiftDate(dateStr: string, deltaDays: number): string {
 export function TimeboxingView({
   selectedDate,
   onChangeDate,
-  inboxTasks,
   timeBlocks,
+  categories,
   copiedBlock,
   onCopyTimeBlock,
-  onAddInboxTask,
-  onToggleInboxTask,
-  onDeleteInboxTask,
   onSaveTimeBlock,
   onDeleteTimeBlock,
+  onAddCategory,
+  onRenameCategory,
+  onDeleteCategory,
+  onReorderCategory,
   onOpenAppleCalendar,
 }: TimeboxingViewProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -102,18 +104,18 @@ export function TimeboxingView({
   const suppressClickRef = useRef(false);
   const cleanupListenersRef = useRef<(() => void) | null>(null);
 
-  // Inbox state
-  const [taskTitle, setTaskTitle] = useState('');
-  const [taskCategory, setTaskCategory] = useState<TimeBlockCategory>('深度工作');
-  const [taskSlots, setTaskSlots] = useState(2);
-  const [taskPriority, setTaskPriority] = useState<'高' | '中' | '低'>('高');
-  const [inboxFilter, setInboxFilter] = useState<'pending' | 'all' | 'done'>('pending');
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
 
-  // Inbox "+" time picker state ("加入到幾點")
-  const [pickerTaskId, setPickerTaskId] = useState<string | null>(null);
-  const [pickerStartSlot, setPickerStartSlot] = useState(18);
-  const [pickerEndSlot, setPickerEndSlot] = useState(20);
+  // Tag manager modal state
+  const [tagManagerOpen, setTagManagerOpen] = useState(false);
+  const [newTagName, setNewTagName] = useState('');
+  const [tagManagerError, setTagManagerError] = useState('');
+  const [tagManagerBusy, setTagManagerBusy] = useState(false);
+  const [renamingTagId, setRenamingTagId] = useState<string | null>(null);
+  const [renameTagValue, setRenameTagValue] = useState('');
+  const [renameTagError, setRenameTagError] = useState('');
+  const [deletingTagId, setDeletingTagId] = useState<string | null>(null);
+  const [deleteTagError, setDeleteTagError] = useState('');
 
   // Long-press drag state for timeline blocks
   interface DragPreviewState {
@@ -256,9 +258,8 @@ export function TimeboxingView({
     };
   }, []);
 
-  // Reset inline picker and stale hover block when switching dates
+  // Reset stale hover block when switching dates
   useEffect(() => {
-    setPickerTaskId(null);
     hoveredBlockRef.current = null;
   }, [selectedDate]);
 
@@ -296,7 +297,7 @@ export function TimeboxingView({
       if (e.isComposing) return;
 
       // Do not intercept while TimeBlockModal or any other modal dialog is open
-      if (latestRef.current.modalOpen) return;
+      if (latestRef.current.modalOpen || tagManagerOpen) return;
       if (document.querySelector('[role="dialog"]')) return;
 
       // Do not intercept while typing/focusing inside inputs, textareas, selects, or contentEditable
@@ -414,7 +415,82 @@ export function TimeboxingView({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, []);
+  }, [tagManagerOpen]);
+
+  const normalizedCategories = useMemo(
+    () => ensureDefaultTimeBlockCategories(categories),
+    [categories]
+  );
+
+  const timeBlockCategoryItems = useMemo(
+    () => getSortedCategoriesByKind(normalizedCategories, 'timeblock'),
+    [normalizedCategories]
+  );
+
+  const timeBlockCategoryNames = useMemo(
+    () => timeBlockCategoryItems.map((c) => c.name),
+    [timeBlockCategoryItems]
+  );
+
+  const countBlocksForTag = (tagName: string) =>
+    timeBlocks.filter((b) => b.category === tagName).length;
+
+  const handleManagerAddTag = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!onAddCategory || tagManagerBusy) return;
+    const check = validateCategoryName('timeblock', newTagName, normalizedCategories);
+    if (check.valid === false) {
+      setTagManagerError(check.message ?? '標籤名稱格式不正確');
+      return;
+    }
+    setTagManagerBusy(true);
+    setTagManagerError('');
+    try {
+      await onAddCategory('timeblock', check.name ?? newTagName.trim());
+      setNewTagName('');
+      setTagManagerError('');
+    } catch (err) {
+      setTagManagerError(err instanceof Error ? err.message : '新增標籤失敗');
+    } finally {
+      setTagManagerBusy(false);
+    }
+  };
+
+  const handleConfirmRenameTag = async (tagId: string) => {
+    if (!onRenameCategory || tagManagerBusy) return;
+    const check = validateCategoryName('timeblock', renameTagValue, normalizedCategories, tagId);
+    if (check.valid === false) {
+      setRenameTagError(check.message ?? '標籤名稱格式不正確');
+      return;
+    }
+    setTagManagerBusy(true);
+    setRenameTagError('');
+    try {
+      await onRenameCategory(tagId, check.name ?? renameTagValue.trim());
+      setRenamingTagId(null);
+      setRenameTagValue('');
+      setRenameTagError('');
+    } catch (err) {
+      setRenameTagError(err instanceof Error ? err.message : '重新命名標籤失敗');
+    } finally {
+      setTagManagerBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteTag = async (tagId: string) => {
+    if (!onDeleteCategory || tagManagerBusy) return;
+    setTagManagerBusy(true);
+    setDeleteTagError('');
+    try {
+      await onDeleteCategory(tagId, 'keep');
+      setDeletingTagId(null);
+      setDeleteTagError('');
+    } catch (err) {
+      setDeleteTagError(err instanceof Error ? err.message : '刪除標籤失敗');
+    } finally {
+      setTagManagerBusy(false);
+    }
+  };
 
   const dayStats = useMemo(
     () => computeDailyTimeStats(timeBlocks, selectedDate),
@@ -437,24 +513,6 @@ export function TimeboxingView({
     [timeBlocks, selectedDate]
   );
 
-  const occupiedPlanSlots = useMemo(() => {
-    const occupied = new Set<number>();
-    for (const b of dayPlanBlocks) {
-      for (let s = b.startSlot; s < b.endSlot; s++) {
-        occupied.add(s);
-      }
-    }
-    return occupied;
-  }, [dayPlanBlocks]);
-
-  const filteredInbox = useMemo(() => {
-    return inboxTasks.filter((t) => {
-      if (inboxFilter === 'pending') return !t.completed;
-      if (inboxFilter === 'done') return t.completed;
-      return true;
-    });
-  }, [inboxTasks, inboxFilter]);
-
   // Taipei current time indicator slot (fractional)
   const currentTaipeiSlot = useMemo(() => {
     if (selectedDate !== today) return null;
@@ -468,92 +526,6 @@ export function TimeboxingView({
     const m = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
     return h * 2 + m / 30;
   }, [selectedDate, today]);
-
-  const handleAddTask = (e: FormEvent) => {
-    e.preventDefault();
-    const trimmed = taskTitle.trim();
-    if (!trimmed) return;
-    onAddInboxTask({
-      title: trimmed,
-      category: taskCategory,
-      estimatedSlots: taskSlots,
-      priority: taskPriority,
-    });
-    setTaskTitle('');
-  };
-
-  const handleOpenSchedulePicker = (task: InboxTask) => {
-    if (pickerTaskId === task.id) {
-      setPickerTaskId(null);
-      return;
-    }
-    const suggested = findNextAvailableSlot(
-      timeBlocks,
-      selectedDate,
-      'plan',
-      task.estimatedSlots,
-      18 // 09:00 onward
-    );
-    const defaultStart = suggested ? suggested.startSlot : 18;
-    const defaultEnd = suggested
-      ? suggested.endSlot
-      : Math.min(TOTAL_SLOTS, defaultStart + Math.max(1, task.estimatedSlots));
-    setPickerStartSlot(defaultStart);
-    setPickerEndSlot(defaultEnd);
-    setPickerTaskId(task.id);
-  };
-
-  const handlePickerStartChange = (nextStart: number, task: InboxTask) => {
-    setPickerStartSlot(nextStart);
-    const desiredSpan = Math.max(1, task.estimatedSlots);
-    setPickerEndSlot(Math.min(TOTAL_SLOTS, nextStart + desiredSpan));
-  };
-
-  const pickerHasOverlap =
-    pickerTaskId !== null &&
-    hasSlotOverlap(timeBlocks, selectedDate, 'plan', pickerStartSlot, pickerEndSlot);
-
-  const handleConfirmSchedulePicker = (task: InboxTask) => {
-    if (pickerEndSlot <= pickerStartSlot) return;
-    if (
-      hasSlotOverlap(
-        timeBlocks,
-        selectedDate,
-        'plan',
-        pickerStartSlot,
-        pickerEndSlot
-      )
-    ) {
-      showNotice('此時段已有其他計畫行程，請選擇其他時間。');
-      return;
-    }
-
-    onSaveTimeBlock({
-      date: selectedDate,
-      kind: 'plan',
-      title: task.title,
-      description: `由待辦事項池排入（預估 ${formatSlotDuration(
-        pickerEndSlot - pickerStartSlot
-      )}）`,
-      category: task.category,
-      startSlot: pickerStartSlot,
-      endSlot: pickerEndSlot,
-      sourceInboxId: task.id,
-    });
-
-    if (scrollContainerRef.current) {
-      const targetY = Math.max(0, (pickerStartSlot - 2) * SLOT_HEIGHT);
-      scrollContainerRef.current.scrollTo({ top: targetY, behavior: 'smooth' });
-    }
-
-    setPickerTaskId(null);
-    showNotice(
-      `已將「${task.title}」加入 ${formatSlotRange(
-        pickerStartSlot,
-        pickerEndSlot
-      )} 計畫軸`
-    );
-  };
 
   const handleBlockPointerDown = (
     e: ReactPointerEvent<HTMLDivElement>,
@@ -920,8 +892,13 @@ export function TimeboxingView({
                   <span className="text-slate-400 dark:text-zinc-500" aria-hidden="true">
                     ·
                   </span>
-                  <span className="text-slate-500 dark:text-zinc-400 truncate">
-                    {block.category}
+                  <span className="inline-flex items-center gap-1 text-slate-500 dark:text-zinc-400 truncate">
+                    <span
+                      aria-hidden="true"
+                      style={{ backgroundColor: getTimeBlockCategoryColor(block.category) }}
+                      className="h-2 w-2 rounded-full shrink-0"
+                    />
+                    <span className="truncate">{block.category}</span>
                   </span>
                 </>
               )}
@@ -1083,19 +1060,38 @@ export function TimeboxingView({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenAppleCalendar}
-          className="inline-flex items-center gap-2 rounded-lg bg-btn px-4 py-2 text-sm font-medium text-white hover:bg-btn-hover transition-colors whitespace-nowrap shrink-0"
-        >
-          <CalendarPlus className="h-4 w-4" aria-hidden="true" />
-          Apple 日曆訂閱設定
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {onAddCategory && (
+            <button
+              type="button"
+              onClick={() => {
+                setTagManagerOpen(true);
+                setTagManagerError('');
+                setRenamingTagId(null);
+                setDeletingTagId(null);
+                setRenameTagError('');
+                setDeleteTagError('');
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Tags className="h-4 w-4" aria-hidden="true" />
+              管理標籤
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onOpenAppleCalendar}
+            className="inline-flex items-center gap-2 rounded-lg bg-btn px-4 py-2 text-sm font-medium text-white hover:bg-btn-hover transition-colors whitespace-nowrap shrink-0"
+          >
+            <CalendarPlus className="h-4 w-4" aria-hidden="true" />
+            Apple 日曆訂閱設定
+          </button>
+        </div>
       </header>
 
       {/* Daily Plan vs Log Summary Strip */}
-      <div className="grid grid-cols-2 border-b border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-950">
-        <div className="px-6 py-3 border-r border-slate-200 dark:border-zinc-800">
+      <div className="grid grid-cols-2 gap-4 bg-app-bg px-6 py-4 dark:bg-zinc-950">
+        <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 dark:border-zinc-800 dark:bg-zinc-900">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             今日計畫時數
           </div>
@@ -1103,7 +1099,7 @@ export function TimeboxingView({
             {dayStats.planHours.toFixed(1)} 小時
           </div>
         </div>
-        <div className="px-6 py-3">
+        <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 dark:border-zinc-800 dark:bg-zinc-900">
           <div className="text-xs text-slate-500 dark:text-zinc-400">
             今日實際紀錄
           </div>
@@ -1122,289 +1118,11 @@ export function TimeboxingView({
         </div>
       )}
 
-      {/* Workspace Split: Left Inbox + Right 48-slot Timeline */}
+      {/* Full-width 48-slot Timeline */}
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-0 min-h-0 lg:overflow-hidden">
-        {/* Left Panel: Inbox / 提醒事項 */}
-        <section
-          aria-label="待辦事項池"
-          className="lg:col-span-4 xl:col-span-3 flex flex-col min-h-0 border-b lg:border-b-0 lg:border-r border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-950"
-        >
-          <div className="p-4 border-b border-slate-200 dark:border-zinc-800">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                待辦事項池
-              </h2>
-              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-zinc-400">
-                {inboxTasks.filter((t) => !t.completed).length} 項待辦
-              </span>
-            </div>
-
-            <form onSubmit={handleAddTask} className="mt-3 space-y-2">
-              <input
-                type="text"
-                aria-label="新增待辦事項名稱"
-                value={taskTitle}
-                onChange={(e) => setTaskTitle(e.target.value)}
-                placeholder="輸入待辦事項，點 ＋ 指定時間排入..."
-                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
-              />
-              <div className="grid grid-cols-3 gap-1.5">
-                <select
-                  aria-label="待辦分類"
-                  value={taskCategory}
-                  onChange={(e) =>
-                    setTaskCategory(e.target.value as TimeBlockCategory)
-                  }
-                  className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-                >
-                  {CATEGORIES.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  aria-label="預估時間"
-                  value={taskSlots}
-                  onChange={(e) => setTaskSlots(Number(e.target.value))}
-                  className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-                >
-                  <option value={1}>30 分鐘</option>
-                  <option value={2}>60 分鐘</option>
-                  <option value={3}>90 分鐘</option>
-                  <option value={4}>2 小時</option>
-                </select>
-                <select
-                  aria-label="優先順序"
-                  value={taskPriority}
-                  onChange={(e) =>
-                    setTaskPriority(e.target.value as '高' | '中' | '低')
-                  }
-                  className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-                >
-                  <option value="高">高優先</option>
-                  <option value="中">中優先</option>
-                  <option value="低">低優先</option>
-                </select>
-              </div>
-              <button
-                type="submit"
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-btn px-3 py-2 text-xs font-medium text-white hover:bg-btn-hover transition-colors"
-              >
-                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                加入待辦事項池
-              </button>
-            </form>
-
-            {/* Filter Segmented Control */}
-            <div className="mt-3 grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1 dark:bg-zinc-900">
-              {(
-                [
-                  { id: 'pending', label: '待排程' },
-                  { id: 'all', label: '全部' },
-                  { id: 'done', label: '已完成' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setInboxFilter(tab.id)}
-                  className={`py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    inboxFilter === tab.id
-                      ? 'bg-white text-slate-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100'
-                      : 'text-slate-500 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-900">
-            {filteredInbox.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-400 dark:text-zinc-400">
-                目前沒有符合篩選條件的待辦事項。
-              </div>
-            ) : (
-              filteredInbox.map((task) => (
-                <div
-                  key={task.id}
-                  className="flex items-start gap-2.5 p-3.5 hover:bg-slate-50/70 dark:hover:bg-zinc-900/40 transition-colors"
-                >
-                  <button
-                    type="button"
-                    onClick={() => onToggleInboxTask(task.id)}
-                    aria-label={
-                      task.completed
-                        ? `將「${task.title}」標記為未完成`
-                        : `將「${task.title}」標記為完成`
-                    }
-                    className="mt-0.5 text-slate-400 hover:text-emerald-600 dark:text-zinc-500 dark:hover:text-emerald-400 shrink-0"
-                  >
-                    {task.completed ? (
-                      <CheckCircle2
-                        className="h-4 w-4 text-emerald-700 dark:text-emerald-400"
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <Circle className="h-4 w-4" aria-hidden="true" />
-                    )}
-                  </button>
-
-                  <div className="flex-1 min-w-0">
-                    <div
-                      className={`text-sm font-medium leading-snug ${
-                        task.completed
-                          ? 'line-through text-slate-400 dark:text-zinc-500'
-                          : 'text-slate-900 dark:text-zinc-100'
-                      }`}
-                    >
-                      {task.title}
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-zinc-400">
-                      <span>{task.category}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{task.priority}優先</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums">
-                        {formatSlotDuration(task.estimatedSlots)}
-                      </span>
-                    </div>
-
-                    {!task.completed && (
-                      <div className="mt-2">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenSchedulePicker(task)}
-                          aria-label={`將「${task.title}」加入時間軸指定時段`}
-                          aria-expanded={pickerTaskId === task.id}
-                          title="加入到幾點"
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 dark:border-blue-900/60 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-900/60"
-                        >
-                          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-
-                        {pickerTaskId === task.id && (
-                          <div className="mt-2 rounded-lg border border-blue-200 bg-blue-50/60 p-2.5 space-y-2">
-                            <div className="flex items-center justify-between text-[11px] font-medium text-blue-800">
-                              <span>加入到幾點</span>
-                              <span className="font-mono tabular-nums text-blue-700">
-                                {formatSlotRange(pickerStartSlot, pickerEndSlot)}
-                              </span>
-                            </div>
-
-                            <div className="grid grid-cols-2 gap-1.5">
-                              <div>
-                                <label
-                                  htmlFor={`inbox-start-${task.id}`}
-                                  className="block text-[10px] text-slate-600 mb-0.5"
-                                >
-                                  開始時間
-                                </label>
-                                <select
-                                  id={`inbox-start-${task.id}`}
-                                  aria-label="選擇開始時間"
-                                  value={pickerStartSlot}
-                                  onChange={(e) =>
-                                    handlePickerStartChange(
-                                      Number(e.target.value),
-                                      task
-                                    )
-                                  }
-                                  className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-mono text-slate-900"
-                                >
-                                  {Array.from(
-                                    { length: TOTAL_SLOTS },
-                                    (_, slot) => (
-                                      <option key={slot} value={slot}>
-                                        {slotToTime(slot)}
-                                        {occupiedPlanSlots.has(slot)
-                                          ? '（已排）'
-                                          : ''}
-                                      </option>
-                                    )
-                                  )}
-                                </select>
-                              </div>
-
-                              <div>
-                                <label
-                                  htmlFor={`inbox-end-${task.id}`}
-                                  className="block text-[10px] text-slate-600 mb-0.5"
-                                >
-                                  結束時間
-                                </label>
-                                <select
-                                  id={`inbox-end-${task.id}`}
-                                  aria-label="選擇結束時間"
-                                  value={pickerEndSlot}
-                                  onChange={(e) =>
-                                    setPickerEndSlot(Number(e.target.value))
-                                  }
-                                  className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-mono text-slate-900"
-                                >
-                                  {Array.from(
-                                    { length: TOTAL_SLOTS - pickerStartSlot },
-                                    (_, offset) => pickerStartSlot + offset + 1
-                                  ).map((slot) => (
-                                    <option key={slot} value={slot}>
-                                      {slotToTime(slot)}
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-                            </div>
-
-                            {pickerHasOverlap && (
-                              <p className="text-[11px] font-medium text-rose-600">
-                                此時段已有其他計畫行程，請選擇其他時間。
-                              </p>
-                            )}
-
-                            <div className="flex items-center justify-end gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setPickerTaskId(null)}
-                                className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
-                              >
-                                取消
-                              </button>
-                              <button
-                                type="button"
-                                disabled={pickerHasOverlap}
-                                onClick={() =>
-                                  handleConfirmSchedulePicker(task)
-                                }
-                                className="rounded-md bg-btn px-2.5 py-1 text-xs font-medium text-white hover:bg-btn-hover disabled:opacity-40 transition-colors"
-                              >
-                                加入
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => onDeleteInboxTask(task.id)}
-                    aria-label={`刪除待辦：${task.title}`}
-                    className="p-1.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:text-zinc-500 dark:hover:text-rose-400 dark:hover:bg-rose-950/40 shrink-0"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                </div>
-              ))
-            )}
-          </div>
-        </section>
-
-        {/* Right Panel: 48-slot 30-minute Timeline */}
         <section
           aria-label="30分鐘時間軸"
-          className="lg:col-span-8 xl:col-span-9 flex flex-col min-h-0 bg-app-bg dark:bg-zinc-950 min-w-0"
+          className="lg:col-span-12 flex flex-col min-h-0 bg-app-bg dark:bg-zinc-950 min-w-0"
         >
           {copiedBlock && (
             <div className="flex items-center justify-end border-b border-slate-200 bg-white px-5 py-2.5 dark:border-zinc-800 dark:bg-zinc-950">
@@ -1434,7 +1152,7 @@ export function TimeboxingView({
           )}
 
           {/* Column Sticky Header */}
-          <div className="grid grid-cols-[72px_1fr_1fr] border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600 dark:border-zinc-800 dark:bg-zinc-900/80 dark:text-zinc-300">
+          <div className="grid grid-cols-[72px_1fr_1fr] border-t border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600 dark:border-zinc-800 dark:bg-zinc-900/80 dark:text-zinc-300">
             <div className="px-3 py-2 text-center border-r border-slate-200 dark:border-zinc-800">
               時間
             </div>
@@ -1574,6 +1292,12 @@ export function TimeboxingView({
           initialEndSlot={modalEndSlot}
           editingBlock={editingBlock}
           allBlocks={timeBlocks}
+          categories={timeBlockCategoryNames}
+          onAddCategory={
+            onAddCategory
+              ? (name) => onAddCategory('timeblock', name)
+              : undefined
+          }
           onClose={() => setModalOpen(false)}
           onSave={(payload) => {
             onSaveTimeBlock(payload);
@@ -1585,6 +1309,267 @@ export function TimeboxingView({
           }}
           onDuplicateToLog={handleCopyPlanToLog}
         />
+      )}
+
+      {/* Manage TimeBlock Tags Modal */}
+      {tagManagerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="tag-manager-title"
+        >
+          <div className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-zinc-800">
+              <div>
+                <h2
+                  id="tag-manager-title"
+                  className="text-base font-semibold text-slate-900 dark:text-zinc-50"
+                >
+                  管理時間箱標籤
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                  自訂分類標籤名稱與排序；改名時將同步更新所有既有時間區塊
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTagManagerOpen(false)}
+                aria-label="關閉管理標籤視窗"
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="p-6 pb-3 space-y-4 border-b border-slate-200 dark:border-zinc-800">
+              <form onSubmit={handleManagerAddTag} className="space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    aria-label="新增標籤名稱"
+                    value={newTagName}
+                    onChange={(e) => {
+                      setNewTagName(e.target.value);
+                      setTagManagerError('');
+                    }}
+                    placeholder="輸入新標籤名稱（1–12 字）"
+                    maxLength={12}
+                    disabled={tagManagerBusy}
+                    className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                  />
+                  <button
+                    type="submit"
+                    disabled={tagManagerBusy}
+                    className="inline-flex items-center gap-1 rounded-lg bg-btn px-4 py-2 text-xs font-medium text-white hover:bg-btn-hover disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    新增
+                  </button>
+                </div>
+                {tagManagerError && (
+                  <p role="alert" className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                    {tagManagerError}
+                  </p>
+                )}
+              </form>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6 space-y-2">
+              {timeBlockCategoryItems.map((tag, idx, list) => {
+                const blockCount = countBlocksForTag(tag.name);
+                const isRenaming = renamingTagId === tag.id;
+                const isDeleting = deletingTagId === tag.id;
+
+                return (
+                  <div
+                    key={tag.id}
+                    className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5 dark:border-zinc-800 dark:bg-zinc-950/60"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-xs font-mono tabular-nums text-slate-400 w-5 text-right shrink-0">
+                          {idx + 1}.
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          style={{ backgroundColor: getTimeBlockCategoryColor(tag.name) }}
+                          className="h-2.5 w-2.5 rounded-full shrink-0"
+                        />
+                        <span className="text-sm font-medium text-slate-900 dark:text-zinc-100 truncate">
+                          {tag.name}
+                        </span>
+                        <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-zinc-400 whitespace-nowrap">
+                          · {blockCount} 個區塊
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        {onReorderCategory && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={idx === 0 || tagManagerBusy}
+                              onClick={() => onReorderCategory(tag.id, 'up')}
+                              aria-label={`上移標籤：${tag.name}`}
+                              className="p-1.5 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                            >
+                              <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === list.length - 1 || tagManagerBusy}
+                              onClick={() => onReorderCategory(tag.id, 'down')}
+                              aria-label={`下移標籤：${tag.name}`}
+                              className="p-1.5 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                            >
+                              <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </>
+                        )}
+                        {onRenameCategory && (
+                          <button
+                            type="button"
+                            disabled={tagManagerBusy}
+                            onClick={() => {
+                              setDeletingTagId(null);
+                              setDeleteTagError('');
+                              setRenamingTagId(isRenaming ? null : tag.id);
+                              setRenameTagValue(tag.name);
+                              setRenameTagError('');
+                            }}
+                            aria-label={`重新命名標籤：${tag.name}`}
+                            className="p-1.5 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                          >
+                            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                        {onDeleteCategory && (
+                          <button
+                            type="button"
+                            disabled={tagManagerBusy}
+                            title="刪除標籤"
+                            onClick={() => {
+                              setRenamingTagId(null);
+                              setRenameTagError('');
+                              setDeletingTagId(isDeleting ? null : tag.id);
+                              setDeleteTagError('');
+                            }}
+                            aria-label={`刪除標籤：${tag.name}`}
+                            className="p-1.5 rounded text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-30 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {isRenaming && (
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2 dark:border-zinc-800 dark:bg-zinc-900">
+                        <p className="text-xs text-slate-600 dark:text-zinc-300">
+                          {blockCount > 0
+                            ? `此標籤目前有 ${blockCount} 個既有時間區塊，改名後將一併更新為新名稱。`
+                            : '此標籤目前尚無既有時間區塊。'}
+                        </p>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            aria-label="輸入新標籤名稱"
+                            value={renameTagValue}
+                            onChange={(e) => {
+                              setRenameTagValue(e.target.value);
+                              setRenameTagError('');
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleConfirmRenameTag(tag.id);
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                setRenamingTagId(null);
+                                setRenameTagError('');
+                              }
+                            }}
+                            maxLength={12}
+                            disabled={tagManagerBusy}
+                            className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                            autoFocus
+                          />
+                          <button
+                            type="button"
+                            disabled={tagManagerBusy}
+                            onClick={() => void handleConfirmRenameTag(tag.id)}
+                            className="px-3 py-1.5 rounded-lg bg-btn text-xs font-medium text-white hover:bg-btn-hover disabled:opacity-50 whitespace-nowrap"
+                          >
+                            確認改名
+                          </button>
+                          <button
+                            type="button"
+                            disabled={tagManagerBusy}
+                            onClick={() => {
+                              setRenamingTagId(null);
+                              setRenameTagError('');
+                            }}
+                            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200 whitespace-nowrap"
+                          >
+                            取消
+                          </button>
+                        </div>
+                        {renameTagError && (
+                          <p role="alert" className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                            {renameTagError}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {isDeleting && (
+                      <div className="rounded-lg border border-rose-200 bg-rose-50/60 p-3 space-y-2.5 dark:border-rose-900/60 dark:bg-rose-950/30">
+                        <div className="text-xs font-medium text-slate-900 dark:text-zinc-100">
+                          確認刪除「{tag.name}」？（目前共 {blockCount} 個時間區塊使用此標籤）
+                        </div>
+                        <p className="text-xs text-slate-700 dark:text-zinc-300">
+                          刪除後，既有的時間區塊將保留原標籤名稱「{tag.name}」，不會清空或重新歸類。
+                        </p>
+                        {deleteTagError && (
+                          <p role="alert" className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                            {deleteTagError}
+                          </p>
+                        )}
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={tagManagerBusy}
+                            onClick={() => {
+                              setDeletingTagId(null);
+                              setDeleteTagError('');
+                            }}
+                            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200"
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            disabled={tagManagerBusy}
+                            onClick={() => void handleConfirmDeleteTag(tag.id)}
+                            className="px-3 py-1.5 rounded-lg bg-rose-600 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                          >
+                            確認刪除
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {timeBlockCategoryItems.length === 0 && (
+                <p className="py-6 text-center text-xs text-slate-400 dark:text-zinc-500">
+                  目前尚無自訂標籤，請於上方輸入名稱新增。
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

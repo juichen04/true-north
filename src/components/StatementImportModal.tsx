@@ -1588,10 +1588,10 @@ export function StatementImportModal({
               {/* Preview Table + Fixed Footer Bar */}
               <div className="rounded-lg border border-slate-200 overflow-hidden">
                 <div className="overflow-x-auto max-h-[340px]">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <table className="w-full text-left border-separate border-spacing-0 text-xs">
+                    <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 text-slate-600">
                       <tr>
-                        <th className="px-3 py-2 w-10">
+                        <th className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 px-3 py-2 w-10">
                           <input
                             type="checkbox"
                             aria-label="全選或取消全選"
@@ -1602,11 +1602,11 @@ export function StatementImportModal({
                             onChange={(e) => handleToggleAll(e.target.checked)}
                           />
                         </th>
-                        <th className="px-3 py-2 whitespace-nowrap">日期</th>
-                        <th className="px-3 py-2 whitespace-nowrap">類型</th>
-                        <th className="px-3 py-2 whitespace-nowrap">自動分類</th>
-                        <th className="px-3 py-2 whitespace-nowrap">摘要備註</th>
-                        <th className="px-3 py-2 text-right whitespace-nowrap">
+                        <th className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 px-3 py-2 whitespace-nowrap">日期</th>
+                        <th className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 px-3 py-2 whitespace-nowrap">類型</th>
+                        <th className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 px-3 py-2 whitespace-nowrap">自動分類</th>
+                        <th className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 px-3 py-2 whitespace-nowrap">摘要備註</th>
+                        <th className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 px-3 py-2 text-right whitespace-nowrap">
                           金額
                         </th>
                       </tr>

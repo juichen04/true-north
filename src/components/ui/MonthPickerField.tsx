@@ -13,6 +13,7 @@ export interface MonthPickerFieldProps {
   ariaLabel?: string;
   className?: string;
   allowEmpty?: boolean;
+  emptyActionLabel?: string;
   placeholder?: string;
 }
 
@@ -25,6 +26,7 @@ export function MonthPickerField({
   ariaLabel,
   className = '',
   allowEmpty = false,
+  emptyActionLabel = '清除',
   placeholder = '請選擇月份',
 }: MonthPickerFieldProps) {
   const [open, setOpen] = useState(false);
@@ -64,6 +66,7 @@ export function MonthPickerField({
         min={min}
         max={max}
         allowEmpty={allowEmpty}
+        emptyActionLabel={emptyActionLabel}
         todayValue={currentMonth}
         onConfirm={onChange}
         onClose={() => setOpen(false)}

@@ -126,11 +126,11 @@ CREATE TABLE IF NOT EXISTS public.calendar_feeds (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 1.9 自訂收支分類 (categories)
+-- 1.9 自訂分類與時間箱標籤 (categories)
 CREATE TABLE IF NOT EXISTS public.categories (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL DEFAULT auth.uid() REFERENCES auth.users(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL CHECK (kind IN ('expense', 'income')),
+  kind TEXT NOT NULL CHECK (kind IN ('expense', 'income', 'timeblock')),
   name TEXT NOT NULL,
   sort_order INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -462,12 +462,35 @@ ALTER TABLE public.calendar_feeds ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT 
 ALTER TABLE public.calendar_feeds ADD COLUMN IF NOT EXISTS token TEXT NOT NULL DEFAULT encode(gen_random_bytes(24), 'hex');
 ALTER TABLE public.calendar_feeds ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
--- categories 補齊欄位
+-- categories 補齊欄位與更新 kind CHECK 限制（允許 'timeblock'，可重複執行）
 ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();
 ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS kind TEXT;
 ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS name TEXT;
 ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE public.categories ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+DO $$
+DECLARE
+  v_conname TEXT;
+BEGIN
+  FOR v_conname IN
+    SELECT c.conname
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'public'
+      AND t.relname = 'categories'
+      AND c.contype = 'c'
+      AND pg_get_constraintdef(c.oid) LIKE '%kind%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.categories DROP CONSTRAINT IF EXISTS %I', v_conname);
+  END LOOP;
+
+  ALTER TABLE public.categories
+    ADD CONSTRAINT categories_kind_check
+    CHECK (kind IN ('expense', 'income', 'timeblock'));
+END;
+$$;
 
 -- stock_settings 補齊欄位
 ALTER TABLE public.stock_settings ADD COLUMN IF NOT EXISTS user_id UUID DEFAULT auth.uid();

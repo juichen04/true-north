@@ -1,5 +1,7 @@
 import {
   AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
   Pencil,
   Plus,
   Search,
@@ -18,15 +20,19 @@ import type {
   Transaction,
 } from '../types/lifeos';
 import {
+  ALL_STOCK_MONTHS,
   buildDayTradePairPayloads,
   buildStockPriceKey,
-  compareStockTradesChronologically,
+  buildStockTradeAvailableMonths,
   computeDayTradePairPreview,
   computeSettlementDate,
   computeStockPortfolioByCurrency,
+  computeStockTradePeriodStats,
   DEFAULT_CURRENCY,
+  filterStockTradesByMonthAndSearch,
   findDayTradePair,
   formatMoney,
+  formatMonthLabel,
   formatStockFeeTaxInput,
   getMarketDefaults,
   groupPairedTradesForDisplay,
@@ -40,6 +46,7 @@ import {
   parseStockFeeAndTax,
   PRESET_CURRENCIES,
   roundMoney2,
+  stepStockTradeMonth,
   STOCK_MARKET_OPTIONS,
   validateDayTradePairInventory,
   validateDeleteDayTradePair,
@@ -50,6 +57,7 @@ import {
 import { getTaipeiToday } from '../services/storageService';
 import { DayTradeView, type CurrencyUnrealizedSummary } from './DayTradeView';
 import { DatePickerField } from './ui/DatePickerField';
+import { MonthPickerField } from './ui/MonthPickerField';
 
 type TradeFormMode = StockSide | 'daytrade';
 
@@ -114,10 +122,12 @@ export function StocksView({
   onDeleteDayTradeReflection,
 }: StocksViewProps) {
   const today = getTaipeiToday();
+  const currentMonth = today.slice(0, 7);
   const [activeSubTab, setActiveSubTab] = useState<'holdings' | 'daytrade'>(
     'holdings'
   );
   const [search, setSearch] = useState('');
+  const [historyMonth, setHistoryMonth] = useState<string>(currentMonth);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingTrade, setEditingTrade] = useState<StockTrade | null>(null);
   const [editingPairId, setEditingPairId] = useState<string | null>(null);
@@ -211,19 +221,38 @@ export function StocksView({
     );
   }, [portfolioByCurrency.holdings, search]);
 
-  const filteredTrades = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return trades
-      .filter((t) => {
-        if (!q) return true;
-        return (
-          t.symbol.toLowerCase().includes(q) ||
-          t.name.toLowerCase().includes(q) ||
-          (t.note ?? '').toLowerCase().includes(q)
-        );
-      })
-      .sort((a, b) => compareStockTradesChronologically(b, a));
-  }, [trades, search]);
+  const availableHistoryMonths = useMemo(
+    () => buildStockTradeAvailableMonths(trades, currentMonth),
+    [trades, currentMonth]
+  );
+  const latestHistoryMonth = availableHistoryMonths[0] ?? currentMonth;
+  const earliestHistoryMonth =
+    availableHistoryMonths[availableHistoryMonths.length - 1] ?? currentMonth;
+  const canGoPrevHistoryMonth = Boolean(
+    historyMonth && historyMonth > earliestHistoryMonth
+  );
+  const canGoNextHistoryMonth = Boolean(
+    historyMonth && historyMonth < latestHistoryMonth
+  );
+
+  const monthFilteredTrades = useMemo(
+    () => filterStockTradesByMonthAndSearch(trades, historyMonth, ''),
+    [trades, historyMonth]
+  );
+
+  const filteredTrades = useMemo(
+    () => filterStockTradesByMonthAndSearch(trades, historyMonth, search),
+    [trades, historyMonth, search]
+  );
+
+  const historyPeriodStats = useMemo(
+    () => computeStockTradePeriodStats(monthFilteredTrades),
+    [monthFilteredTrades]
+  );
+
+  const historyPeriodLabel = historyMonth
+    ? formatMonthLabel(historyMonth)
+    : '全部月份';
 
   const groupedDisplayTrades = useMemo(
     () => groupPairedTradesForDisplay(filteredTrades),
@@ -973,14 +1002,102 @@ export function StocksView({
 
         {/* Trade Ledger Table */}
         <section aria-label="買賣與股利明細" className="space-y-3">
-          <h2 className="text-base font-semibold text-slate-900 dark:text-zinc-100">
-            交易與現金股利歷史紀錄
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-zinc-100">
+              交易與現金股利歷史紀錄
+            </h2>
+
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <label
+                htmlFor="stocks-history-month-filter"
+                className="text-xs font-medium text-slate-500 dark:text-zinc-400 whitespace-nowrap mr-1"
+              >
+                歷史統計月份
+              </label>
+              <button
+                type="button"
+                onClick={() =>
+                  setHistoryMonth((prev) =>
+                    stepStockTradeMonth(prev, availableHistoryMonths, -1)
+                  )
+                }
+                disabled={!canGoPrevHistoryMonth}
+                aria-label="上一個月"
+                className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-35 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300"
+              >
+                <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+              </button>
+              <MonthPickerField
+                id="stocks-history-month-filter"
+                ariaLabel="歷史統計月份"
+                value={historyMonth}
+                min={earliestHistoryMonth}
+                max={latestHistoryMonth}
+                allowEmpty
+                emptyActionLabel="全部月份"
+                placeholder="全部月份"
+                onChange={(nextMonth) => setHistoryMonth(nextMonth)}
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  setHistoryMonth((prev) =>
+                    stepStockTradeMonth(prev, availableHistoryMonths, 1)
+                  )
+                }
+                disabled={!canGoNextHistoryMonth}
+                aria-label="下一個月"
+                className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 disabled:opacity-35 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300"
+              >
+                <ChevronRight className="h-4 w-4" aria-hidden="true" />
+              </button>
+
+              {historyMonth !== currentMonth && (
+                <button
+                  type="button"
+                  onClick={() => setHistoryMonth(currentMonth)}
+                  className="ml-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-blue-600 hover:bg-blue-50 whitespace-nowrap dark:border-zinc-700 dark:bg-zinc-950 dark:text-blue-400"
+                >
+                  回到本月
+                </button>
+              )}
+
+              {historyMonth !== ALL_STOCK_MONTHS && (
+                <button
+                  type="button"
+                  onClick={() => setHistoryMonth(ALL_STOCK_MONTHS)}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-600 hover:bg-slate-50 whitespace-nowrap dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300"
+                >
+                  全部月份
+                </button>
+              )}
+            </div>
+          </div>
+
+          <p className="text-xs text-slate-500 dark:text-zinc-400 font-mono tabular-nums">
+            {historyPeriodStats.byCurrency.length === 0
+              ? `${historyPeriodLabel} · 0 筆 · 買進 $0 · 賣出 $0 · 現金股利 $0`
+              : historyPeriodStats.byCurrency.length === 1
+                ? (() => {
+                    const g = historyPeriodStats.byCurrency[0];
+                    return `${historyPeriodLabel} · ${historyPeriodStats.count} 筆 · 買進 ${formatMoney(g.buyTotal, g.currency)} · 賣出 ${formatMoney(g.sellTotal, g.currency)} · 現金股利 ${formatMoney(g.dividendTotal, g.currency)}`;
+                  })()
+                : `${historyPeriodLabel} · ${historyPeriodStats.count} 筆 · ${historyPeriodStats.byCurrency
+                    .map(
+                      (g) =>
+                        `${g.currency} 買進 ${formatMoney(g.buyTotal, g.currency)} · 賣出 ${formatMoney(g.sellTotal, g.currency)} · 現金股利 ${formatMoney(g.dividendTotal, g.currency)}`
+                    )
+                    .join(' ｜ ')}`}
+          </p>
 
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
             {filteredTrades.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-500 dark:text-zinc-400">
-                尚無任何股票交易或股利紀錄。
+                {monthFilteredTrades.length === 0
+                  ? historyMonth
+                    ? `${formatMonthLabel(historyMonth)}沒有股票交易紀錄`
+                    : '尚無任何股票交易或股利紀錄。'
+                  : '找不到符合搜尋條件的股票交易紀錄。'}
               </div>
             ) : (
               <table className="w-full text-left border-collapse">

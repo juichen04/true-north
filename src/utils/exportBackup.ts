@@ -5,7 +5,6 @@ import type {
   DailyReflection,
   DayTradeReflection,
   FinanceCategory,
-  InboxTask,
   LifeOSData,
   StockSetting,
   StockSide,
@@ -57,7 +56,6 @@ export function buildJsonBackup(data: LifeOSData, exportedAt = new Date().toISOS
         transactions: enrichedTransactions,
         categories: data.categories ?? [],
         schedules: data.timeBlocks,
-        inboxTasks: data.inboxTasks,
         stocks: data.stockTrades,
         stockPrices: data.stockPrices,
         stockSettings: data.stockSettings ?? [],
@@ -77,7 +75,6 @@ export interface ParsedJsonBackup {
   transactions: Transaction[];
   categories: FinanceCategory[];
   timeBlocks: TimeBlock[];
-  inboxTasks: InboxTask[];
   stockTrades: StockTrade[];
   stockPrices: Record<string, number>;
   stockSettings: StockSetting[];
@@ -95,15 +92,7 @@ const VALID_ACCOUNT_TYPES = new Set<AccountType>([
 const VALID_TX_TYPES = new Set<TransactionType>(['expense', 'income', 'transfer']);
 const VALID_STOCK_SIDES = new Set<StockSide>(['buy', 'sell', 'dividend']);
 const VALID_BLOCK_KINDS = new Set<TimeBlockKind>(['plan', 'log']);
-const VALID_PRIORITIES = new Set<InboxTask['priority']>(['高', '中', '低']);
 const VALID_MOODS = new Set<DailyReflection['mood']>(['極佳', '平穩', '疲憊', '焦慮']);
-const VALID_BLOCK_CATEGORIES = new Set<TimeBlockCategory>([
-  '深度工作',
-  '會議溝通',
-  '學習成長',
-  '健康運動',
-  '生活雜務',
-]);
 
 /**
  * Parses and validates a JSON backup file produced by buildJsonBackup (or raw LifeOSData).
@@ -242,7 +231,7 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
     .map((item, idx) => {
       const rawKind = String(item.kind ?? 'plan') as TimeBlockKind;
-      const rawCat = String(item.category ?? '深度工作') as TimeBlockCategory;
+      const rawCat = String(item.category ?? '').trim();
       const startSlot = Math.max(0, Math.min(47, Math.round(Number(item.startSlot ?? 18))));
       const endSlot = Math.max(
         startSlot + 1,
@@ -254,32 +243,13 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
         kind: VALID_BLOCK_KINDS.has(rawKind) ? rawKind : 'plan',
         title: String(item.title ?? '').trim() || '未命名行程',
         description: String(item.description ?? ''),
-        category: VALID_BLOCK_CATEGORIES.has(rawCat) ? rawCat : '深度工作',
+        category: (rawCat || '深度工作') as TimeBlockCategory,
         startSlot,
         endSlot,
-        sourceInboxId: item.sourceInboxId ? String(item.sourceInboxId) : undefined,
         createdAt: String(item.createdAt || nowIso),
       };
     })
     .filter((blk) => /^\d{4}-\d{2}-\d{2}$/.test(blk.date));
-
-  const rawInbox = Array.isArray(payload.inboxTasks) ? payload.inboxTasks : [];
-  const inboxTasks: InboxTask[] = rawInbox
-    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-    .map((item, idx) => {
-      const rawPriority = String(item.priority ?? '中') as InboxTask['priority'];
-      const rawCat = String(item.category ?? '深度工作') as TimeBlockCategory;
-      return {
-        id: String(item.id || `imp-inbox-${idx}`),
-        title: String(item.title ?? '').trim() || '未命名任務',
-        category: VALID_BLOCK_CATEGORIES.has(rawCat) ? rawCat : '深度工作',
-        estimatedSlots: Math.max(1, Math.round(Number(item.estimatedSlots ?? 2) || 2)),
-        priority: VALID_PRIORITIES.has(rawPriority) ? rawPriority : '中',
-        scheduledDate: item.scheduledDate ? String(item.scheduledDate).slice(0, 10) : undefined,
-        completed: Boolean(item.completed),
-        createdAt: String(item.createdAt || nowIso),
-      };
-    });
 
   const rawStocks = Array.isArray(payload.stocks)
     ? payload.stocks
@@ -385,10 +355,10 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
     if (!item || typeof item !== 'object') return;
     const rec = item as Record<string, unknown>;
     const rawKind = String(rec.kind ?? '');
-    if (rawKind !== 'expense' && rawKind !== 'income') return;
+    if (rawKind !== 'expense' && rawKind !== 'income' && rawKind !== 'timeblock') return;
     const kind: CategoryKind = rawKind;
     const name = String(rec.name ?? '').trim();
-    if (!name || name.length > 12 || isReservedCategory(name)) return;
+    if (!name || name.length > 12 || (kind !== 'timeblock' && isReservedCategory(name))) return;
     const dedupKey = `${kind}:${name}`;
     if (seenCategoryKeys.has(dedupKey)) return;
     seenCategoryKeys.add(dedupKey);
@@ -466,7 +436,6 @@ export function parseJsonBackup(rawText: string): ParsedJsonBackup {
     transactions,
     categories,
     timeBlocks,
-    inboxTasks,
     stockTrades,
     stockPrices,
     stockSettings,

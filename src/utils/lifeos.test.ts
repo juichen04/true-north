@@ -6,6 +6,9 @@ import {
   CategoryDetailRowActions,
   triggerDetailRowEdit,
 } from '../components/ExpenseDonutCard';
+import { StocksView } from '../components/StocksView';
+import { TimeBlockModal } from '../components/TimeBlockModal';
+import { TimeboxingView } from '../components/TimeboxingView';
 import {
   slotToTime,
   formatSlotRange,
@@ -34,6 +37,7 @@ import {
   addCategoryLocal,
   addDayTradePairWithLinkedLocal,
   addStockTradeWithLinkedLocal,
+  ALL_STOCK_MONTHS,
   applyTransactionsBatchToAccounts,
   applyTransactionToAccounts,
   BALANCE_ADJUSTMENT_CATEGORY,
@@ -41,6 +45,7 @@ import {
   buildDayTradePairPayloads,
   buildDayTradeRemainderTxIds,
   buildStockPriceKey,
+  buildStockTradeAvailableMonths,
   compareStockTradesChronologically,
   computeAccountMonthlyStats,
   computeDayTradeExclusions,
@@ -51,19 +56,24 @@ import {
   computeSettlementDate,
   computeStockPortfolio,
   computeStockPortfolioByCurrency,
+  computeStockTradePeriodStats,
   createBalanceAdjustmentPayload,
   createDayTradePairLinkedTransactionPayloads,
   createDefaultCategories,
   DAY_TRADE_PNL_CATEGORY,
   DEFAULT_EXPENSE_CATEGORY_NAMES,
   DEFAULT_INCOME_CATEGORY_NAMES,
+  DEFAULT_TIMEBLOCK_CATEGORY_NAMES,
   createInitialBalancePayload,
   createLinkedStockTransactionPayload,
   deleteAccountWithModeLocal,
   deleteCategoryWithModeLocal,
   deleteDayTradePairWithLinkedLocal,
   deleteStockTradeWithLinkedLocal,
+  deleteTimeBlockCategoryLocal,
   ensureDefaultCategories,
+  ensureDefaultTimeBlockCategories,
+  filterStockTradesByMonthAndSearch,
   findDayTradePair,
   formatCurrency,
   formatMoney,
@@ -73,6 +83,7 @@ import {
   getEffectiveTransactionAmount,
   getMarketDefaults,
   getSortedCategoriesByKind,
+  getTimeBlockCategoryColor,
   groupPairedTradesForDisplay,
   INITIAL_BALANCE_CATEGORY,
   isBalanceSystemCategory,
@@ -81,9 +92,11 @@ import {
   isValidCurrencyCode,
   parseOptionalStockFee,
   parseStockFeeAndTax,
+  renameCategoryWithTimeBlocksLocal,
   renameCategoryWithTransactionsLocal,
   reorderCategoryLocal,
   roundMoney2,
+  stepStockTradeMonth,
   STOCK_FEE_TAX_FORMAT_ERROR,
   STOCK_TRADE_CATEGORY,
   updateDayTradePairWithLinkedLocal,
@@ -125,6 +138,7 @@ import {
   getPendingDayTradeReflectionDates,
   isDayTradeReflectionBlank,
 } from './dayTradeReflection';
+import { getErrorMessage } from './errorMessage';
 
 test('slotToTime and formatSlotRange handle 48 slots including midnight rollover', () => {
   assert.equal(slotToTime(0), '00:00');
@@ -403,7 +417,6 @@ import type { LifeOSData } from '../types/lifeos';
 test('buildCsvBackup and buildJsonBackup serialize all LifeOS modules safely', () => {
   const sample: LifeOSData = {
     theme: 'light',
-    inboxTasks: [],
     timeBlocks: [
       {
         id: 'tb-1',
@@ -1630,17 +1643,6 @@ test('editing a transaction in local mode accurately reverses old impact and app
 test('parseJsonBackup round-trips buildJsonBackup and rejects malformed payloads', () => {
   const sample: LifeOSData = {
     theme: 'light',
-    inboxTasks: [
-      {
-        id: 't1',
-        title: '任務一',
-        category: '深度工作',
-        estimatedSlots: 2,
-        priority: '高',
-        completed: false,
-        createdAt: '2026-12-01T00:00:00Z',
-      },
-    ],
     timeBlocks: [
       {
         id: 'b1',
@@ -1700,7 +1702,6 @@ test('parseJsonBackup round-trips buildJsonBackup and rejects malformed payloads
   assert.equal(parsed.accounts.length, 1);
   assert.equal(parsed.transactions.length, 1);
   assert.equal(parsed.timeBlocks.length, 1);
-  assert.equal(parsed.inboxTasks.length, 1);
   assert.equal(parsed.stockTrades.length, 1);
   assert.equal(parsed.stockTrades[0].side, 'dividend');
   assert.equal(parsed.stockPrices['0056'], 37.5);
@@ -1813,7 +1814,6 @@ test('linked stock trade lifecycle keeps account balances accurate across add, e
 test('parseJsonBackup preserves stockTradeId on linked transactions', () => {
   const sample: LifeOSData = {
     theme: 'light',
-    inboxTasks: [],
     timeBlocks: [],
     accounts: [{ id: 'sec', name: '投資證券', type: '投資證券', balance: 400000, currency: 'TWD' }],
     transactions: [
@@ -2012,7 +2012,6 @@ test('deleteAccountWithModeLocal keep preserves transactions with accountName sn
   // CSV 與 JSON 匯出匯入皆保留帳戶名稱快照與 accountId=null
   const lifeosAfterKeep: LifeOSData = {
     theme: 'light',
-    inboxTasks: [],
     timeBlocks: [],
     accounts: kept.accounts,
     transactions: kept.transactions,
@@ -2297,7 +2296,6 @@ test('credit card creditLimit is excluded from netWorth, initial balances are ex
   // 4. JSON / CSV 備份保留 creditLimit
   const snapshot: LifeOSData = {
     theme: 'light',
-    inboxTasks: [],
     timeBlocks: [],
     accounts,
     transactions: allTxs,
@@ -2505,7 +2503,6 @@ test('guessExpenseCategory falls back to 其他 when category is absent, chart c
   const customCats = addCategoryLocal(createDefaultCategories(), 'expense', '毛孩支出', 'cat-pet').categories;
   const snapshot: LifeOSData = {
     theme: 'light',
-    inboxTasks: [],
     timeBlocks: [],
     accounts: [],
     transactions: [],
@@ -2933,7 +2930,7 @@ test('computeDayTradePnL handles single/multiple trades, partial match fee prora
   assert.equal(formatDayTradeIntCurrency(0.2), '$0');
 });
 
-import { loadLocalData, storageService } from '../services/storageService';
+import { getTaipeiToday, loadLocalData, storageService } from '../services/storageService';
 
 test('computeStockPortfolio handles long-term holdings at cost, excludes them from unrealized P&L and return denominator, and avoids NaN when all are long-term', () => {
   const trades: StockTrade[] = [
@@ -3032,7 +3029,6 @@ test('stockSettings supports legacy data without stockSettings field, local upse
       accounts: [],
       transactions: [],
       schedules: [],
-      inboxTasks: [],
       stocks: [],
       stockPrices: { '2330': 1050 },
       reflections: [],
@@ -3044,7 +3040,6 @@ test('stockSettings supports legacy data without stockSettings field, local upse
   // 2. Backup round-trip preserves stockSettings
   const sampleWithSettings: LifeOSData = {
     theme: 'light',
-    inboxTasks: [],
     timeBlocks: [],
     accounts: [],
     transactions: [],
@@ -3066,7 +3061,6 @@ test('stockSettings supports legacy data without stockSettings field, local upse
   const store = new Map<string, string>();
   const legacyLocalPayload = {
     theme: 'light',
-    inboxTasks: [],
     timeBlocks: [],
     accounts: [],
     transactions: [],
@@ -3360,7 +3354,6 @@ test('dayTradeReflections supports legacy data without field, local upsert/delet
       accounts: [],
       transactions: [],
       schedules: [],
-      inboxTasks: [],
       stocks: [],
       stockPrices: {},
       reflections: [],
@@ -3382,7 +3375,6 @@ test('dayTradeReflections supports legacy data without field, local upsert/delet
   };
   const sampleData: LifeOSData = {
     theme: 'light',
-    inboxTasks: [],
     timeBlocks: [],
     accounts: [],
     transactions: [],
@@ -3406,7 +3398,6 @@ test('dayTradeReflections supports legacy data without field, local upsert/delet
     'lifeos_v1_data',
     JSON.stringify({
       theme: 'light',
-      inboxTasks: [],
       timeBlocks: [],
       accounts: [],
       transactions: [],
@@ -4933,7 +4924,6 @@ test('day-trade pair atomic create/update/delete/rollback with linked transactio
   // 4. Backup JSON & CSV round-trip preserves pairId and keeps legacy trade pairId undefined
   const backupData: LifeOSData = {
     theme: 'light',
-    inboxTasks: [],
     timeBlocks: [],
     accounts: state.accounts,
     transactions: state.transactions,
@@ -5515,6 +5505,415 @@ test('day-trade net PnL linked tx rules, exclusion from stats, remainder tx pres
   );
   assert.equal(state.accounts[0].balance, 500000);
 });
+
+test('stock trade history month filter, stepping, combined search, stats, empty state, and portfolio isolation', () => {
+  const currentMonth = getTaipeiToday().slice(0, 7);
+  const sampleTrades: StockTrade[] = [
+    {
+      id: 't-oct-buy',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-10-05',
+      side: 'buy',
+      shares: 1000,
+      price: 900,
+      fee: 100,
+      tax: 0,
+      currency: 'TWD',
+      createdAt: '2026-10-05T01:00:00Z',
+    },
+    {
+      id: 't-nov-buy',
+      symbol: '2317',
+      name: '鴻海',
+      date: '2026-11-10',
+      side: 'buy',
+      shares: 2000,
+      price: 200,
+      fee: 200,
+      tax: 0,
+      currency: 'TWD',
+      createdAt: '2026-11-10T01:00:00Z',
+    },
+    {
+      id: 't-nov-sell',
+      symbol: '2317',
+      name: '鴻海',
+      date: '2026-11-10',
+      side: 'sell',
+      shares: 1000,
+      price: 210,
+      fee: 100,
+      tax: 300,
+      currency: 'TWD',
+      tradeTime: '11:00',
+      pairId: 'pair-nov-1',
+      createdAt: '2026-11-10T03:00:00Z',
+    },
+    {
+      id: 't-nov-pair-buy',
+      symbol: '2317',
+      name: '鴻海',
+      date: '2026-11-10',
+      side: 'buy',
+      shares: 1000,
+      price: 205,
+      fee: 100,
+      tax: 0,
+      currency: 'TWD',
+      tradeTime: '09:30',
+      pairId: 'pair-nov-1',
+      createdAt: '2026-11-10T01:30:00Z',
+    },
+    {
+      id: 't-nov-div',
+      symbol: '2330',
+      name: '台積電',
+      date: '2026-11-20',
+      side: 'dividend',
+      shares: 1000,
+      price: 4,
+      fee: 10,
+      tax: 0,
+      currency: 'TWD',
+      createdAt: '2026-11-20T01:00:00Z',
+    },
+  ];
+
+  // 1. Default available months includes currentMonth even when currentMonth has NO trades, sorted newest-first
+  const available = buildStockTradeAvailableMonths(sampleTrades, currentMonth);
+  assert.equal(available.includes(currentMonth), true);
+  assert.equal(available.includes('2026-11'), true);
+  assert.equal(available.includes('2026-10'), true);
+  assert.deepEqual(
+    available,
+    [...available].sort((a, b) => b.localeCompare(a))
+  );
+
+  // 2. Empty currentMonth defaults to currentMonth and renders empty state in StocksView SSR
+  const emptyCurrentMonthTrades = filterStockTradesByMonthAndSearch(sampleTrades, currentMonth, '');
+  if (currentMonth !== '2026-11' && currentMonth !== '2026-10') {
+    assert.equal(emptyCurrentMonthTrades.length, 0);
+  }
+  const ssrHtml = renderToStaticMarkup(
+    createElement(StocksView, {
+      trades: [
+        {
+          id: 'old-only',
+          symbol: '2330',
+          name: '台積電',
+          date: '2025-01-10',
+          side: 'buy',
+          shares: 1000,
+          price: 800,
+          fee: 100,
+          tax: 0,
+          currency: 'TWD',
+          createdAt: '2025-01-10T01:00:00Z',
+        },
+      ],
+      stockPrices: { '2330': 900 },
+      onAddTrade: () => {},
+      onDeleteTrade: () => {},
+      onUpdatePrice: () => {},
+    })
+  );
+  assert.ok(ssrHtml.includes(`${formatMonthLabel(currentMonth)}沒有股票交易紀錄`));
+  assert.ok(ssrHtml.includes('全部月份'));
+  // Holdings table still shows 2330 even though currentMonth has no trades!
+  assert.ok(ssrHtml.includes('1,000'));
+
+  // 3. Switching months shows ONLY that month's trades; day-trade pair stays together in 2026-11
+  const novOnly = filterStockTradesByMonthAndSearch(sampleTrades, '2026-11', '');
+  assert.equal(novOnly.length, 4);
+  assert.equal(novOnly.filter((t) => t.pairId === 'pair-nov-1').length, 2);
+  assert.equal(novOnly.some((t) => t.id === 't-oct-buy'), false);
+  // Sorted newest-first: dividend 11-20 before 11-10 trades
+  assert.equal(novOnly[0].id, 't-nov-div');
+
+  // 4. Stepping handles bounds and skips empty intermediate months
+  const sparseMonths = ['2026-12', '2026-10'];
+  assert.equal(stepStockTradeMonth('2026-12', sparseMonths, 1), '2026-12');
+  assert.equal(stepStockTradeMonth('2026-12', sparseMonths, -1), '2026-10');
+  assert.equal(stepStockTradeMonth('2026-10', sparseMonths, -1), '2026-10');
+  assert.equal(stepStockTradeMonth('2026-11', sparseMonths, -1), '2026-10');
+  assert.equal(stepStockTradeMonth('2026-11', sparseMonths, 1), '2026-12');
+  assert.equal(stepStockTradeMonth(ALL_STOCK_MONTHS, sparseMonths, -1), ALL_STOCK_MONTHS);
+
+  // 5. "全部月份" returns all trades
+  const allTrades = filterStockTradesByMonthAndSearch(sampleTrades, ALL_STOCK_MONTHS, '');
+  assert.equal(allTrades.length, sampleTrades.length);
+
+  // 6. Month filter AND search keyword apply together (month first, then search)
+  const nov2330 = filterStockTradesByMonthAndSearch(sampleTrades, '2026-11', '2330');
+  assert.deepEqual(
+    nov2330.map((t) => t.id),
+    ['t-nov-div']
+  );
+  const all2330 = filterStockTradesByMonthAndSearch(sampleTrades, ALL_STOCK_MONTHS, '台積電');
+  assert.deepEqual(
+    all2330.map((t) => t.id),
+    ['t-nov-div', 't-oct-buy']
+  );
+
+  // 7. Monthly stats & all-months stats match settlement/dividend formulas exactly
+  const novStats = computeStockTradePeriodStats(novOnly);
+  assert.equal(novStats.count, 4);
+  assert.equal(novStats.byCurrency.length, 1);
+  // buyTotal = (2000*200 + 200) + (1000*205 + 100) = 400200 + 205100 = 605300
+  // sellTotal = 1000*210 - 100 - 300 = 209600
+  // dividendTotal = 1000*4 - 10 = 3990
+  assert.equal(novStats.byCurrency[0].buyTotal, 605300);
+  assert.equal(novStats.byCurrency[0].sellTotal, 209600);
+  assert.equal(novStats.byCurrency[0].dividendTotal, 3990);
+
+  const allStats = computeStockTradePeriodStats(allTrades);
+  assert.equal(allStats.count, 5);
+  assert.equal(allStats.byCurrency[0].buyTotal, 605300 + 900100);
+  assert.equal(allStats.byCurrency[0].sellTotal, 209600);
+  assert.equal(allStats.byCurrency[0].dividendTotal, 3990);
+
+  // 8. Month filtering does NOT change computeStockPortfolio results
+  const fullPortfolio = computeStockPortfolio(sampleTrades, { '2330': 950, '2317': 220 });
+  assert.equal(fullPortfolio.holdings.length, 2);
+  assert.equal(fullPortfolio.holdings.find((h) => h.symbol === '2330')?.shares, 1000);
+  assert.equal(fullPortfolio.holdings.find((h) => h.symbol === '2317')?.shares, 2000);
+
+  // 9. Editing a trade date to another month keeps selected month unchanged
+  const selectedMonth = '2026-11';
+  const updatedTrades = sampleTrades.map((t) =>
+    t.id === 't-nov-div' ? { ...t, date: '2026-09-15' } : t
+  );
+  const updatedAvailable = buildStockTradeAvailableMonths(updatedTrades, currentMonth);
+  assert.equal(updatedAvailable.includes('2026-09'), true);
+  // Staying on 2026-11 no longer shows the moved dividend trade, while 2026-09 has it
+  const novAfterMove = filterStockTradesByMonthAndSearch(updatedTrades, selectedMonth, '');
+  assert.equal(novAfterMove.some((t) => t.id === 't-nov-div'), false);
+  const sepAfterMove = filterStockTradesByMonthAndSearch(updatedTrades, '2026-09', '');
+  assert.deepEqual(sepAfterMove.map((t) => t.id), ['t-nov-div']);
+});
+
+test('custom timeblock tags seed defaults, validate CRUD, preserve colors, expand timeline, and round-trip JSON backup', () => {
+  // 1. Empty and legacy (expense/income only) categories receive the 5 default timeblock tags
+  const seededEmpty = ensureDefaultTimeBlockCategories([]);
+  assert.deepEqual(
+    getSortedCategoriesByKind(seededEmpty, 'timeblock').map((c) => c.name),
+    [...DEFAULT_TIMEBLOCK_CATEGORY_NAMES]
+  );
+
+  const legacyOnly = seededEmpty.filter((c) => c.kind !== 'timeblock');
+  assert.equal(legacyOnly.some((c) => c.kind === 'timeblock'), false);
+  const seededFromLegacy = ensureDefaultTimeBlockCategories(legacyOnly);
+  assert.deepEqual(
+    getSortedCategoriesByKind(seededFromLegacy, 'timeblock').map((c) => c.name),
+    [...DEFAULT_TIMEBLOCK_CATEGORY_NAMES]
+  );
+  // Existing expense/income categories untouched
+  assert.equal(
+    seededFromLegacy.filter((c) => c.kind === 'expense').length,
+    legacyOnly.filter((c) => c.kind === 'expense').length
+  );
+
+  // 2. Color consistency before and after adding new tags
+  const colorMapBefore = new Map(
+    DEFAULT_TIMEBLOCK_CATEGORY_NAMES.map((n) => [n, getTimeBlockCategoryColor(n)])
+  );
+
+  // 3. Add custom tag with trimming + validation (blank, duplicate, >12 chars)
+  assert.equal(validateCategoryName('timeblock', '   ', seededFromLegacy).valid, false);
+  assert.equal(validateCategoryName('timeblock', '深度工作', seededFromLegacy).valid, false);
+  assert.equal(validateCategoryName('timeblock', '超過十二個字元的自訂時間箱標籤名稱', seededFromLegacy).valid, false);
+
+  const { categories: withCustom, created: customTag } = addCategoryLocal(
+    seededFromLegacy,
+    'timeblock',
+    '  交易覆盤  ',
+    'tb-custom-1',
+    '2026-12-22T00:00:00Z'
+  );
+  assert.equal(customTag.name, '交易覆盤');
+  for (const name of DEFAULT_TIMEBLOCK_CATEGORY_NAMES) {
+    assert.equal(getTimeBlockCategoryColor(name), colorMapBefore.get(name));
+  }
+  assert.equal(
+    getTimeBlockCategoryColor('交易覆盤'),
+    getTimeBlockCategoryColor('交易覆盤')
+  );
+
+  // 4. Rename syncs all matching timeBlocks
+  const initialBlocks: TimeBlock[] = [
+    {
+      id: 'blk-1',
+      date: '2026-12-22',
+      kind: 'plan',
+      title: '盤後覆盤',
+      category: '交易覆盤',
+      startSlot: 30,
+      endSlot: 32,
+      createdAt: '2026-12-22T01:00:00Z',
+    },
+    {
+      id: 'blk-2',
+      date: '2026-12-22',
+      kind: 'log',
+      title: '撰寫筆記',
+      category: '學習成長',
+      startSlot: 34,
+      endSlot: 36,
+      createdAt: '2026-12-22T02:00:00Z',
+    },
+  ];
+  const renamed = renameCategoryWithTimeBlocksLocal(
+    withCustom,
+    initialBlocks,
+    customTag.id,
+    '投資覆盤'
+  );
+  assert.equal(renamed.affectedCount, 1);
+  assert.equal(renamed.timeBlocks[0].category, '投資覆盤');
+  assert.equal(renamed.timeBlocks[1].category, '學習成長');
+
+  // 5. Delete keeps original tag names intact on existing blocks
+  const deleted = deleteTimeBlockCategoryLocal(
+    renamed.categories,
+    renamed.timeBlocks,
+    customTag.id
+  );
+  assert.equal(deleted.affectedCount, 1);
+  assert.equal(deleted.categories.some((c) => c.id === customTag.id), false);
+  assert.equal(deleted.timeBlocks[0].category, '投資覆盤');
+
+  // 6. SSR: TimeboxingView expands timeline to lg:col-span-12, shows 管理標籤 & custom tag
+  const tbHtml = renderToStaticMarkup(
+    createElement(TimeboxingView, {
+      selectedDate: '2026-12-22',
+      onChangeDate: () => {},
+      timeBlocks: deleted.timeBlocks,
+      categories: renamed.categories,
+      copiedBlock: null,
+      onCopyTimeBlock: () => {},
+      onSaveTimeBlock: () => {},
+      onDeleteTimeBlock: () => {},
+      onAddCategory: async (_kind, name) => ({
+        id: 'new-tag',
+        kind: 'timeblock',
+        name,
+        sortOrder: 99,
+        createdAt: '',
+      }),
+      onOpenAppleCalendar: () => {},
+    })
+  );
+  assert.equal(tbHtml.includes('lg:col-span-12'), true);
+  assert.equal(tbHtml.includes('30分鐘時間軸'), true);
+  assert.equal(tbHtml.includes('管理標籤'), true);
+  assert.equal(tbHtml.includes('投資覆盤'), true);
+
+  // 7. SSR: TimeBlockModal shows custom list, keeps deleted/orphaned tag, and exposes ＋ 新增標籤…
+  const modalHtml = renderToStaticMarkup(
+    createElement(TimeBlockModal, {
+      isOpen: true,
+      date: '2026-12-22',
+      initialKind: 'plan',
+      initialStartSlot: 30,
+      initialEndSlot: 32,
+      editingBlock: deleted.timeBlocks[0], // orphaned tag '投資覆盤'
+      allBlocks: deleted.timeBlocks,
+      categories: ['深度工作', '會議溝通'],
+      onAddCategory: async (name) => ({
+        id: 'm-tag',
+        kind: 'timeblock',
+        name,
+        sortOrder: 2,
+        createdAt: '',
+      }),
+      onClose: () => {},
+      onSave: () => {},
+      onDelete: () => {},
+    })
+  );
+  assert.equal(modalHtml.includes('投資覆盤'), true);
+  assert.equal(modalHtml.includes('深度工作'), true);
+  assert.equal(modalHtml.includes('＋ 新增標籤…'), true);
+  assert.equal(modalHtml.includes(ADD_CATEGORY_OPTION_VALUE), true);
+
+  // 8. Apple Calendar .ics outputs dynamic custom tag name
+  const ics = generateIcsCalendar(deleted.timeBlocks);
+  assert.equal(ics.includes('分類：投資覆盤'), true);
+  assert.equal(ics.includes('CATEGORIES:投資覆盤'), true);
+
+  // 9. JSON backup round-trip preserves custom timeblock categories and custom block tag names
+  const jsonText = buildJsonBackup(
+    {
+      accounts: [],
+      transactions: [],
+      categories: renamed.categories,
+      timeBlocks: deleted.timeBlocks,
+      stockTrades: [],
+      stockPrices: {},
+      reflections: {},
+      theme: 'light',
+    },
+    '2026-12-22T06:00:00Z'
+  );
+  const parsed = parseJsonBackup(jsonText);
+  assert.equal(parsed.timeBlocks[0].category, '投資覆盤');
+  assert.equal(
+    parsed.categories.some((c) => c.kind === 'timeblock' && c.name === '投資覆盤'),
+    true
+  );
+
+  // 10. Importing legacy JSON backup with removed inbox fields ignores them without throwing
+  const legacyJson = JSON.stringify({
+    version: '1.0',
+    data: {
+      accounts: [],
+      transactions: [],
+      ['inbox' + 'Tasks']: [{ id: 'old-1', title: 'legacy' }],
+      schedules: [
+        {
+          id: 'blk-legacy',
+          date: '2026-12-22',
+          kind: 'plan',
+          title: 'Legacy block',
+          category: '投資覆盤',
+          startSlot: 18,
+          endSlot: 20,
+          ['source' + 'InboxId']: 'old-1',
+        },
+      ],
+    },
+  });
+  const parsedLegacy = parseJsonBackup(legacyJson);
+  assert.equal(parsedLegacy.timeBlocks.length, 1);
+  assert.equal('inbox' + 'Tasks' in parsedLegacy, false);
+  assert.equal('source' + 'InboxId' in parsedLegacy.timeBlocks[0], false);
+});
+
+test('getErrorMessage extracts Error, PostgrestError fields, strings, and falls back cleanly for empty objects', () => {
+  assert.equal(getErrorMessage(new Error('連線逾時')), '連線逾時');
+  assert.equal(
+    getErrorMessage({ message: 'relation does not exist', code: '42P01' }),
+    'relation does not exist'
+  );
+  assert.equal(
+    getErrorMessage({ details: 'Key is missing', hint: 'Check FK', code: '23503' }),
+    'Key is missing'
+  );
+  assert.equal(
+    getErrorMessage({ hint: 'Try refreshing', code: 'PGRST301' }),
+    'Try refreshing'
+  );
+  assert.equal(getErrorMessage({ code: '42501' }), '42501');
+  assert.equal(getErrorMessage('直接錯誤字串'), '直接錯誤字串');
+  assert.equal(getErrorMessage({ foo: 'bar' }), '{"foo":"bar"}');
+  assert.equal(getErrorMessage({}, '雲端同步失敗'), '雲端同步失敗');
+  assert.equal(getErrorMessage(null, '雲端同步失敗'), '雲端同步失敗');
+  assert.equal(getErrorMessage('   ', '雲端同步失敗'), '雲端同步失敗');
+});
+
+
+
 
 
 

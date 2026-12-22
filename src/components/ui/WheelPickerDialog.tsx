@@ -21,6 +21,7 @@ interface WheelPickerDialogProps {
   min?: string;
   max?: string;
   allowEmpty?: boolean;
+  emptyActionLabel?: string;
   todayValue: string;
   onConfirm: (nextValue: string) => void;
   onClose: () => void;
@@ -34,6 +35,7 @@ export function WheelPickerDialog({
   min,
   max,
   allowEmpty = false,
+  emptyActionLabel = '清除',
   todayValue,
   onConfirm,
   onClose,
@@ -280,7 +282,7 @@ export function WheelPickerDialog({
                 onClick={handleClear}
                 className="px-2 py-1.5 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100 whitespace-nowrap"
               >
-                清除
+                {emptyActionLabel}
               </button>
             )}
           </div>

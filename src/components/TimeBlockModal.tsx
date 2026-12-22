@@ -1,10 +1,16 @@
 import { Copy, Trash2, X } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import type {
+  FinanceCategory,
   TimeBlock,
   TimeBlockCategory,
   TimeBlockKind,
 } from '../types/lifeos';
+import {
+  ADD_CATEGORY_OPTION_VALUE,
+  buildCategoryDropdownOptions,
+  validateCategoryNameForList,
+} from '../utils/financeMath';
 import {
   TIME_BLOCK_KIND_STYLES as KIND_STYLES,
   TOTAL_SLOTS,
@@ -12,14 +18,6 @@ import {
   hasSlotOverlap,
   slotToTime,
 } from '../utils/timeSlots';
-
-const CATEGORIES: TimeBlockCategory[] = [
-  '深度工作',
-  '會議溝通',
-  '學習成長',
-  '健康運動',
-  '生活雜務',
-];
 
 interface TimeBlockModalProps {
   isOpen: boolean;
@@ -29,6 +27,8 @@ interface TimeBlockModalProps {
   initialEndSlot: number;
   editingBlock: TimeBlock | null;
   allBlocks: TimeBlock[];
+  categories: string[];
+  onAddCategory?: (name: string) => Promise<FinanceCategory>;
   onClose: () => void;
   onSave: (payload: {
     id?: string;
@@ -52,6 +52,8 @@ export function TimeBlockModal({
   initialEndSlot,
   editingBlock,
   allBlocks,
+  categories,
+  onAddCategory,
   onClose,
   onSave,
   onDelete,
@@ -65,7 +67,7 @@ export function TimeBlockModal({
     editingBlock?.description ?? ''
   );
   const [category, setCategory] = useState<TimeBlockCategory>(
-    editingBlock?.category ?? '深度工作'
+    editingBlock?.category ?? categories[0] ?? '深度工作'
   );
   const [startSlot, setStartSlot] = useState(
     editingBlock?.startSlot ?? initialStartSlot
@@ -74,8 +76,36 @@ export function TimeBlockModal({
     editingBlock?.endSlot ?? initialEndSlot
   );
   const [errorMsg, setErrorMsg] = useState('');
+  const [inlineAddOpen, setInlineAddOpen] = useState(false);
+  const [inlineAddName, setInlineAddName] = useState('');
+  const [inlineAddError, setInlineAddError] = useState('');
+  const [inlineAddSaving, setInlineAddSaving] = useState(false);
 
   if (!isOpen) return null;
+
+  const categoryOptions = buildCategoryDropdownOptions(categories, category);
+
+  const handleConfirmInlineAddTag = async () => {
+    if (!onAddCategory || inlineAddSaving) return;
+    const check = validateCategoryNameForList('timeblock', inlineAddName, categories);
+    if (check.valid === false) {
+      setInlineAddError(check.message ?? '標籤名稱格式不正確');
+      return;
+    }
+    setInlineAddSaving(true);
+    setInlineAddError('');
+    try {
+      const created = await onAddCategory(check.name ?? inlineAddName.trim());
+      setCategory(created.name);
+      setInlineAddOpen(false);
+      setInlineAddName('');
+      setInlineAddError('');
+    } catch (err) {
+      setInlineAddError(err instanceof Error ? err.message : '新增標籤失敗');
+    } finally {
+      setInlineAddSaving(false);
+    }
+  };
 
   const handleStartChange = (newStart: number) => {
     setStartSlot(newStart);
@@ -272,19 +302,92 @@ export function TimeBlockModal({
               <select
                 id="tb-category"
                 value={category}
-                onChange={(e) =>
-                  setCategory(e.target.value as TimeBlockCategory)
-                }
+                onChange={(e) => {
+                  if (e.target.value === ADD_CATEGORY_OPTION_VALUE) {
+                    setInlineAddOpen(true);
+                    setInlineAddName('');
+                    setInlineAddError('');
+                    return;
+                  }
+                  setCategory(e.target.value as TimeBlockCategory);
+                }}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
               >
-                {CATEGORIES.map((cat) => (
+                {categoryOptions.map((cat) => (
                   <option key={cat} value={cat}>
                     {cat}
                   </option>
                 ))}
+                {onAddCategory && (
+                  <option value={ADD_CATEGORY_OPTION_VALUE}>
+                    ＋ 新增標籤…
+                  </option>
+                )}
               </select>
             </div>
           </div>
+
+          {inlineAddOpen && onAddCategory && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 space-y-2 dark:border-zinc-800 dark:bg-zinc-950/60">
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  aria-label="新標籤名稱"
+                  value={inlineAddName}
+                  onChange={(e) => {
+                    setInlineAddName(e.target.value);
+                    setInlineAddError('');
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void handleConfirmInlineAddTag();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setInlineAddOpen(false);
+                      setInlineAddName('');
+                      setInlineAddError('');
+                    }
+                  }}
+                  placeholder="輸入標籤名稱（1-12字）"
+                  maxLength={12}
+                  disabled={inlineAddSaving}
+                  className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  disabled={inlineAddSaving}
+                  onClick={() => void handleConfirmInlineAddTag()}
+                  className="px-2.5 py-1.5 rounded-lg bg-btn text-xs font-medium text-white hover:bg-btn-hover disabled:opacity-50 whitespace-nowrap"
+                >
+                  {inlineAddSaving ? '新增中' : '確認'}
+                </button>
+                <button
+                  type="button"
+                  disabled={inlineAddSaving}
+                  onClick={() => {
+                    setInlineAddOpen(false);
+                    setInlineAddName('');
+                    setInlineAddError('');
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 whitespace-nowrap"
+                >
+                  取消
+                </button>
+              </div>
+              {inlineAddError && (
+                <p
+                  role="alert"
+                  className="text-xs font-medium text-rose-600 dark:text-rose-400"
+                >
+                  {inlineAddError}
+                </p>
+              )}
+            </div>
+          )}
 
           <div>
             <label

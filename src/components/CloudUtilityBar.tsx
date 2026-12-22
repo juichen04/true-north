@@ -89,7 +89,6 @@ export function CloudUtilityBar({
     data.accounts.length > 0 ||
     data.transactions.length > 0 ||
     data.timeBlocks.length > 0 ||
-    data.inboxTasks.length > 0 ||
     data.stockTrades.length > 0 ||
     Object.keys(data.stockPrices).length > 0 ||
     Object.keys(data.reflections).length > 0;
@@ -428,12 +427,6 @@ export function CloudUtilityBar({
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-600">待辦任務</span>
-                  <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                    {pendingBackup.parsed.inboxTasks.length} 筆
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
                   <span className="text-slate-600">股票交易</span>
                   <span className="font-mono font-semibold text-slate-900 tabular-nums">
                     {pendingBackup.parsed.stockTrades.length} 筆
@@ -473,7 +466,7 @@ export function CloudUtilityBar({
                     二次確認：清除現有資料後匯入
                   </p>
                   <p className="leading-relaxed text-rose-800">
-                    執行清除前會自動下載一份目前資料的 JSON 備份，接著依外鍵順序刪除現有資料（先刪 transactions 由資料庫 trigger 還原餘額，再依序清除 schedules、inbox_tasks、stocks、stock_prices、reflections、accounts），最後逐表寫入新備份。
+                    執行清除前會自動下載一份目前資料的 JSON 備份，接著依外鍵順序刪除現有資料（先刪 transactions 由資料庫 trigger 還原餘額，再依序清除 schedules、stocks、stock_prices、reflections、accounts），最後逐表寫入新備份。
                   </p>
                   <div>
                     <label

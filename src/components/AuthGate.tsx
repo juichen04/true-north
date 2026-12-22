@@ -3,7 +3,7 @@ import { useState, type FormEvent } from 'react';
 import { storageService } from '../services/storageService';
 
 const SCHEMA_SQL_SNIPPET = `-- 完整建表 SQL 已儲存於專案 /supabase/schema.sql
--- 包含 accounts, transactions, schedules, inbox_tasks, stocks, stock_prices, reflections
+-- 包含 accounts, transactions, schedules, stocks, stock_prices, reflections
 -- 並已全面啟用 Row Level Security (auth.uid() = user_id)`;
 
 interface AuthGateProps {
